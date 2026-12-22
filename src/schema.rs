@@ -1,0 +1,217 @@
+use crate::Error::{self, LimitExceeded, Schema};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) const NAME: usize = 256;
+const DECLARATIONS: usize = 4096;
+const NODES: usize = 4096;
+const WIDTH: usize = 256;
+const DEPTH: usize = 8;
+
+fn name(s: &str) -> Result<String, Error> {
+    if s.len() > NAME {
+        return Err(LimitExceeded);
+    }
+    if s.is_empty() {
+        return Err(Schema);
+    }
+    Ok(s.to_owned())
+}
+
+// The fluent builders keep the first failure until build(). Check shape
+// before linking another subtree so even rejected shapes drop at bounded depth.
+pub struct Type(Result<Shape, Error>);
+pub(crate) struct Shape {
+    pub kind: Kind,
+    nodes: usize,
+    depth: usize,
+}
+pub(crate) enum Kind {
+    Text,
+    Integer,
+    Array(Box<Shape>),
+    Object(BTreeMap<String, Shape>),
+}
+
+impl Shape {
+    const fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            nodes: 1,
+            depth: 1,
+        }
+    }
+    fn include(&mut self, field: &Shape) -> Result<(), Error> {
+        self.nodes += field.nodes;
+        self.depth = self.depth.max(field.depth + 1);
+        if self.depth > DEPTH || self.nodes > NODES {
+            return Err(LimitExceeded);
+        }
+        Ok(())
+    }
+    fn insert(&mut self, key: &str, field: Type) -> Result<(), Error> {
+        let field = field.0?;
+        self.include(&field)?;
+        let Kind::Object(fields) = &mut self.kind else {
+            return Err(Schema);
+        };
+        if fields.len() >= WIDTH {
+            return Err(LimitExceeded);
+        }
+        if fields.insert(name(key)?, field).is_some() {
+            return Err(Schema);
+        }
+        Ok(())
+    }
+}
+
+#[allow(non_upper_case_globals)]
+impl Type {
+    pub const Text: Self = Self(Ok(Shape::new(Kind::Text)));
+    pub const Integer: Self = Self(Ok(Shape::new(Kind::Integer)));
+    pub fn closed_object() -> Self {
+        Self(Ok(Shape::new(Kind::Object(BTreeMap::new()))))
+    }
+    pub fn array(item: Self) -> Self {
+        Self(item.0.and_then(|item| {
+            if item.depth >= DEPTH || item.nodes >= NODES {
+                return Err(LimitExceeded);
+            }
+            Ok(Shape {
+                depth: item.depth + 1,
+                nodes: item.nodes + 1,
+                kind: Kind::Array(Box::new(item)),
+            })
+        }))
+    }
+    pub fn required(self, key: &str, field: Self) -> Self {
+        Self(self.0.and_then(|mut s| {
+            s.insert(key, field)?;
+            Ok(s)
+        }))
+    }
+}
+
+pub struct Model(Result<Definition, Error>);
+pub(crate) struct Definition {
+    collection: String,
+    pub root: Shape,
+    pub id: String,
+    pub references: BTreeMap<String, String>,
+    pub indexes: BTreeSet<String>,
+}
+
+impl Model {
+    pub fn closed(collection: &str) -> Self {
+        Self(name(collection).map(|collection| Definition {
+            collection,
+            root: Shape::new(Kind::Object(BTreeMap::new())),
+            id: String::new(),
+            references: BTreeMap::new(),
+            indexes: BTreeSet::new(),
+        }))
+    }
+    fn change(self, f: impl FnOnce(&mut Definition) -> Result<(), Error>) -> Self {
+        Self(self.0.and_then(|mut d| {
+            f(&mut d)?;
+            Ok(d)
+        }))
+    }
+    pub fn primary_key(self, key: &str, field: Type) -> Self {
+        self.change(|d| {
+            if !d.id.is_empty() || !matches!(field.0.as_ref().map_err(|e| *e)?.kind, Kind::Text) {
+                return Err(Schema);
+            }
+            d.id = name(key)?;
+            d.root.insert(key, field)
+        })
+    }
+    pub fn required(self, key: &str, field: Type) -> Self {
+        self.change(|d| d.root.insert(key, field))
+    }
+    pub fn required_reference(self, key: &str, target: &str) -> Self {
+        self.change(|d| {
+            d.root.insert(key, Type::Text)?;
+            d.references.insert(name(key)?, name(target)?);
+            Ok(())
+        })
+    }
+    pub fn index(self, key: &str) -> Self {
+        self.change(|d| {
+            if d.indexes.len() >= 16 {
+                return Err(LimitExceeded);
+            }
+            if !d.indexes.insert(name(key)?) {
+                return Err(Schema);
+            }
+            Ok(())
+        })
+    }
+}
+
+pub struct DbSchema {
+    _version: u32,
+    pub(crate) models: BTreeMap<String, Definition>,
+}
+pub struct Builder {
+    schema: Result<DbSchema, Error>,
+    nodes: usize,
+    declarations: usize,
+}
+impl DbSchema {
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new(version: u32) -> Builder {
+        Builder {
+            schema: if version == 0 {
+                Err(Schema)
+            } else {
+                Ok(Self {
+                    _version: version,
+                    models: BTreeMap::new(),
+                })
+            },
+            nodes: 0,
+            declarations: 0,
+        }
+    }
+}
+impl Builder {
+    pub fn add_model(mut self, model: Model) -> Self {
+        self.schema = self.schema.and_then(|mut db| {
+            let model = model.0?;
+            self.nodes += model.root.nodes;
+            self.declarations += model.references.len() + model.indexes.len();
+            if self.nodes > NODES || self.declarations > DECLARATIONS || db.models.len() >= 256 {
+                return Err(LimitExceeded);
+            }
+            if db.models.insert(model.collection.clone(), model).is_some() {
+                return Err(Schema);
+            }
+            Ok(db)
+        });
+        self
+    }
+    pub fn build(self) -> Result<DbSchema, Error> {
+        let db = self.schema?;
+        if db.models.is_empty() {
+            return Err(Schema);
+        }
+        for model in db.models.values() {
+            let Kind::Object(fields) = &model.root.kind else {
+                return Err(Schema);
+            };
+            if model.id.is_empty()
+                || model
+                    .references
+                    .values()
+                    .any(|target| !db.models.contains_key(target))
+                || model
+                    .indexes
+                    .iter()
+                    .any(|key| !matches!(fields.get(key).map(|f| &f.kind), Some(Kind::Text)))
+            {
+                return Err(Schema);
+            }
+        }
+        Ok(db)
+    }
+}

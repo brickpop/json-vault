@@ -1,2 +1,361 @@
-# json-vault
-In-memory JSON database with optional payload encryption, remote synchronization, and git-based persistence.
+# JSON Vault
+
+JSON Vault loads an in-memory database for Rust on native targets and
+WebAssembly. Build a closed schema, load all collections together with
+`Database::memory`, then use `collection` and `get` on the database or
+a view. Each lookup returns an owned document. Index declarations and
+their size limits are checked at load. Queries and writes below are a
+**design preview** and the complete example does not compile yet.
+
+## Run the loader
+
+Install stable Rust with Cargo, rustfmt, Clippy, a native linker, Node.js
+and just. Run `rustup target add wasm32-unknown-unknown` once. From
+the repository root use `just` to list tasks, `just check` to check formatting
+and lint both targets, and `just build` for both release libraries.
+`just test-native` and `just test-wasm` run the same Rust tests on the host
+and in Node. `just test` runs both. The bare WASM harness reports failure
+through its exit status and does not print individual test names.
+
+Use synthetic data constructed in Rust. The loader accepts
+`serde_json::Value` documents. Duplicate object members and original
+number spellings cannot be checked after construction. Do not feed it
+untrusted JSON through a parser that silently collapses duplicate names.
+Pass a finite owned `Vec<(&str, Document)>` to the loader. Construct the
+batch before the row count check. Even on early rejection, cleanup visits
+all remaining values. Logical limits do not bound peak allocation.
+
+Trial limits include 256 models, 256 fields per object, 4,096 total shape
+nodes, 4,096 references and indexes combined, depth 8 including the root
+and 256 UTF-8 bytes per name or ID.
+Use nonempty text IDs and signed 64-bit integers. Each row allows 65,536
+values and 1 MiB of compact JSON. A load allows 100,000 rows, 2 million
+values, 64 MiB of decoded strings including keys and 64 MiB of compact
+JSON. Up to 16 text indexes per model share a budget of 1 million entries
+and 64 MiB of IDs, values and four framing bytes per entry.
+
+## Choose a target
+
+| Target | Prepare a standalone caller |
+| --- | --- |
+| Native Rust | Install stable Rust with Cargo and a linker for your platform. Create a binary crate with `cargo new catalog`. The catalog belongs in the application. |
+| Rust on WASM | Install stable Rust with rustup. Run `rustup target add wasm32-unknown-unknown` and `cargo new --lib catalog_web`. Put the same catalog in that crate. A WASM host will call the compiled library. |
+
+Each path prepares an independent caller project only.
+The planned in-memory API needs no Session, async runtime, browser storage,
+Git repository, encryption setup or running server. The proposed example uses
+`serde_json::json!` to construct synthetic documents in Rust.
+
+## Build a library catalog
+
+One **DB schema** covers every model in a vault. Here version 1 maps Author
+to `authors` and Book to `books`. A book refers to its author by ID.
+An edition lives inside its book. The catalog requires every field below
+and rejects undeclared fields on load and on every write. This covers
+the root, nested objects and objects inside arrays.
+
+Read the fragments in order as one proposed Rust caller.
+
+```rust
+use json_vault::{Database, DbSchema, Edit, Error, Model, Type};
+use serde_json::json;
+
+fn catalog() -> Result<DbSchema, Error> {
+    let author = Model::closed("authors")
+        .primary_key("id", Type::Text)
+        .required("name", Type::Text);
+
+    let edition = Type::closed_object()
+        .required("year", Type::Integer)
+        .required("languages", Type::array(Type::Text));
+
+    let book = Model::closed("books")
+        .primary_key("id", Type::Text)
+        .required_reference("authorId", "authors")
+        .required("title", Type::Text)
+        .required("genre", Type::Text)
+        .required("stock", Type::Integer)
+        .required("edition", edition)
+        .index("authorId")
+        .index("genre");
+
+    DbSchema::new(1).add_model(author).add_model(book).build()
+}
+```
+
+The schema version identifies the complete declaration. A **working
+revision** identifies a particular state of the data. Editing stock changes
+the revision while the schema stays at version 1. Each vault has its own
+records, indexes and revisions, even when two vaults use this same schema.
+
+### Load all collections together
+
+Start a fallible Rust function and load the books before their authors.
+The database checks references against the complete candidate. A missing
+author, a string in place of a year or an undeclared field rejects the
+whole load. No partly loaded collection becomes visible.
+
+```rust
+fn run_catalog() -> Result<(), Error> {
+    let schema = catalog()?;
+    let rows = [
+        ("books", json!({
+            "id": "b1", "authorId": "a1", "title": "Tides",
+            "genre": "Thriller", "stock": 3,
+            "edition": {"year": 2024, "languages": ["en", "fr"]}
+        })),
+        ("books", json!({
+            "id": "b2", "authorId": "a1", "title": "Wind",
+            "genre": "Thriller", "stock": 0,
+            "edition": {"year": 2025, "languages": ["en"]}
+        })),
+        ("authors", json!({"id": "a1", "name": "Ada"})),
+        ("authors", json!({"id": "a2", "name": "Dev"})),
+    ];
+    let db = Database::memory(schema, rows.into())?;
+```
+
+This creates a clean in-memory baseline. For an empty catalog, pass an
+empty vector (`vec![]`) instead. Importing rows into a live database is a separate
+atomic edit. It must preserve unrelated records.
+
+### Read a book and find its author’s books
+
+A collection from `db.view()` stays pinned to a read-only snapshot. A live
+collection from `db.collection(...)` reads the latest published state on
+each lookup. Both expose `get(id) -> Result<Option<Document>, Error>`.
+A hit gives you an owned copy. A miss returns `Ok(None)`. This move needs
+both books, so the caller turns either missing book into an error.
+
+```rust
+    let original = db.view();
+    let books = original.collection("books")?;
+    let mut first = books.get("b1")?.ok_or(Error::Missing)?;
+    let mut second = books.get("b2")?.ok_or(Error::Missing)?;
+    let by_ada = books.find().where_eq("authorId", "a1").collect()?;
+
+    let live_books = db.collection("books")?;
+    let selected = live_books.find().where_eq("genre", "Thriller");
+```
+
+The first lookup returns *Tides*. Changing the copy has no effect until
+a write succeeds. Calling `find()` pins its source revision without locking
+out writers. Collecting a held query later still reads that revision.
+
+### Proposed query limits
+
+Use one `where_eq` on a required top-level field with a single-field index.
+Here `authorId` compares a reference ID and `genre` compares ordinary text.
+Compare decoded strings by unsigned UTF-8 bytes without case folding or
+normalization. Reads and callbacks follow ascending ID order by those same
+bytes, so *Tides* comes before *Wind*.
+
+The method takes strings only. Other argument types fail to compile.
+An empty reference is invalid. Empty ordinary text is allowed. Reject
+unknown, nested, unindexed, non-text and optional fields, even if every
+row supplies the optional value. Reject missing or repeated filters.
+There is no fallback scan. Other comparisons, sorting, skip and limit
+are deferred. Pagination cannot reduce the work charged.
+
+These trial limits for both targets still need review and measurement.
+
+- Allow up to 256 UTF-8 bytes each for field names and reference IDs,
+  and 1 MiB for ordinary text operands.
+- Both `collect` and `update_many` allow up to 10,000 matching index
+  entries, selected IDs and result rows. Inspect one extra matching entry
+  only to detect overflow, without fetching its document.
+- Allow up to 8 MiB of selected documents in total. Count complete compact
+  canonical UTF-8 JSON, including IDs and excluding outer array framing.
+  Reject excess input before returning any rows or calling any callback.
+- Apply a separate 8 MiB total to transformed documents, including
+  unchanged ones. Exceeding it during callbacks aborts the entire write.
+
+### Move both books and remove their former author
+
+Deleting Ada alone would leave two dangling references. Change both complete
+documents and remove Ada in one operation against the original revision.
+Dev already exists. Only this caller writes to the catalog in this example.
+
+```rust
+    first["authorId"] = "a2".into();
+    second["authorId"] = "a2".into();
+    let moved = db.apply(original.revision(), [
+        Edit::replace("books", "b1", first),
+        Edit::replace("books", "b2", second),
+        Edit::delete("authors", "a1"),
+    ])?;
+```
+
+The result pairs `moved.changed` (3) with `moved.revision`. A fresh read at
+that revision finds both books under Dev and no author named Ada. The
+original view still shows Ada’s two books. Validation sees the final state
+regardless of mutation order. Either all three changes take effect or none do.
+
+**Put** inserts or replaces a whole document. **Replace** requires an
+existing document with the same ID. Omitting an optional field removes it.
+Omitting a required field or changing the ID rejects the batch. **Delete**
+removes one document. If the ID is absent, deletion is a no-op after
+revision checks pass.
+
+### Edit a filtered selection
+
+The earlier `selected` query pinned the revision before the move. Trying
+to write through it now must fail as stale before any callback runs, even
+though the same two books still match. Start a fresh selection explicitly.
+
+```rust
+    let stale = selected.update_many(|book| {
+        book["stock"] = 1.into();
+        Ok(())
+    });
+    assert!(matches!(stale, Err(Error::Stale)), "expected stale selection");
+
+    let before = db.view();
+    let orders = live_books.find().where_eq("genre", "Thriller");
+    let sale = orders.update_many(|book| {
+        let stock = book["stock"].as_i64().ok_or(Error::Callback("invalid stock"))?;
+        if stock <= 0 {
+            return Err(Error::Callback("out of stock"));
+        }
+        book["stock"] = (stock - 1).into();
+        Ok(())
+    });
+    assert!(
+        matches!(sale, Err(Error::Callback("out of stock"))),
+        "expected the stock check to reject the sale"
+    );
+
+    let after = db.view();
+    let held = before.collection("books")?;
+    let fresh = after.collection("books")?;
+    let held_book = held.get("b1")?.ok_or(Error::Missing)?;
+    let fresh_book = fresh.get("b1")?.ok_or(Error::Missing)?;
+    let held_stock = held_book["stock"].as_i64();
+    let fresh_stock = fresh_book["stock"].as_i64();
+    assert!(held_stock == Some(3) && fresh_stock == Some(3), "stock changed");
+    let held_index = held.find().where_eq("authorId", "a2").collect()?;
+    let fresh_index = fresh.find().where_eq("authorId", "a2").collect()?;
+    let revision = after.revision();
+    let dirty = after.dirty_keys();
+```
+
+The first callback privately changes stock from 3 to 2. *Wind* has
+stock 0, so the second callback fails. Inspect the result without logging
+documents.
+
+| Observation | After the failed sale |
+| --- | --- |
+| `held_stock` and `fresh_stock` | Both return `Some(3)`. |
+| Fresh lookup of `b2` | Stock remains 0. |
+| `held_index` and `fresh_index` | Both return `b1`, then `b2`, with stock 3 and 0. |
+| `revision` | Still `moved.revision`. |
+| `dirty` | Only `books/b1`, `books/b2` and deleted `authors/a1` differ from the baseline. |
+
+Now restock the same selection in a new operation.
+
+```rust
+    let restocked = live_books.find()
+        .where_eq("genre", "Thriller")
+        .update_many(|book| {
+            book["stock"] = 4.into();
+            Ok(())
+        })?;
+    Ok(())
+}
+```
+
+The result pairs `restocked.changed` (2) with `restocked.revision`. A fresh
+read shows stock 4 on both books. Repeating the assignment changes zero
+records and keeps the revision.
+
+`update_many` is a standalone atomic operation. It selects IDs once at the
+pinned revision, even if a callback changes the indexed field used to find
+them. Each callback receives a private document and must preserve its ID.
+An unfiltered or paginated write, an oversized selection, a callback error
+or a validation failure rejects the operation. Keep I/O out of callbacks.
+The database cannot undo external side effects. It must never retry the
+callback implicitly.
+
+The writer holds exclusive access through publication. Reads inside a
+callback see only published data. A nested write to the same database
+returns `Busy` immediately. Propagating that error aborts the outer batch.
+
+## When unchanged documents matter
+
+A transformation callback proposes edits. Validators decide whether the
+combined result is valid. Register trusted rules in application code.
+Never execute code loaded from a vault.
+
+- Loading or replacing the database checks the entire candidate, including
+  indexes, references and database-wide rules. Changing the schema or a
+  validator also requires full validation.
+- With stable rules, changing one title runs the record validator for that
+  book once and skips unchanged peers. Reuse a field check only when its
+  inputs are unchanged. Index maintenance can still require other work.
+- Check old and new index keys. A unique key can collide with an untouched
+  book. Deleting an author must check incoming references from unchanged
+  books. Reassigning both books together makes the deletion valid.
+- If a database rule requires author `a2`, deleting that author must
+  fail even when no book references it and no surviving record changes.
+  Run a database validator with unknown dependencies on every changed
+  batch. It may inspect all rows.
+
+Dirty keys describe differences from the baseline. Restoring a document’s
+original value can make it clean again. Closing a memory-only database
+loses unsaved edits.
+
+## Planned layers
+
+The diagram follows a future save. The catalog above stops at the
+in-memory database. Reads from storage travel in the opposite direction.
+
+```text
+                      Application
+                           │
+                    JSON Vault SDK
+                           │
+                   In-memory database
+                           │
+                    Working / Session
+                           │
+                      Serialization
+                           │
+                    Encryption codec
+                           │
+                   Persistence adapter
+                    ┌──────┴──────┐
+                    │             │
+                 Local Git     Remote
+                                  │
+                           ─── Network ───
+                                  │
+                       JSON Vault Server SDK
+                                  │
+                           Authentication
+                                  │
+                            Authorization
+                                  │
+                         Persistence adapter
+                           ┌──────┴──────┐
+                           │             │
+                        Local Git      Other
+```
+
+1. **Plaintext and local Git.** An explicit plaintext profile for synthetic
+   data comes first. Opening a saved vault will pin one current revision,
+   check the manifest’s DB schema version and complete file list, then
+   stream the named JSONL files with size and hash checks. Decode into a
+   private candidate and validate all collections together before exposing
+   a clean view. This needs neither history replay nor a transaction per row.
+   Save will publish against an expected destination revision. Reopen will
+   verify the stored result.
+2. **Encryption and local recovery.** A client codec will support selectable
+   encryption without silently falling back to plaintext. A Session will
+   coordinate working edits and explicit saves. Optional recovery will keep
+   a verified base and private journal of concrete edits. Rejected edits
+   and no-ops add no entry. A protected edit can still be unsaved.
+3. **Remote storage and synchronization.** A native server SDK and the
+   reference server `jvd` will authenticate devices, authorize each vault
+   operation and conditionally store serialized payloads. Clients remain
+   responsible for validating documents. Local use needs no HTTP listener.
+   Offline synchronization and conflict handling are separate work.
