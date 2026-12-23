@@ -1,9 +1,11 @@
 //! In-memory JSON documents, indexed reads and atomic edits.
+#[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
+mod bytes;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
 mod limits;
-#[cfg(test)]
+#[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
 mod plain;
 mod query;
 #[cfg(test)]
@@ -60,7 +62,7 @@ struct Table {
 type Key = (String, String);
 #[derive(Clone)]
 struct State {
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
     version: u32,
     limits: Limits,
     tables: BTreeMap<String, Table>,
@@ -141,7 +143,7 @@ impl State {
             return Err(Error::LimitExceeded);
         }
         let mut state = State {
-            #[cfg(test)]
+            #[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
             version: schema._version,
             limits,
             tables: BTreeMap::new(),
@@ -256,3 +258,8 @@ impl Collection {
         Ok(self.0.snapshot().tables[&self.1].owned(id))
     }
 }
+
+#[cfg(all(feature = "local-git", target_os = "linux"))]
+mod persistence;
+#[cfg(all(feature = "local-git", target_os = "linux"))]
+pub use persistence::local_git;

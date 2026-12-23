@@ -1,6 +1,7 @@
 //! Run with just test. Only synthetic plaintext passes through these in-memory
 //! adapters. The SHA-256 checks detect inconsistency, not a replaced file set.
 use super::*;
+use crate::bytes::Result as ByteResult;
 use crate::{Edit, Model, Type, edit::WORK};
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -18,9 +19,9 @@ struct Fixture {
     finishes: Rc<Cell<usize>>,
 }
 impl Fixture {
-    fn check(&self, phase: &str) -> Result<()> {
+    fn check(&self, phase: &str) -> ByteResult<()> {
         if self.stop == Some(phase) && self.files.len() == 2 {
-            Err(Source)
+            Err(Fault::Source)
         } else {
             Ok(())
         }
@@ -37,20 +38,20 @@ impl Fixture {
 }
 impl Stage for Fixture {
     type Files = Self;
-    fn begin(&mut self, slot: u16) -> Result<()> {
+    fn begin(&mut self, slot: u16) -> ByteResult<()> {
         assert_eq!(slot as usize, self.files.len());
         self.files.push(vec![]);
         self.check("begin")
     }
-    fn push(&mut self, bytes: &[u8]) -> Result<()> {
+    fn push(&mut self, bytes: &[u8]) -> ByteResult<()> {
         self.check("push")?;
         self.files.last_mut().unwrap().extend(bytes);
         Ok(())
     }
-    fn end(&mut self) -> Result<()> {
+    fn end(&mut self) -> ByteResult<()> {
         self.check("end")
     }
-    fn finish(mut self, m: Vec<u8>) -> Result<Self> {
+    fn finish(mut self, m: Vec<u8>) -> ByteResult<Self> {
         self.finishes.set(self.finishes.get() + 1);
         self.check("finish")?;
         self.manifest = m;
@@ -81,17 +82,17 @@ impl Read for Probe<'_> {
     }
 }
 impl Files for Fixture {
-    fn count(&self) -> Result<usize> {
+    fn count(&self) -> ByteResult<usize> {
         Ok(self.files.len())
     }
-    fn reader(&self, part: Part) -> Result<impl Read + '_> {
+    fn reader(&self, part: Part) -> ByteResult<impl Read + '_> {
         if matches!(part, Part::Collection(_)) {
             self.collection_requests
                 .set(self.collection_requests.get() + 1);
         }
         let data = match part {
             Part::Manifest => &self.manifest,
-            Part::Collection(i) => self.files.get(i as usize).ok_or(Source)?,
+            Part::Collection(i) => self.files.get(i as usize).ok_or(Fault::Source)?,
         };
         Ok(Probe {
             data,

@@ -16,75 +16,10 @@ const MANIFEST: &str = concat!(
 
 use crate::{
     Database, DbSchema, Document, Edit, Error, Limits, Model, Type, View,
-    plain::{self, Files, Part, SnapshotError, Stage},
+    bytes::{MemoryFiles, MemoryStage},
+    plain::{self, SnapshotError},
 };
 use serde_json::json;
-use std::io::Read;
-
-struct MemoryFiles {
-    manifest: Vec<u8>,
-    blobs: Vec<Vec<u8>>,
-}
-
-impl Files for MemoryFiles {
-    fn count(&self) -> Result<usize, SnapshotError> {
-        Ok(self.blobs.len())
-    }
-    fn reader(&self, part: Part) -> Result<impl Read + '_, SnapshotError> {
-        let bytes = match part {
-            Part::Manifest => &self.manifest,
-            Part::Collection(slot) => self
-                .blobs
-                .get(usize::from(slot))
-                .ok_or(SnapshotError::Source)?,
-        };
-        Ok(bytes.as_slice())
-    }
-}
-
-struct MemoryStage {
-    blobs: Vec<Vec<u8>>,
-    current: Option<Vec<u8>>,
-}
-
-impl MemoryStage {
-    fn new() -> Self {
-        Self {
-            blobs: vec![],
-            current: None,
-        }
-    }
-}
-
-impl Stage for MemoryStage {
-    type Files = MemoryFiles;
-    fn begin(&mut self, slot: u16) -> Result<(), SnapshotError> {
-        assert!(self.current.is_none());
-        assert_eq!(usize::from(slot), self.blobs.len());
-        self.current = Some(vec![]);
-        Ok(())
-    }
-    fn push(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
-        self.current
-            .as_mut()
-            .expect("begin before push")
-            .extend_from_slice(bytes);
-        Ok(())
-    }
-    fn end(&mut self) -> Result<(), SnapshotError> {
-        self.blobs
-            .push(self.current.take().expect("begin before end"));
-        Ok(())
-    }
-    fn finish(self, manifest: Vec<u8>) -> Result<MemoryFiles, SnapshotError> {
-        assert!(self.current.is_none());
-        Ok(MemoryFiles {
-            manifest,
-            blobs: self.blobs,
-        })
-    }
-}
-
 fn catalog() -> DbSchema {
     let books = Model::closed("books")
         .primary_key("id", Type::Text)

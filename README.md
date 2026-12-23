@@ -19,6 +19,78 @@ and in Node. The native recipe also runs the documentation examples and
 compile-time checks. `just test` runs both. The bare WASM harness reports failure
 through its exit status and does not print individual test names.
 
+On Linux, `just check`, `just test-native` and `just build` also lint, test
+and build the optional `local-git` feature. The Linux tests require overlayfs,
+openat2, directory sync, advisory locks and a writable private scratch
+directory under the system temporary directory. They fail on unsupported hosts.
+Default library builds and WebAssembly keep their memory-only dependencies.
+
+### Experimental Linux storage
+
+Use disposable **synthetic plaintext only**. History and abandoned objects
+can retain deleted records indefinitely. Disk use can grow without bound.
+There is no encryption, rollback protection or production durability guarantee.
+
+On Linux ARM64 with local overlayfs and a SHA-256 capable Git at
+`/usr/bin/git`, run `just smoke`. A supervisor creates a private directory,
+then separate processes create a repository, save an edit and reopen it.
+The test checks the generated files with Git. The adapter never runs Git.
+`just test` includes the same journey, interruption tests and fault checks.
+Child tests listed as ignored run explicitly under their supervisors.
+
+Enable `local-git` to use `json_vault::local_git`. Run these blocking calls
+off the UI thread. Give `LocalGit::qualify` an absolute path to a stable,
+trusted directory (0700). It pins the parent and probes storage using fresh
+scratch space. Only cooperating, forward-only writers may change this
+namespace. Never move or replace paths, run Git maintenance or use remote
+storage. Only the trial's bare SHA-256 layout is supported. A failed operation
+can leave private `.vault-stage-` siblings or files under `jv-tmp`.
+
+Prepare one plan using the appropriate path.
+
+- **New repository.** Create a database in memory and call
+   `git.prepare_plain_create("library.git", &db.view())`. Use a UTF-8
+   basename of 1–128 bytes. The prefix `.vault-stage-` is reserved
+   regardless of ASCII case.
+- **Existing repository.** Call `git.open_plain("library.git", schema, limits)`. This
+   verifies the current snapshot without reading history and returns a clean
+   database and opaque head. Compare that head with independent evidence
+   before trusting the data. A complete replacement or rollback can pass
+   internal checks.
+   To save, pin `let view = db.view();` and call
+   `git.prepare_plain_save(&head, &view)`. This replaces the whole snapshot.
+   You must pair the intended view and destination. Any database with the
+   same schema can supply the view. Its limits must admit both snapshots.
+   Verification can return `LimitExceeded` before detecting a stale head.
+
+Publish either plan in this order.
+
+1. Retain `plan.receipt().to_bytes()` outside the repository
+   before dispatch. Keep the original qualified parent in the supervisor.
+   Index receipts by destination and attempt. Never overwrite an outstanding
+   receipt. Dispatch only after the supervisor acknowledges retention.
+2. Call `plan.publish()` once. On success pair the new head with the
+   submitted view's revision. Later edits may still be unsaved even when
+   `dirty_keys()` is empty, because it compares against the original load.
+   Keep the draft on rejection. A conflict requires inspection.
+
+For `Unknown` or a lost reply, stop automatic saves. Recover the trusted
+receipt with `Receipt::from_bytes` and call
+`git.resolve_plain("library.git", schema, limits, &receipt, publisher)`
+on the original parent. Use `Publisher::Stopped` only after the consuming
+call returned or the sole worker was positively reaped, with no pending,
+forked or delegated copy able to publish. Otherwise use `Publisher::Unknown`.
+Timeouts and lock acquisition cannot prove termination.
+
+- `Confirmed(head)` covers only that submitted revision. After process loss,
+  reopen and compare the head. Receipts cannot recover unsaved edits.
+- `Unchanged` allows explicit preparation against the same base.
+- For `Unresolved`, any error including `Busy`, lost parent continuity or
+  missing evidence, keep the receipt and later edits for inspection. A later
+  head may follow a successful attempt. Never retry blindly.
+
+### In-memory input
+
 Use synthetic data constructed in Rust. The loader accepts
 `serde_json::Value` documents. Duplicate object members and original
 number spellings cannot be checked after construction. Do not feed it
@@ -444,14 +516,9 @@ in-memory database. Reads from storage travel in the opposite direction.
                         Local Git      Other
 ```
 
-1. **Plaintext and local Git.** An explicit plaintext profile for synthetic
-   data comes first. Opening a saved vault will pin one current revision,
-   check the manifest’s DB schema version and complete file list, then
-   stream the named JSONL files with size and hash checks. Decode into a
-   private candidate and validate all collections together before exposing
-   a clean view. This needs neither history replay nor a transaction per row.
-   Save will publish against an expected destination revision. Reopen will
-   verify the stored result.
+1. **Plaintext and local Git.** The [Linux trial](#experimental-linux-storage)
+   verifies the current manifest and ordered files together before exposing
+   a clean view. It buffers a bounded snapshot in memory.
 2. **Encryption and local recovery.** A client codec will support selectable
    encryption without silently falling back to plaintext. A Session will
    coordinate working edits and explicit saves. Optional recovery will keep

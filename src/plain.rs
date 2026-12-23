@@ -1,4 +1,4 @@
-//! Test-only plaintext snapshot. Adapters pin one immutable set and reject
+//! Synthetic plaintext snapshot. Adapters pin one immutable set and reject
 //! aliases or extra entries. Digests do not authenticate the manifest.
 use crate::{
     Database, DbSchema, Error, Limits, State, View,
@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 mod parse;
+#[cfg(test)]
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,24 +33,17 @@ impl From<Error> for SnapshotError {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Part {
-    Manifest,
-    Collection(u16),
-}
-pub(crate) trait Files {
-    fn count(&self) -> Result<usize>;
-    fn reader(&self, part: Part) -> Result<impl Read + '_>;
-}
-pub(crate) trait Stage: Sized {
-    type Files: Files;
-    fn begin(&mut self, slot: u16) -> Result<()>;
-    fn push(&mut self, bytes: &[u8]) -> Result<()>;
-    fn end(&mut self) -> Result<()>;
-    fn finish(self, manifest: Vec<u8>) -> Result<Self::Files>;
+use crate::bytes::{Fault, Files, MANIFEST, Part, SLOTS, Stage};
+
+impl From<Fault> for SnapshotError {
+    fn from(error: Fault) -> Self {
+        match error {
+            Fault::Source => Source,
+            Fault::Limit => LimitExceeded,
+        }
+    }
 }
 
-const MANIFEST: usize = 512 * 1024;
 const CHUNK: usize = 16 * 1024;
 
 fn encode(mut value: Value) -> Vec<u8> {
@@ -74,16 +68,24 @@ fn shape(s: &Shape) -> Value {
         }
     }
 }
-fn binding(state: &State) -> String {
-    let models: Vec<_> = state
-        .tables
-        .iter()
-        .map(|(name, table)| {
-            let m = &table.model;
-            json!([name, m.id, shape(&m.root), m.references, m.indexes])
-        })
+pub(crate) fn binding(state: &State) -> String {
+    fingerprint(
+        state.version,
+        state
+            .tables
+            .iter()
+            .map(|(name, table)| (name, table.model.as_ref())),
+    )
+}
+
+pub(crate) fn fingerprint<'a>(
+    version: u32,
+    models: impl Iterator<Item = (&'a String, &'a crate::Definition)>,
+) -> String {
+    let models: Vec<_> = models
+        .map(|(name, m)| json!([name, m.id, shape(&m.root), m.references, m.indexes]))
         .collect();
-    hex(Sha256::digest(encode(json!([state.version, models]))))
+    hex(Sha256::digest(encode(json!([version, models]))))
 }
 
 pub(crate) fn write<S: Stage>(view: &View, mut stage: S) -> Result<S::Files> {
@@ -113,7 +115,7 @@ pub(crate) fn write<S: Stage>(view: &View, mut stage: S) -> Result<S::Files> {
     if manifest.len() > MANIFEST {
         return Err(LimitExceeded);
     }
-    stage.finish(manifest)
+    Ok(stage.finish(manifest)?)
 }
 
 fn read(reader: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
@@ -266,7 +268,7 @@ fn load_file(state: &mut State, file: File<'_>, mut reader: impl Read) -> Result
 pub(crate) fn open(schema: DbSchema, limits: Limits, files: &impl Files) -> Result<Database> {
     let mut state = State::start(schema, limits, 0)?;
     let count = files.count()?;
-    if count > 256 {
+    if count > SLOTS {
         return Err(LimitExceeded);
     }
     let manifest = canonical(&read_manifest(files.reader(Part::Manifest)?)?, None)?;

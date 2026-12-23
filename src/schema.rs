@@ -20,13 +20,15 @@ fn name(s: &str) -> Result<String, Error> {
 // The fluent builders keep the first failure until build(). Check shape
 // before linking another subtree so even rejected shapes drop at bounded depth.
 pub struct Type(Result<Shape, Error>);
-#[cfg_attr(test, derive(Clone, PartialEq))]
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Shape {
     pub kind: Kind,
     nodes: usize,
     depth: usize,
 }
-#[cfg_attr(test, derive(Clone, PartialEq))]
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum Kind {
     Text,
     Integer,
@@ -94,7 +96,8 @@ impl Type {
 }
 
 pub struct Model(Result<Definition, Error>);
-#[cfg_attr(test, derive(Clone, PartialEq))]
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Definition {
     collection: String,
     pub root: Shape,
