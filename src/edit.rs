@@ -102,16 +102,7 @@ impl Database {
         base: Revision,
         prepare: impl FnOnce(&State) -> Result<(Changes, Budget), Error>,
     ) -> Result<Outcome, Error> {
-        let _guard = match self.0.writer.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => return Err(Error::Busy),
-            Err(TryLockError::Poisoned(error)) => {
-                // Only exclusion lives here. Snapshot access has its own lock.
-                let guard = error.into_inner();
-                self.0.writer.clear_poison();
-                guard
-            }
-        };
+        let _guard = reserve(&self.0.writer)?;
         let current = self.0.snapshot();
         if base != current.revision {
             return Err(Error::Stale);
@@ -124,21 +115,46 @@ impl Database {
                 revision: base,
             });
         }
+        let next = current.stage(&self.0.base, &changes, budget)?;
+        let revision = next.revision.clone();
+        *self.0.current.write().unwrap() = next;
+        Ok(Outcome { changed, revision })
+    }
+}
 
+pub(super) fn reserve(
+    writer: &std::sync::Mutex<()>,
+) -> Result<std::sync::MutexGuard<'_, ()>, Error> {
+    let guard = match writer.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return Err(Error::Busy),
+        Err(TryLockError::Poisoned(error)) => {
+            // Only exclusion lives here. Snapshot access has its own lock.
+            let guard = error.into_inner();
+            writer.clear_poison();
+            guard
+        }
+    };
+    Ok(guard)
+}
+
+impl State {
+    pub(super) fn stage(
+        &self,
+        original_base: &State,
+        changes: &Changes,
+        budget: Budget,
+    ) -> Result<Arc<State>, Error> {
         #[cfg(test)]
         work(|w| {
-            w.tables += current.tables.len();
-            w.index_handles += current
-                .tables
-                .values()
-                .map(|t| t.indexes.len())
-                .sum::<usize>();
-            w.dirty += current.dirty.len();
+            w.tables += self.tables.len();
+            w.index_handles += self.tables.values().map(|t| t.indexes.len()).sum::<usize>();
+            w.dirty += self.dirty.len();
         });
-        let mut next = (*current).clone();
+        let mut next = self.clone();
         next.budget = budget;
-        for ((collection, id), new) in &changes {
-            let old = current.tables[collection].rows.get(id.as_str());
+        for ((collection, id), new) in changes {
+            let old = self.tables[collection].rows.get(id.as_str());
             let table = next.tables.get_mut(collection).unwrap();
             let key: Arc<str> = Arc::from(id.as_str());
             table.update_indexes(&key, old.map(AsRef::as_ref), new.as_deref());
@@ -152,7 +168,7 @@ impl Database {
             } else {
                 rows.remove(id.as_str());
             }
-            let original = self.0.base.tables[collection].rows.get(id.as_str());
+            let original = original_base.tables[collection].rows.get(id.as_str());
             let dirty_key = (collection.clone(), id.clone());
             if original.map(|row| &row.document) == new.as_ref().map(|row| &row.document) {
                 next.dirty.remove(&dirty_key);
@@ -160,16 +176,11 @@ impl Database {
                 next.dirty.insert(dirty_key);
             }
         }
-        next.check_links(&current, &changes)?;
+        next.check_links(self, changes)?;
         next.revision = Revision::fresh();
-        let revision = next.revision.clone();
-        let snapshot = Arc::new(next);
-        *self.0.current.write().unwrap() = snapshot;
-        Ok(Outcome { changed, revision })
+        Ok(Arc::new(next))
     }
-}
 
-impl State {
     pub(super) fn prepare(
         &self,
         edits: impl ExactSizeIterator<Item = Result<Edit, Error>>,

@@ -162,16 +162,24 @@ impl Query {
         mut callback: impl FnMut(&mut Document) -> Result<(), Error>,
     ) -> Result<Outcome, Error> {
         let db = self.writer.as_ref().ok_or(Error::ReadOnly)?;
-        db.write(self.snapshot.revision.clone(), |current| {
-            let table = &self.snapshot.tables[&self.collection];
-            // The pinned index keeps membership fixed while the shared
-            // preparation loop checks each output before requesting another.
-            let edits = self.matches()?.map(|id| {
-                let document = table.owned(id).expect("indexed row");
-                Edit::transform(&self.collection, id, document, &mut callback)
-            });
-            current.prepare(edits, Some(current.limits.selection_bytes))
+        db.write(self.snapshot.revision.clone(), |_| {
+            self.prepare_update(&mut callback)
         })
+    }
+
+    pub(super) fn prepare_update(
+        &self,
+        mut callback: impl FnMut(&mut Document) -> Result<(), Error>,
+    ) -> Result<(crate::edit::Changes, crate::validation::Budget), Error> {
+        let table = &self.snapshot.tables[&self.collection];
+        // The pinned index keeps membership fixed while the shared
+        // preparation loop checks each output before requesting another.
+        let edits = self.matches()?.map(|id| {
+            let document = table.owned(id).expect("indexed row");
+            Edit::transform(&self.collection, id, document, &mut callback)
+        });
+        self.snapshot
+            .prepare(edits, Some(self.snapshot.limits.selection_bytes))
     }
 
     fn matches(&self) -> Result<impl ExactSizeIterator<Item = &str>, Error> {

@@ -6,6 +6,8 @@ mod limits;
 mod query;
 #[cfg(test)]
 mod query_tests;
+#[cfg(test)]
+mod replay;
 mod schema;
 #[cfg(test)]
 mod tests;
