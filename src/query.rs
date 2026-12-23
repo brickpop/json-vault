@@ -5,9 +5,6 @@ use std::{
     sync::Arc,
 };
 
-const SELECTED_BYTES: usize = 8 * MIB;
-const MATCHES: usize = 10_000;
-
 #[derive(Default, Clone)]
 pub(super) struct Bucket {
     ids: Arc<BTreeSet<Arc<str>>>,
@@ -173,7 +170,7 @@ impl Query {
                 let document = table.owned(id).expect("indexed row");
                 Edit::transform(&self.collection, id, document, &mut callback)
             });
-            current.prepare(edits, Some(SELECTED_BYTES))
+            current.prepare(edits, Some(current.limits.selection_bytes))
         })
     }
 
@@ -199,9 +196,12 @@ impl Query {
         #[cfg(test)]
         count(Visit::Lookup);
         static EMPTY: BTreeSet<Arc<str>> = BTreeSet::new();
+        let limits = self.snapshot.limits;
         let ids = match table.indexes[field].get(value.as_str()) {
             None => &EMPTY,
-            Some(bucket) if bucket.ids.len() > MATCHES || bucket.bytes > SELECTED_BYTES => {
+            Some(bucket)
+                if bucket.ids.len() > limits.matches || bucket.bytes > limits.selection_bytes =>
+            {
                 return Err(Error::LimitExceeded);
             }
             Some(bucket) => bucket.ids.as_ref(),

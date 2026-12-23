@@ -31,7 +31,7 @@ Trial limits include 256 models, 256 fields per object, 4,096 total shape
 nodes, 4,096 references and indexes combined, depth 8 including the root
 and 256 UTF-8 bytes per name or ID.
 Use nonempty text IDs and signed 64-bit integers. Each row allows 65,536
-values and 1 MiB of compact JSON. A load allows 100,000 rows, 2 million
+values and 1 MiB of compact JSON. A database allows 2 million
 values, 64 MiB of decoded strings including keys and 64 MiB of compact
 JSON. Up to 16 text indexes per model share a budget of 1 million entries
 and 64 MiB of IDs, values and four framing bytes per entry.
@@ -56,9 +56,9 @@ An edition lives inside its book. The catalog requires every field below
 and rejects undeclared fields on load and on every write. This covers
 the root, nested objects and objects inside arrays.
 
-To run the walkthrough, put the Rust fragments in order in
-`tests/walkthrough.rs` in this checkout, skipping the separate
-`thrillers` helper. Run `just test`. The catalog uses the crate’s existing
+Copy the Rust blocks in order into `tests/walkthrough.rs`. Skip both the
+separate one-match limits trial and the `thrillers` helper. Run
+`just test`. The catalog uses the crate’s existing
 `serde_json` dependency.
 
 ```rust
@@ -125,6 +125,36 @@ This creates a clean in-memory baseline. For an empty catalog, pass an
 empty vector (`vec![]`) instead. Importing rows into a live database is a separate
 atomic edit. It must preserve unrelated records.
 
+### Configure limits for one database
+
+Keep `Database::memory` in the walkthrough. It uses
+`json_vault::Limits::default()` so both books fit in one selection.
+
+For a separate trial, use a fresh catalog schema and the same four input
+rows. Load them with a one-match limit and check the result directly.
+
+```rust
+let limits = json_vault::Limits::default().max_matches(1);
+let small = Database::memory_with_limits(schema, rows.into(), limits)?;
+let books = small.collection("books")?;
+let thrillers = books.find().where_eq("genre", "Thriller").collect();
+assert!(matches!(thrillers, Err(Error::LimitExceeded)));
+assert!(books.get("b1")?.is_some());
+```
+
+| Setter | Default | Inclusive range for synthetic trials |
+|---|---:|---:|
+| `max_rows` across all collections | 100,000 | 1–200,000 |
+| `max_matches` per selection | 10,000 | 1–20,000 |
+| `max_selection_bytes` in compact UTF-8 JSON bytes | 8,388,608 | 1–16,777,216 |
+
+These defaults and maxima are provisional. Set limits in trusted application
+code. Each setter replaces only its own value. The constructor checks the
+final settings before inspecting rows and returns `InvalidLimits` for any
+out-of-range value. The database and its views keep those settings for
+their lifetime. Raising one limit leaves all other checks in force,
+including the fixed operation count for `apply`.
+
 ### Read a book and find its author’s books
 
 A collection from `db.view()` stays pinned to a read-only snapshot. A live
@@ -186,14 +216,13 @@ At `collect()`, argument errors take precedence in this order.
 3. For an indexed reference, an empty ID returns `InvalidBound` and an
    ID above 256 UTF-8 bytes returns `LimitExceeded`. Ordinary text may be empty.
 
-The 10,000-match and 8 MiB limits are provisional for synthetic trials.
 The loader builds ordered ID lists for each indexed value. Each list
 tracks the total compact JSON size of its complete rows including IDs,
-excluding array framing. More than 10,000 matches or more than 8 MiB
+excluding array framing. Exceeding either configured selection limit
 returns `LimitExceeded` before reading or copying any document.
 
-`update_many` uses the same selection limits and a separate 8 MiB output
-budget including unchanged documents. Each output must still fit 1 MiB.
+`update_many` checks the same selection limits, then applies the byte limit
+again to all outputs including unchanged documents. Each output must still fit 1 MiB.
 Sorting, skip, limit and other comparisons are deferred.
 
 ### Move both books and remove their former author

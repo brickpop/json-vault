@@ -2,6 +2,7 @@
 mod edit;
 #[cfg(test)]
 mod edit_tests;
+mod limits;
 mod query;
 #[cfg(test)]
 mod query_tests;
@@ -11,6 +12,7 @@ mod tests;
 mod validation;
 
 pub use edit::{Edit, Outcome, Revision};
+pub use limits::Limits;
 pub use query::Query;
 pub use schema::{Builder, DbSchema, Model, Type};
 use schema::{Definition, NAME};
@@ -28,6 +30,7 @@ pub enum Error {
     Duplicate,
     Reference,
     LimitExceeded,
+    InvalidLimits,
     UnsupportedQuery,
     InvalidBound,
     Stale,
@@ -53,6 +56,7 @@ struct Table {
 type Key = (String, String);
 #[derive(Clone)]
 struct State {
+    limits: Limits,
     tables: BTreeMap<String, Table>,
     budget: Budget,
     revision: Revision,
@@ -93,19 +97,35 @@ impl Database {
     /// and duplicate object member detection belong to the input adapter.
     /// Takes an already materialized finite batch. An error still requires
     /// visiting the remaining values to dispose of them without recursion.
-    pub fn memory(schema: DbSchema, mut rows: Vec<(&str, Document)>) -> Result<Self, Error> {
-        Self::load(schema, &mut rows).inspect_err(|_| {
+    pub fn memory(schema: DbSchema, rows: Vec<(&str, Document)>) -> Result<Self, Error> {
+        Self::memory_with_limits(schema, rows, Limits::default())
+    }
+
+    /// Pin the caller's limits for this database and all its views.
+    /// Invalid settings return Error::InvalidLimits before row validation.
+    pub fn memory_with_limits(
+        schema: DbSchema,
+        mut rows: Vec<(&str, Document)>,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        Self::load(schema, &mut rows, limits).inspect_err(|_| {
             for (_, row) in rows {
                 validation::discard(row);
             }
         })
     }
 
-    fn load(schema: DbSchema, rows: &mut [(&str, Document)]) -> Result<Self, Error> {
-        if rows.len() > validation::ROWS {
+    fn load(
+        schema: DbSchema,
+        rows: &mut [(&str, Document)],
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        limits.validate()?;
+        if rows.len() > limits.rows {
             return Err(Error::LimitExceeded);
         }
         let mut state = State {
+            limits,
             tables: BTreeMap::new(),
             budget: Budget::default(),
             revision: Revision::fresh(),
@@ -127,7 +147,7 @@ impl Database {
                 return Err(Error::LimitExceeded);
             }
             let table = state.tables.get_mut(*collection).ok_or(Error::Collection)?;
-            let (id, cost) = state.budget.validate(&table.model, row)?;
+            let (id, cost) = state.budget.validate(&table.model, row, limits.rows)?;
             match Arc::make_mut(&mut table.rows).entry(Arc::from(id)) {
                 Entry::Vacant(slot) => {
                     slot.insert(Arc::new(Row {

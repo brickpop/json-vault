@@ -275,3 +275,57 @@ fn moving_one_link_copies_the_destination_count_map() {
         1
     );
 }
+
+fn nodes_with_limits(count: usize, max_rows: usize) -> Database {
+    let schema = DbSchema::new(1)
+        .add_model(Model::closed("nodes").primary_key("id", Type::Text))
+        .build()
+        .unwrap();
+    let rows = (0..count)
+        .map(|i| ("nodes", json!({"id":i.to_string()})))
+        .collect();
+    Database::memory_with_limits(schema, rows, Limits::default().max_rows(max_rows)).unwrap()
+}
+
+#[test]
+fn raised_row_limit_keeps_the_operation_cap() {
+    let db = nodes_with_limits(100_001, 200_000);
+    let revision = db.view().revision();
+    // At most 18 bytes per operation including the collection name.
+    let missing = |n| {
+        (0..n)
+            .map(|i| Edit::delete("nodes", &format!("missing{i}")))
+            .collect()
+    };
+    assert_eq!(
+        db.apply(revision.clone(), missing(100_000))
+            .unwrap()
+            .changed,
+        0
+    );
+    assert_eq!(db.view().revision(), revision);
+    assert!(matches!(
+        db.apply(revision.clone(), missing(100_001)),
+        Err(Error::LimitExceeded)
+    ));
+    assert_eq!(db.view().revision(), revision);
+    assert!(db.view().dirty_keys().is_empty());
+}
+
+#[test]
+fn single_row_limit_allows_a_swap_in_either_order() {
+    for reverse in [false, true] {
+        let db = nodes_with_limits(1, 1);
+        let mut edits = vec![
+            Edit::delete("nodes", "0"),
+            Edit::put("nodes", json!({"id":"1"})),
+        ];
+        if reverse {
+            edits.reverse();
+        }
+        assert_eq!(db.apply(db.view().revision(), edits).unwrap().changed, 2);
+        let nodes = db.collection("nodes").unwrap();
+        assert!(nodes.get("0").unwrap().is_none());
+        assert!(nodes.get("1").unwrap().is_some());
+    }
+}

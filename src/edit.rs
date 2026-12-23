@@ -1,7 +1,7 @@
 use crate::{
     Database, Document, Error, Key, Row, State, check_id,
     schema::NAME,
-    validation::{self, Budget, MIB, ROWS, charge},
+    validation::{self, Budget, MIB, charge},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -175,7 +175,7 @@ impl State {
         edits: impl ExactSizeIterator<Item = Result<Edit, Error>>,
         output_limit: Option<usize>,
     ) -> Result<(Changes, Budget), Error> {
-        if edits.len() > ROWS {
+        if edits.len() > 100_000 {
             return Err(Error::LimitExceeded);
         }
         let mut seen = BTreeSet::new();
@@ -243,7 +243,7 @@ impl State {
         }
         // Check the final aggregate independent of delete/insert order.
         for row in changes.values().flatten() {
-            budget.add(row.cost)?;
+            budget.add(row.cost, self.limits.rows)?;
         }
         Ok((changes, budget))
     }

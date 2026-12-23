@@ -5,7 +5,6 @@ use crate::{
 use Error::{Document as Invalid, LimitExceeded};
 use std::io::{self, Write};
 
-pub(super) const ROWS: usize = 100_000;
 pub(super) const MIB: usize = 1 << 20;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Budget {
@@ -38,8 +37,8 @@ impl Write for Size {
 }
 
 impl Budget {
-    pub fn add(&mut self, cost: Self) -> Result<(), Error> {
-        charge(&mut self.rows, cost.rows, ROWS)?;
+    pub fn add(&mut self, cost: Self, max_rows: usize) -> Result<(), Error> {
+        charge(&mut self.rows, cost.rows, max_rows)?;
         charge(&mut self.values, cost.values, 2_000_000)?;
         charge(&mut self.strings, cost.strings, 64 * MIB)?;
         charge(&mut self.encoded, cost.encoded, 64 * MIB)?;
@@ -60,10 +59,11 @@ impl Budget {
         &mut self,
         model: &Definition,
         row: &'a Document,
+        max_rows: usize,
     ) -> Result<(&'a str, Self), Error> {
         let mut cost = Self::default();
         let id = cost.measure(model, row)?;
-        self.add(cost)?;
+        self.add(cost, max_rows)?;
         Ok((id, cost))
     }
 
@@ -169,7 +169,7 @@ mod tests {
             entries: 999_998,
             material: 64 * MIB - 15,
         };
-        assert!(b.validate(model, &row).is_ok());
+        assert!(b.validate(model, &row, 1).is_ok());
         assert_eq!(
             (b.values, b.strings, b.encoded, b.entries, b.material),
             (2_000_000, 64 * MIB, 64 * MIB, 1_000_000, 64 * MIB)
@@ -196,7 +196,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert!(matches!(b.validate(model, &row), Err(LimitExceeded)));
+            assert!(matches!(b.validate(model, &row, 1), Err(LimitExceeded)));
         }
     }
 }
