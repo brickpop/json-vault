@@ -6,7 +6,7 @@ use Error::{Document as Invalid, LimitExceeded};
 use std::io::{self, Write};
 
 pub(super) const ROWS: usize = 100_000;
-const MIB: usize = 1 << 20;
+pub(super) const MIB: usize = 1 << 20;
 #[derive(Default)]
 pub(super) struct Budget {
     values: usize,
@@ -41,7 +41,7 @@ impl Budget {
         &mut self,
         model: &Definition,
         row: &'a Document,
-    ) -> Result<&'a str, Error> {
+    ) -> Result<(&'a str, usize), Error> {
         self.visit(&model.root, row, &mut 0)?;
         let mut bytes = Size::default();
         serde_json::to_writer(&mut bytes, row).map_err(|_| LimitExceeded)?;
@@ -51,13 +51,13 @@ impl Budget {
         for field in model.references.keys() {
             check_id(row[field].as_str().ok_or(Invalid)?)?;
         }
-        // Reserve logical index costs without allocating unused query buckets.
+        // Charge every index entry before building buckets.
         for field in &model.indexes {
             charge(&mut self.entries, 1, 1_000_000)?;
             let component = row[field].as_str().ok_or(Invalid)?;
             charge(&mut self.material, id.len() + component.len() + 4, 64 * MIB)?;
         }
-        Ok(id)
+        Ok((id, bytes.0))
     }
     // A checked schema bounds recursion, even for an over-deep input.
     fn visit(&mut self, shape: &Shape, value: &Document, count: &mut usize) -> Result<(), Error> {

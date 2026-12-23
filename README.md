@@ -3,18 +3,20 @@
 JSON Vault loads an in-memory database for Rust on native targets and
 WebAssembly. Build a closed schema, load all collections together with
 `Database::memory`, then use `collection` and `get` on the database or
-a view. Each lookup returns an owned document. Index declarations and
-their size limits are checked at load. Queries and writes below are a
-**design preview** and the complete example does not compile yet.
+a view. Use `find().where_eq(field, value).collect()` for an indexed text
+or reference lookup. Results are owned copies. Writes, callbacks and
+revisions remain a **design preview**. The full guide includes those
+future operations and does not compile as a single program yet.
 
-## Run the loader
+## Run the loader and indexed reads
 
 Install stable Rust with Cargo, rustfmt, Clippy, a native linker, Node.js
 and just. Run `rustup target add wasm32-unknown-unknown` once. From
 the repository root use `just` to list tasks, `just check` to check formatting
 and lint both targets, and `just build` for both release libraries.
 `just test-native` and `just test-wasm` run the same Rust tests on the host
-and in Node. `just test` runs both. The bare WASM harness reports failure
+and in Node. The native recipe also runs the documentation examples and
+compile-time checks. `just test` runs both. The bare WASM harness reports failure
 through its exit status and does not print individual test names.
 
 Use synthetic data constructed in Rust. The loader accepts
@@ -142,7 +144,25 @@ The first lookup returns *Tides*. Changing the copy has no effect until
 a write succeeds. Calling `find()` pins its source revision without locking
 out writers. Collecting a held query later still reads that revision.
 
-### Proposed query limits
+### Indexed reads available now
+
+This helper is a separate example for either target. Keep its imports
+separate from the catalog walkthrough.
+
+```rust
+use json_vault::{Database, Document, Error};
+
+fn thrillers(db: &Database) -> Result<Vec<Document>, Error> {
+    let books = db.collection("books")?;
+    books.find().where_eq("genre", "Thriller").collect()
+}
+```
+
+Both collection paths expose the same immutable data today. A query
+keeps its snapshot alive after the database and collection handles drop.
+A missing value returns an empty vector.
+
+### Query limits
 
 Use one `where_eq` on a required top-level field with a single-field index.
 Here `authorId` compares a reference ID and `genre` compares ordinary text.
@@ -151,24 +171,24 @@ normalization. Reads and callbacks follow ascending ID order by those same
 bytes, so *Tides* comes before *Wind*.
 
 The method takes strings only. Other argument types fail to compile.
-An empty reference is invalid. Empty ordinary text is allowed. Reject
-unknown, nested, unindexed, non-text and optional fields, even if every
-row supplies the optional value. Reject missing or repeated filters.
-There is no fallback scan. Other comparisons, sorting, skip and limit
-are deferred. Pagination cannot reduce the work charged.
+At `collect()`, argument errors take precedence in this order.
 
-These trial limits for both targets still need review and measurement.
+1. Any field name above 256 UTF-8 bytes or value above 1 MiB returns
+   `LimitExceeded`, including on a second or later filter.
+2. Missing or repeated filters and unsupported fields return
+   `UnsupportedQuery`. There is no fallback scan.
+3. For an indexed reference, an empty ID returns `InvalidBound` and an
+   ID above 256 UTF-8 bytes returns `LimitExceeded`. Ordinary text may be empty.
 
-- Allow up to 256 UTF-8 bytes each for field names and reference IDs,
-  and 1 MiB for ordinary text operands.
-- Both `collect` and `update_many` allow up to 10,000 matching index
-  entries, selected IDs and result rows. Inspect one extra matching entry
-  only to detect overflow, without fetching its document.
-- Allow up to 8 MiB of selected documents in total. Count complete compact
-  canonical UTF-8 JSON, including IDs and excluding outer array framing.
-  Reject excess input before returning any rows or calling any callback.
-- Apply a separate 8 MiB total to transformed documents, including
-  unchanged ones. Exceeding it during callbacks aborts the entire write.
+The 10,000-match and 8 MiB limits are provisional for synthetic trials.
+The loader builds ordered ID lists for each indexed value. Each list
+tracks the total compact JSON size of its complete rows including IDs,
+excluding array framing. More than 10,000 matches or more than 8 MiB
+returns `LimitExceeded` before reading or copying any document.
+
+The proposed `update_many` would use the same selection limits and
+a separate 8 MiB output budget including unchanged documents.
+Sorting, skip, limit and other comparisons are deferred.
 
 ### Move both books and remove their former author
 

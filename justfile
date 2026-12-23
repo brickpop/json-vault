@@ -24,6 +24,7 @@ check:
 [group('test')]
 test-native:
     cargo test --locked --tests
+    cargo test --locked --doc
 
 # Run the same tests in Node’s WebAssembly engine
 [group('test')]

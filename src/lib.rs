@@ -1,4 +1,8 @@
-//! In-memory loader for typed, synthetic JSON documents.
+//! In-memory loader and indexed reads for typed, synthetic JSON documents.
+mod query;
+pub use query::Query;
+#[cfg(test)]
+mod query_tests;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -20,11 +24,19 @@ pub enum Error {
     Duplicate,
     Reference,
     LimitExceeded,
+    UnsupportedQuery,
+    InvalidBound,
+}
+
+struct Row {
+    document: Document,
+    bytes: usize,
 }
 
 struct Table {
     model: Definition,
-    rows: BTreeMap<String, Document>,
+    rows: BTreeMap<String, Row>,
+    indexes: query::Indexes,
 }
 type Snapshot = Arc<BTreeMap<String, Table>>;
 pub struct Database(Snapshot);
@@ -67,6 +79,7 @@ impl Database {
                     Table {
                         model,
                         rows: BTreeMap::new(),
+                        indexes: BTreeMap::new(),
                     },
                 )
             })
@@ -77,10 +90,13 @@ impl Database {
                 return Err(Error::LimitExceeded);
             }
             let table = tables.get_mut(*collection).ok_or(Error::Collection)?;
-            let id = budget.validate(&table.model, row)?;
+            let (id, bytes) = budget.validate(&table.model, row)?;
             match table.rows.entry(id.to_owned()) {
                 Entry::Vacant(slot) => {
-                    slot.insert(std::mem::take(row));
+                    slot.insert(Row {
+                        document: row.take(),
+                        bytes,
+                    });
                 }
                 Entry::Occupied(_) => return Err(Error::Duplicate),
             }
@@ -90,11 +106,14 @@ impl Database {
             for (field, target) in &table.model.references {
                 let targets = &tables[target].rows;
                 for row in table.rows.values() {
-                    if !targets.contains_key(row[field].as_str().ok_or(Error::Document)?) {
+                    if !targets.contains_key(row.document[field].as_str().ok_or(Error::Document)?) {
                         return Err(Error::Reference);
                     }
                 }
             }
+        }
+        for table in tables.values_mut() {
+            table.build_indexes();
         }
         Ok(Self(Arc::new(tables)))
     }
@@ -122,6 +141,6 @@ impl Collection {
     }
     pub fn get(&self, id: &str) -> Result<Option<Document>, Error> {
         check_id(id)?;
-        Ok(self.0[&self.1].rows.get(id).cloned())
+        Ok(self.0[&self.1].owned(id))
     }
 }
