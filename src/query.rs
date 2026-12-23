@@ -1,10 +1,11 @@
-use crate::Row;
 use crate::{Collection, Document, Error, Snapshot, Table, schema::NAME, validation::MIB};
+use crate::{Database, Edit, Outcome, Row, Source};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
+const SELECTED_BYTES: usize = 8 * MIB;
 const MATCHES: usize = 10_000;
 
 #[derive(Default, Clone)]
@@ -100,6 +101,7 @@ impl Table {
 
 /// A selection pinned to the snapshot captured by `find`.
 pub struct Query {
+    writer: Option<Database>,
     snapshot: Snapshot,
     collection: String,
     predicate: Result<Option<(String, String)>, Error>,
@@ -108,6 +110,10 @@ pub struct Query {
 impl Collection {
     pub fn find(&self) -> Query {
         Query {
+            writer: match &self.0 {
+                Source::Live(db) => Some(Database(db.clone())),
+                Source::Pinned(_) => None,
+            },
             snapshot: self.0.snapshot(),
             collection: self.1.clone(),
             predicate: Ok(None),
@@ -145,12 +151,44 @@ impl Query {
 
     /// Return owned documents in ascending ID order or reject the entire selection.
     pub fn collect(self) -> Result<Vec<Document>, Error> {
-        let (field, value) = self.predicate?.ok_or(Error::UnsupportedQuery)?;
         let table = &self.snapshot.tables[&self.collection];
-        if !table.model.indexes.contains(&field) {
+        Ok(self
+            .matches()?
+            .map(|id| table.owned(id).expect("indexed row"))
+            .collect())
+    }
+
+    /// Transform private copies in ID order and publish all changes together.
+    /// Only queries from a live collection can write. Return an error to abort.
+    pub fn update_many(
+        self,
+        mut callback: impl FnMut(&mut Document) -> Result<(), Error>,
+    ) -> Result<Outcome, Error> {
+        let db = self.writer.as_ref().ok_or(Error::ReadOnly)?;
+        db.write(self.snapshot.revision.clone(), |current| {
+            let table = &self.snapshot.tables[&self.collection];
+            // The pinned index keeps membership fixed while the shared
+            // preparation loop checks each output before requesting another.
+            let edits = self.matches()?.map(|id| {
+                let document = table.owned(id).expect("indexed row");
+                Edit::transform(&self.collection, id, document, &mut callback)
+            });
+            current.prepare(edits, Some(SELECTED_BYTES))
+        })
+    }
+
+    fn matches(&self) -> Result<impl ExactSizeIterator<Item = &str>, Error> {
+        let (field, value) = self
+            .predicate
+            .as_ref()
+            .map_err(|e| *e)?
+            .as_ref()
+            .ok_or(Error::UnsupportedQuery)?;
+        let table = &self.snapshot.tables[&self.collection];
+        if !table.model.indexes.contains(field) {
             return Err(Error::UnsupportedQuery);
         }
-        if table.model.references.contains_key(&field) {
+        if table.model.references.contains_key(field) {
             if value.len() > NAME {
                 return Err(Error::LimitExceeded);
             }
@@ -160,21 +198,19 @@ impl Query {
         }
         #[cfg(test)]
         count(Visit::Lookup);
-        let Some(bucket) = table.indexes[&field].get(value.as_str()) else {
-            return Ok(Vec::new());
+        static EMPTY: BTreeSet<Arc<str>> = BTreeSet::new();
+        let ids = match table.indexes[field].get(value.as_str()) {
+            None => &EMPTY,
+            Some(bucket) if bucket.ids.len() > MATCHES || bucket.bytes > SELECTED_BYTES => {
+                return Err(Error::LimitExceeded);
+            }
+            Some(bucket) => bucket.ids.as_ref(),
         };
-        if bucket.ids.len() > MATCHES || bucket.bytes > 8 * MIB {
-            return Err(Error::LimitExceeded);
-        }
-        Ok(bucket
-            .ids
-            .iter()
-            .map(|id| {
-                #[cfg(test)]
-                count(Visit::Entry);
-                table.owned(id).expect("indexed row")
-            })
-            .collect())
+        Ok(ids.iter().map(|id| {
+            #[cfg(test)]
+            count(Visit::Entry);
+            id.as_ref()
+        }))
     }
 }
 

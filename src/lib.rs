@@ -33,6 +33,9 @@ pub enum Error {
     Stale,
     Busy,
     Missing,
+    ReadOnly,
+    /// Trusted, static application label. Never include a document value.
+    Callback(&'static str),
 }
 
 struct Row {

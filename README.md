@@ -5,9 +5,8 @@ WebAssembly. Build a closed schema, load all collections together with
 `Database::memory`, then use `collection` and `get` on the database or
 a view. Use `find().where_eq(field, value).collect()` for an indexed text
 or reference lookup. Results are owned copies. Use `apply` to publish an atomic
-batch against a view’s revision. Filtered writes and callbacks remain
-a **design preview**. The full guide includes those
-future operations and does not compile as a single program yet.
+batch against a view’s revision. Use `update_many` on a live query to edit its
+matches together. Both paths check the revision and publish once.
 
 ## Run the in-memory SDK
 
@@ -45,8 +44,8 @@ and 64 MiB of IDs, values and four framing bytes per entry.
 | Rust on WASM | Install stable Rust with rustup. Run `rustup target add wasm32-unknown-unknown` and `cargo new --lib catalog_web`. Put the same catalog in that crate. A WASM host will call the compiled library. |
 
 Each path prepares an independent caller project only.
-The planned in-memory API needs no Session, async runtime, browser storage,
-Git repository, encryption setup or running server. The proposed example uses
+The in-memory API needs no Session, async runtime, browser storage,
+Git repository, encryption setup or running server. The catalog example uses
 `serde_json::json!` to construct synthetic documents in Rust.
 
 ## Build a library catalog
@@ -57,7 +56,10 @@ An edition lives inside its book. The catalog requires every field below
 and rejects undeclared fields on load and on every write. This covers
 the root, nested objects and objects inside arrays.
 
-Read the fragments in order as one proposed Rust caller.
+To run the walkthrough, put the Rust fragments in order in
+`tests/walkthrough.rs` in this checkout, skipping the separate
+`thrillers` helper. Run `just test`. The catalog uses the crate’s existing
+`serde_json` dependency.
 
 ```rust
 use json_vault::{Database, DbSchema, Edit, Error, Model, Type};
@@ -99,6 +101,7 @@ author, a string in place of a year or an undeclared field rejects the
 whole load. No partly loaded collection becomes visible.
 
 ```rust
+#[test]
 fn run_catalog() -> Result<(), Error> {
     let schema = catalog()?;
     let rows = [
@@ -137,6 +140,7 @@ both books, so the caller turns either missing book into an error.
     let mut second = books.get("b2")?.ok_or(Error::Missing)?;
     let by_ada = books.find().where_eq("authorId", "a1").collect()?;
 
+    assert!(by_ada == [first.clone(), second.clone()]);
     let live_books = db.collection("books")?;
     let selected = live_books.find().where_eq("genre", "Thriller");
 ```
@@ -188,8 +192,8 @@ tracks the total compact JSON size of its complete rows including IDs,
 excluding array framing. More than 10,000 matches or more than 8 MiB
 returns `LimitExceeded` before reading or copying any document.
 
-The proposed `update_many` would use the same selection limits and
-a separate 8 MiB output budget including unchanged documents.
+`update_many` uses the same selection limits and a separate 8 MiB output
+budget including unchanged documents. Each output must still fit 1 MiB.
 Sorting, skip, limit and other comparisons are deferred.
 
 ### Move both books and remove their former author
@@ -243,7 +247,7 @@ map copy grows with the number of rows in the edited table. Both costs
 apply even without a retained view. The database keeps the loaded
 baseline for comparison.
 
-### Edit a filtered selection (design preview)
+### Edit a filtered selection
 
 The earlier `selected` query pinned the revision before the move. Trying
 to write through it now must fail as stale before any callback runs, even
@@ -283,6 +287,8 @@ though the same two books still match. Start a fresh selection explicitly.
     let fresh_index = fresh.find().where_eq("authorId", "a2").collect()?;
     let revision = after.revision();
     let dirty = after.dirty_keys();
+    assert!(held_index == fresh_index && fresh_index.len() == 2);
+    assert!(revision == moved.revision && dirty == before.dirty_keys());
 ```
 
 The first callback privately changes stock from 3 to 2. *Wind* has
@@ -306,6 +312,14 @@ Now restock the same selection in a new operation.
             book["stock"] = 4.into();
             Ok(())
         })?;
+    assert_eq!(restocked.changed, 2);
+    let unchanged = live_books.find()
+        .where_eq("genre", "Thriller")
+        .update_many(|book| {
+            book["stock"] = 4.into();
+            Ok(())
+        })?;
+    assert!(unchanged.changed == 0 && unchanged.revision == restocked.revision);
     Ok(())
 }
 ```
@@ -326,10 +340,24 @@ The writer holds exclusive access through publication. Reads inside a
 callback see only published data. A nested write to the same database
 returns `Busy` immediately. Propagating that error aborts the outer batch.
 
+Queries from `db.view()` always reject updates with `ReadOnly`. A live
+query checks `Busy` then `Stale` before inspecting its predicate. Changing
+or removing the ID returns `Document`. The first callback error or invalid
+output stops iteration. Cross-record checks run on the combined candidate.
+After an error, a fresh query can use the unchanged revision.
+
+Use trusted callbacks and return `Error::Callback` with a static label
+free of document data. Panics propagate. If a native caller catches an
+unwinding callback panic, the private batch is dropped, the published
+snapshot stays intact and a later writer can proceed. There is no panic
+recovery guarantee on WASM or with aborting panics.
+
 ## When unchanged documents matter
 
 A transformation callback proposes edits. Validators decide whether the
-combined result is valid. Register trusted rules in application code.
+combined result is valid. The current SDK checks document shapes, keys,
+limits and references. Custom validators and unique secondary indexes
+below are planned.
 Never execute code loaded from a vault.
 
 - Loading or replacing the database checks the entire candidate, including

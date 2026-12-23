@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, TryLockError},
 };
 
 /// Equality identifies one published snapshot, even after a net reversal.
@@ -43,6 +43,19 @@ fn bounded(value: &str) -> Result<String, Error> {
     Ok(value.to_owned())
 }
 impl Edit {
+    // Own the private copy before calling out. Drop also covers a callback
+    // error or unwind with an arbitrarily deep replacement.
+    pub(super) fn transform(
+        collection: &str,
+        id: &str,
+        document: Document,
+        callback: impl FnOnce(&mut Document) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let mut edit = Self::replace(collection, id, document);
+        callback(edit.document.as_mut().unwrap())?;
+        Ok(edit)
+    }
+
     pub fn put(collection: &str, document: Document) -> Self {
         Self {
             collection: bounded(collection),
@@ -73,18 +86,37 @@ impl Drop for Edit {
     }
 }
 
-type Changes = BTreeMap<Key, Option<Arc<Row>>>;
+pub(super) type Changes = BTreeMap<Key, Option<Arc<Row>>>;
 
 impl Database {
     /// Publish all changes against one current revision. A stale or foreign
     /// token fails even for an empty batch. Missing deletes are no-ops.
     pub fn apply(&self, base: Revision, edits: Vec<Edit>) -> Result<Outcome, Error> {
-        let _guard = self.0.writer.try_lock().map_err(|_| Error::Busy)?;
+        self.write(base, |current| {
+            current.prepare(edits.into_iter().map(Ok), None)
+        })
+    }
+
+    pub(super) fn write(
+        &self,
+        base: Revision,
+        prepare: impl FnOnce(&State) -> Result<(Changes, Budget), Error>,
+    ) -> Result<Outcome, Error> {
+        let _guard = match self.0.writer.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(Error::Busy),
+            Err(TryLockError::Poisoned(error)) => {
+                // Only exclusion lives here. Snapshot access has its own lock.
+                let guard = error.into_inner();
+                self.0.writer.clear_poison();
+                guard
+            }
+        };
         let current = self.0.snapshot();
         if base != current.revision {
             return Err(Error::Stale);
         }
-        let (changes, budget) = current.prepare(edits)?;
+        let (changes, budget) = prepare(&current)?;
         let changed = changes.len();
         if changed == 0 {
             return Ok(Outcome {
@@ -138,7 +170,11 @@ impl Database {
 }
 
 impl State {
-    fn prepare(&self, edits: Vec<Edit>) -> Result<(Changes, Budget), Error> {
+    pub(super) fn prepare(
+        &self,
+        edits: impl ExactSizeIterator<Item = Result<Edit, Error>>,
+        output_limit: Option<usize>,
+    ) -> Result<(Changes, Budget), Error> {
         if edits.len() > ROWS {
             return Err(Error::LimitExceeded);
         }
@@ -146,7 +182,9 @@ impl State {
         let mut changes = Changes::new();
         let mut input = 0;
         let mut budget = self.budget;
-        for mut edit in edits {
+        let mut output = 0;
+        for edit in edits {
+            let mut edit = edit?;
             let name = edit.collection.as_deref().map_err(|e| *e)?;
             let table = self.tables.get(name).ok_or(Error::Collection)?;
             let id = match &edit.target {
@@ -179,6 +217,9 @@ impl State {
                 }
                 (None, _) => Budget::default(),
             };
+            if let Some(limit) = output_limit {
+                charge(&mut output, cost.encoded, limit)?;
+            }
             charge(&mut input, cost.encoded, 64 * MIB)?;
             let key = (name.to_owned(), id.to_owned());
             if !seen.insert(key.clone()) {

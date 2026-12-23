@@ -1,4 +1,7 @@
 mod common;
+mod selection;
+
+use selection::{item, padded_rows, selection_db};
 
 use common::{catalog, rows};
 use json_vault::{Collection, Database, DbSchema, Document, Error, Model, Type};
@@ -156,24 +159,6 @@ fn universal_limits_precede_shape_then_reference_checks() -> Result<(), Error> {
     Ok(())
 }
 
-fn selection_db(documents: Vec<Document>) -> Result<Database, Error> {
-    let model = Model::closed("items")
-        .primary_key("id", Type::Text)
-        .required("group", Type::Text)
-        .required("code", Type::Text)
-        .required("note", Type::Text)
-        .index("group")
-        .index("code");
-    let schema = DbSchema::new(1).add_model(model).build()?;
-    let input = documents.into_iter().map(|doc| ("items", doc)).collect();
-    Database::memory(schema, input)
-}
-
-fn item(i: usize, group: &str) -> Document {
-    let id = format!("{i:05}");
-    json!({"id": id, "group": group, "code": id, "note": ""})
-}
-
 #[test]
 fn match_limit_counts_only_the_requested_bucket() -> Result<(), Error> {
     for count in [10_000, 10_001] {
@@ -209,15 +194,7 @@ fn match_limit_counts_only_the_requested_bucket() -> Result<(), Error> {
 #[test]
 fn selection_bytes_count_complete_rows_without_array_framing() -> Result<(), Error> {
     for extra in [0, 1] {
-        let mut input = vec![item(0, "other")];
-        // Eight million bytes plus 388,608 bytes is exactly 8 MiB.
-        for i in 1..=9 {
-            let size = if i == 9 { 388_608 + extra } else { 1_000_000 };
-            let mut row = item(i, "m");
-            let padding = size - row.to_string().len();
-            row["note"] = Document::String("x".repeat(padding));
-            input.push(row);
-        }
+        let input = padded_rows(extra);
         let db = selection_db(input)?;
         let items = db.view().collection("items")?;
         let result = select(&items, "group", "m");
