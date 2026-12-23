@@ -3,6 +3,8 @@ mod edit;
 #[cfg(test)]
 mod edit_tests;
 mod limits;
+#[cfg(test)]
+mod plain;
 mod query;
 #[cfg(test)]
 mod query_tests;
@@ -58,6 +60,8 @@ struct Table {
 type Key = (String, String);
 #[derive(Clone)]
 struct State {
+    #[cfg(test)]
+    version: u32,
     limits: Limits,
     tables: BTreeMap<String, Table>,
     budget: Budget,
@@ -122,11 +126,23 @@ impl Database {
         rows: &mut [(&str, Document)],
         limits: Limits,
     ) -> Result<Self, Error> {
+        let mut state = State::start(schema, limits, rows.len())?;
+        for (collection, row) in rows {
+            state.insert(collection, row)?;
+        }
+        Self::finish(state)
+    }
+}
+
+impl State {
+    fn start(schema: DbSchema, limits: Limits, count: usize) -> Result<Self, Error> {
         limits.validate()?;
-        if rows.len() > limits.rows {
+        if count > limits.rows {
             return Err(Error::LimitExceeded);
         }
         let mut state = State {
+            #[cfg(test)]
+            version: schema._version,
             limits,
             tables: BTreeMap::new(),
             budget: Budget::default(),
@@ -144,22 +160,30 @@ impl Database {
                 },
             );
         }
-        for (collection, row) in rows {
-            if collection.len() > NAME {
-                return Err(Error::LimitExceeded);
-            }
-            let table = state.tables.get_mut(*collection).ok_or(Error::Collection)?;
-            let (id, cost) = state.budget.validate(&table.model, row, limits.rows)?;
-            match Arc::make_mut(&mut table.rows).entry(Arc::from(id)) {
-                Entry::Vacant(slot) => {
-                    slot.insert(Arc::new(Row {
-                        document: row.take(),
-                        cost,
-                    }));
-                }
-                Entry::Occupied(_) => return Err(Error::Duplicate),
-            }
+        Ok(state)
+    }
+    fn insert(&mut self, collection: &str, row: &mut Document) -> Result<Arc<str>, Error> {
+        if collection.len() > NAME {
+            return Err(Error::LimitExceeded);
         }
+        let table = self.tables.get_mut(collection).ok_or(Error::Collection)?;
+        let (id, cost) = self.budget.validate(&table.model, row, self.limits.rows)?;
+        let id: Arc<str> = Arc::from(id);
+        match Arc::make_mut(&mut table.rows).entry(id.clone()) {
+            Entry::Vacant(slot) => {
+                slot.insert(Arc::new(Row {
+                    document: row.take(),
+                    cost,
+                }));
+            }
+            Entry::Occupied(_) => return Err(Error::Duplicate),
+        }
+
+        Ok(id)
+    }
+}
+impl Database {
+    fn finish(mut state: State) -> Result<Self, Error> {
         // Check the complete candidate. Each reference contributes one
         // incoming link even if two fields name the same target.
         for table in state.tables.values_mut() {

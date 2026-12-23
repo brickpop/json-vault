@@ -153,7 +153,7 @@ impl Model {
 
 #[cfg_attr(test, derive(Clone, PartialEq))]
 pub struct DbSchema {
-    _version: u32,
+    pub(crate) _version: u32,
     pub(crate) models: BTreeMap<String, Definition>,
 }
 pub struct Builder {
