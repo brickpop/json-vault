@@ -7,15 +7,16 @@ use std::io::{self, Write};
 
 pub(super) const ROWS: usize = 100_000;
 pub(super) const MIB: usize = 1 << 20;
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Budget {
+    pub rows: usize,
     values: usize,
     strings: usize,
-    encoded: usize,
+    pub encoded: usize,
     entries: usize,
     material: usize,
 }
-fn charge(total: &mut usize, n: usize, limit: usize) -> Result<(), Error> {
+pub(super) fn charge(total: &mut usize, n: usize, limit: usize) -> Result<(), Error> {
     *total = total
         .checked_add(n)
         .filter(|v| *v <= limit)
@@ -37,11 +38,39 @@ impl Write for Size {
 }
 
 impl Budget {
+    pub fn add(&mut self, cost: Self) -> Result<(), Error> {
+        charge(&mut self.rows, cost.rows, ROWS)?;
+        charge(&mut self.values, cost.values, 2_000_000)?;
+        charge(&mut self.strings, cost.strings, 64 * MIB)?;
+        charge(&mut self.encoded, cost.encoded, 64 * MIB)?;
+        charge(&mut self.entries, cost.entries, 1_000_000)?;
+        charge(&mut self.material, cost.material, 64 * MIB)
+    }
+
+    pub fn remove(&mut self, cost: Self) {
+        self.rows -= cost.rows;
+        self.values -= cost.values;
+        self.strings -= cost.strings;
+        self.encoded -= cost.encoded;
+        self.entries -= cost.entries;
+        self.material -= cost.material;
+    }
+
     pub fn validate<'a>(
         &mut self,
         model: &Definition,
         row: &'a Document,
-    ) -> Result<(&'a str, usize), Error> {
+    ) -> Result<(&'a str, Self), Error> {
+        let mut cost = Self::default();
+        let id = cost.measure(model, row)?;
+        self.add(cost)?;
+        Ok((id, cost))
+    }
+
+    pub fn measure<'a>(&mut self, model: &Definition, row: &'a Document) -> Result<&'a str, Error> {
+        self.rows = 1;
+        #[cfg(test)]
+        crate::edit::work(|w| w.validations += 1);
         self.visit(&model.root, row, &mut 0)?;
         let mut bytes = Size::default();
         serde_json::to_writer(&mut bytes, row).map_err(|_| LimitExceeded)?;
@@ -57,7 +86,7 @@ impl Budget {
             let component = row[field].as_str().ok_or(Invalid)?;
             charge(&mut self.material, id.len() + component.len() + 4, 64 * MIB)?;
         }
-        Ok((id, bytes.0))
+        Ok(id)
     }
     // A checked schema bounds recursion, even for an over-deep input.
     fn visit(&mut self, shape: &Shape, value: &Document, count: &mut usize) -> Result<(), Error> {
@@ -133,6 +162,7 @@ mod tests {
         let model = &schema.models["m"];
         let row = json!({"id":"ab","v":"\n"});
         let mut b = Budget {
+            rows: 0,
             values: 2_000_000 - 3,
             strings: 64 * MIB - 6,
             encoded: 64 * MIB - row.to_string().len(),

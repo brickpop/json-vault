@@ -4,11 +4,12 @@ JSON Vault loads an in-memory database for Rust on native targets and
 WebAssembly. Build a closed schema, load all collections together with
 `Database::memory`, then use `collection` and `get` on the database or
 a view. Use `find().where_eq(field, value).collect()` for an indexed text
-or reference lookup. Results are owned copies. Writes, callbacks and
-revisions remain a **design preview**. The full guide includes those
+or reference lookup. Results are owned copies. Use `apply` to publish an atomic
+batch against a view’s revision. Filtered writes and callbacks remain
+a **design preview**. The full guide includes those
 future operations and does not compile as a single program yet.
 
-## Run the loader and indexed reads
+## Run the in-memory SDK
 
 Install stable Rust with Cargo, rustfmt, Clippy, a native linker, Node.js
 and just. Run `rustup target add wasm32-unknown-unknown` once. From
@@ -158,8 +159,9 @@ fn thrillers(db: &Database) -> Result<Vec<Document>, Error> {
 }
 ```
 
-Both collection paths expose the same immutable data today. A query
-keeps its snapshot alive after the database and collection handles drop.
+A live collection sees the latest published state on each lookup.
+A view stays pinned. Either query keeps its snapshot alive after the
+database and collection handles drop.
 A missing value returns an empty vector.
 
 ### Query limits
@@ -199,7 +201,7 @@ Dev already exists. Only this caller writes to the catalog in this example.
 ```rust
     first["authorId"] = "a2".into();
     second["authorId"] = "a2".into();
-    let moved = db.apply(original.revision(), [
+    let moved = db.apply(original.revision(), vec![
         Edit::replace("books", "b1", first),
         Edit::replace("books", "b2", second),
         Edit::delete("authors", "a1"),
@@ -211,13 +213,37 @@ that revision finds both books under Dev and no author named Ada. The
 original view still shows Ada’s two books. Validation sees the final state
 regardless of mutation order. Either all three changes take effect or none do.
 
-**Put** inserts or replaces a whole document. **Replace** requires an
-existing document with the same ID. Omitting an optional field removes it.
-Omitting a required field or changing the ID rejects the batch. **Delete**
-removes one document. If the ID is absent, deletion is a no-op after
-revision checks pass.
+Pass an owned `Vec<Edit>`. Each target can occur only once per batch.
 
-### Edit a filtered selection
+- `Edit::put(collection, document)` inserts or replaces the complete
+  document using the model’s declared primary key.
+- `Edit::replace(collection, id, document)` requires an existing document
+  with the same ID. A missing target returns `Error::Missing`.
+- `Edit::delete(collection, id)` removes one document. An absent ID is a no-op.
+
+A concurrent writer returns `Busy`. An old revision or one from a different
+database returns `Stale`, even on an empty batch. A no-op keeps the revision.
+A changed batch always gets a fresh revision. `db.view().dirty_keys()`
+returns owned collection and ID pairs that differ from the loaded data.
+Restoring a row to its original value clears that key.
+
+Each batch allows 100,000 operations and 64 MiB total for collection
+names, target IDs and complete compact JSON, including unchanged inputs
+and missing deletes. A put also counts its ID as a target. The resulting
+database must still fit the load limits. Only changed rows need document
+validation. Incoming link counts protect references from unchanged rows.
+
+Snapshots share unchanged documents. A changed batch copies the table
+directory, index handles, existing dirty keys and the primary map of
+each edited table. Changing an index can also copy its bucket map and
+the IDs in affected buckets. A size-only change shares those ID sets.
+Moving one reference also copies the destination collection’s entire
+incoming-count map, one entry per distinct referenced ID. The primary
+map copy grows with the number of rows in the edited table. Both costs
+apply even without a retained view. The database keeps the loaded
+baseline for comparison.
+
+### Edit a filtered selection (design preview)
 
 The earlier `selected` query pinned the revision before the move. Trying
 to write through it now must fail as stale before any callback runs, even

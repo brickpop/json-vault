@@ -1,14 +1,19 @@
+use crate::Row;
 use crate::{Collection, Document, Error, Snapshot, Table, schema::NAME, validation::MIB};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 const MATCHES: usize = 10_000;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Bucket {
-    ids: Vec<String>,
+    ids: Arc<BTreeSet<Arc<str>>>,
     bytes: usize,
 }
-pub(super) type Indexes = BTreeMap<String, BTreeMap<String, Bucket>>;
+type Buckets = BTreeMap<Arc<str>, Bucket>;
+pub(super) type Indexes = BTreeMap<String, Arc<Buckets>>;
 
 #[cfg(test)]
 thread_local! {
@@ -33,14 +38,50 @@ fn count(visit: Visit) {
 impl Table {
     pub(super) fn build_indexes(&mut self) {
         for field in &self.model.indexes {
-            let buckets = self.indexes.entry(field.clone()).or_default();
-            // The primary map visits each ID once, in UTF-8 order. Each
-            // bucket's byte sum is bounded by the validated snapshot total.
-            for (id, row) in &self.rows {
-                let value = row.document[field].as_str().expect("validated text index");
-                let bucket = buckets.entry(value.to_owned()).or_default();
-                bucket.bytes += row.bytes;
-                bucket.ids.push(id.clone());
+            let mut buckets = Buckets::new();
+            for (id, row) in self.rows.iter() {
+                let bucket = buckets.entry(Arc::from(row.text(field))).or_default();
+                bucket.bytes += row.cost.encoded;
+                Arc::make_mut(&mut bucket.ids).insert(id.clone());
+            }
+            self.indexes.insert(field.clone(), Arc::new(buckets));
+        }
+    }
+
+    pub(super) fn update_indexes(&mut self, id: &Arc<str>, old: Option<&Row>, new: Option<&Row>) {
+        for (field, index) in &mut self.indexes {
+            let before = old.map(|row| row.text(field));
+            let after = new.map(|row| row.text(field));
+            let removed = old.map_or(0, |r| r.cost.encoded);
+            let added = new.map_or(0, |r| r.cost.encoded);
+            if before == after && removed == added {
+                continue;
+            }
+            #[cfg(test)]
+            crate::edit::work(|w| {
+                w.index_fields += 1;
+                if Arc::strong_count(index) > 1 {
+                    w.bucket_keys += index.len();
+                }
+            });
+            let buckets = Arc::make_mut(index);
+            if before == after {
+                let bucket = buckets.get_mut(before.unwrap()).unwrap();
+                bucket.bytes = bucket.bytes - removed + added;
+                continue;
+            }
+            if let Some(key) = before {
+                let bucket = buckets.get_mut(key).unwrap();
+                bucket.bytes -= removed;
+                bucket.members().remove(id);
+                if bucket.ids.is_empty() {
+                    buckets.remove(key);
+                }
+            }
+            if let Some(key) = after {
+                let bucket = buckets.entry(Arc::from(key)).or_default();
+                bucket.bytes += added;
+                bucket.members().insert(id.clone());
             }
         }
     }
@@ -51,6 +92,8 @@ impl Table {
         let row = self.rows.get(id)?;
         #[cfg(test)]
         count(Visit::Copy);
+        #[cfg(test)]
+        crate::edit::work(|w| w.copies += 1);
         Some(row.document.clone())
     }
 }
@@ -65,7 +108,7 @@ pub struct Query {
 impl Collection {
     pub fn find(&self) -> Query {
         Query {
-            snapshot: self.0.clone(),
+            snapshot: self.0.snapshot(),
             collection: self.1.clone(),
             predicate: Ok(None),
         }
@@ -103,7 +146,7 @@ impl Query {
     /// Return owned documents in ascending ID order or reject the entire selection.
     pub fn collect(self) -> Result<Vec<Document>, Error> {
         let (field, value) = self.predicate?.ok_or(Error::UnsupportedQuery)?;
-        let table = &self.snapshot[&self.collection];
+        let table = &self.snapshot.tables[&self.collection];
         if !table.model.indexes.contains(&field) {
             return Err(Error::UnsupportedQuery);
         }
@@ -117,7 +160,7 @@ impl Query {
         }
         #[cfg(test)]
         count(Visit::Lookup);
-        let Some(bucket) = table.indexes[&field].get(&value) else {
+        let Some(bucket) = table.indexes[&field].get(value.as_str()) else {
             return Ok(Vec::new());
         };
         if bucket.ids.len() > MATCHES || bucket.bytes > 8 * MIB {
@@ -132,5 +175,15 @@ impl Query {
                 table.owned(id).expect("indexed row")
             })
             .collect())
+    }
+}
+
+impl Bucket {
+    fn members(&mut self) -> &mut BTreeSet<Arc<str>> {
+        #[cfg(test)]
+        if Arc::strong_count(&self.ids) > 1 {
+            crate::edit::work(|w| w.member_ids += self.ids.len());
+        }
+        Arc::make_mut(&mut self.ids)
     }
 }

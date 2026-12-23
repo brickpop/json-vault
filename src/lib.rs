@@ -1,6 +1,8 @@
-//! In-memory loader and indexed reads for typed, synthetic JSON documents.
+//! In-memory JSON documents, indexed reads and atomic edits.
+mod edit;
+#[cfg(test)]
+mod edit_tests;
 mod query;
-pub use query::Query;
 #[cfg(test)]
 mod query_tests;
 mod schema;
@@ -8,11 +10,13 @@ mod schema;
 mod tests;
 mod validation;
 
+pub use edit::{Edit, Outcome, Revision};
+pub use query::Query;
 pub use schema::{Builder, DbSchema, Model, Type};
 use schema::{Definition, NAME};
 pub use serde_json::Value as Document;
-use std::collections::{BTreeMap, btree_map::Entry};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::sync::{Arc, Mutex, RwLock};
 use validation::Budget;
 
 /// Fixed categories keep caller data out of diagnostics.
@@ -26,22 +30,50 @@ pub enum Error {
     LimitExceeded,
     UnsupportedQuery,
     InvalidBound,
+    Stale,
+    Busy,
+    Missing,
 }
 
 struct Row {
     document: Document,
-    bytes: usize,
+    cost: Budget,
 }
-
+#[derive(Clone)]
 struct Table {
-    model: Definition,
-    rows: BTreeMap<String, Row>,
+    model: Arc<Definition>,
+    rows: Arc<BTreeMap<Arc<str>, Arc<Row>>>,
+    incoming: Arc<BTreeMap<Arc<str>, usize>>,
     indexes: query::Indexes,
 }
-type Snapshot = Arc<BTreeMap<String, Table>>;
-pub struct Database(Snapshot);
+
+type Key = (String, String);
+#[derive(Clone)]
+struct State {
+    tables: BTreeMap<String, Table>,
+    budget: Budget,
+    revision: Revision,
+    dirty: BTreeSet<Key>,
+}
+type Snapshot = Arc<State>;
+struct Shared {
+    base: Snapshot,
+    current: RwLock<Snapshot>,
+    writer: Mutex<()>,
+}
+impl Shared {
+    fn snapshot(&self) -> Snapshot {
+        self.current.read().unwrap().clone()
+    }
+}
+
+pub struct Database(Arc<Shared>);
 pub struct View(Snapshot);
-pub struct Collection(Snapshot, String);
+enum Source {
+    Live(Arc<Shared>),
+    Pinned(Snapshot),
+}
+pub struct Collection(Source, String);
 
 fn check_id(id: &str) -> Result<(), Error> {
     if id.len() > NAME {
@@ -70,77 +102,108 @@ impl Database {
         if rows.len() > validation::ROWS {
             return Err(Error::LimitExceeded);
         }
-        let mut tables: BTreeMap<_, _> = schema
-            .models
-            .into_iter()
-            .map(|(name, model)| {
-                (
-                    name,
-                    Table {
-                        model,
-                        rows: BTreeMap::new(),
-                        indexes: BTreeMap::new(),
-                    },
-                )
-            })
-            .collect();
-        let mut budget = Budget::default();
+        let mut state = State {
+            tables: BTreeMap::new(),
+            budget: Budget::default(),
+            revision: Revision::fresh(),
+            dirty: BTreeSet::new(),
+        };
+        for (name, model) in schema.models {
+            state.tables.insert(
+                name,
+                Table {
+                    model: Arc::new(model),
+                    rows: Arc::default(),
+                    incoming: Arc::default(),
+                    indexes: BTreeMap::new(),
+                },
+            );
+        }
         for (collection, row) in rows {
             if collection.len() > NAME {
                 return Err(Error::LimitExceeded);
             }
-            let table = tables.get_mut(*collection).ok_or(Error::Collection)?;
-            let (id, bytes) = budget.validate(&table.model, row)?;
-            match table.rows.entry(id.to_owned()) {
+            let table = state.tables.get_mut(*collection).ok_or(Error::Collection)?;
+            let (id, cost) = state.budget.validate(&table.model, row)?;
+            match Arc::make_mut(&mut table.rows).entry(Arc::from(id)) {
                 Entry::Vacant(slot) => {
-                    slot.insert(Row {
+                    slot.insert(Arc::new(Row {
                         document: row.take(),
-                        bytes,
-                    });
+                        cost,
+                    }));
                 }
                 Entry::Occupied(_) => return Err(Error::Duplicate),
             }
         }
-        // References see the complete candidate, independent of input order.
-        for table in tables.values() {
-            for (field, target) in &table.model.references {
-                let targets = &tables[target].rows;
-                for row in table.rows.values() {
-                    if !targets.contains_key(row.document[field].as_str().ok_or(Error::Document)?) {
-                        return Err(Error::Reference);
-                    }
+        // Check the complete candidate. Each reference contributes one
+        // incoming link even if two fields name the same target.
+        for table in state.tables.values_mut() {
+            table.build_indexes();
+        }
+        for source in state.tables.keys().cloned().collect::<Vec<_>>() {
+            let table = &state.tables[&source];
+            let model = table.model.clone();
+            let rows = table.rows.clone();
+            for (field, target) in &model.references {
+                let dest = state.tables.get_mut(target).unwrap();
+                let incoming = Arc::make_mut(&mut dest.incoming);
+                for row in rows.values() {
+                    let id = row.text(field);
+                    let (key, _) = dest.rows.get_key_value(id).ok_or(Error::Reference)?;
+                    *incoming.entry(key.clone()).or_default() += 1;
                 }
             }
         }
-        for table in tables.values_mut() {
-            table.build_indexes();
-        }
-        Ok(Self(Arc::new(tables)))
+        let base = Arc::new(state);
+        Ok(Self(Arc::new(Shared {
+            current: RwLock::new(base.clone()),
+            base,
+            writer: Mutex::new(()),
+        })))
     }
     pub fn view(&self) -> View {
-        View(self.0.clone())
+        View(self.0.snapshot())
     }
     pub fn collection(&self, name: &str) -> Result<Collection, Error> {
-        Collection::open(&self.0, name)
+        Collection::open(Source::Live(self.0.clone()), name)
+    }
+}
+impl Row {
+    fn text(&self, key: &str) -> &str {
+        self.document[key].as_str().expect("validated text field")
     }
 }
 impl View {
     pub fn collection(&self, name: &str) -> Result<Collection, Error> {
-        Collection::open(&self.0, name)
+        Collection::open(Source::Pinned(self.0.clone()), name)
+    }
+    pub fn revision(&self) -> Revision {
+        self.0.revision.clone()
+    }
+    pub fn dirty_keys(&self) -> Vec<(String, String)> {
+        self.0.dirty.iter().cloned().collect()
+    }
+}
+impl Source {
+    fn snapshot(&self) -> Snapshot {
+        match self {
+            Self::Live(shared) => shared.snapshot(),
+            Self::Pinned(state) => state.clone(),
+        }
     }
 }
 impl Collection {
-    fn open(snapshot: &Snapshot, name: &str) -> Result<Self, Error> {
+    fn open(source: Source, name: &str) -> Result<Self, Error> {
         if name.len() > NAME {
             return Err(Error::LimitExceeded);
         }
-        if !snapshot.contains_key(name) {
+        if !source.snapshot().tables.contains_key(name) {
             return Err(Error::Collection);
         }
-        Ok(Self(snapshot.clone(), name.to_owned()))
+        Ok(Self(source, name.to_owned()))
     }
     pub fn get(&self, id: &str) -> Result<Option<Document>, Error> {
         check_id(id)?;
-        Ok(self.0[&self.1].owned(id))
+        Ok(self.0.snapshot().tables[&self.1].owned(id))
     }
 }
