@@ -73,8 +73,7 @@ fn random() -> Result<String> {
 /// A frozen full replacement. Retain the receipt before consuming the plan.
 pub struct Plan<'a> {
     git: &'a LocalGit,
-    receipt: Receipt,
-    objects: Vec<Object>,
+    bytes: BytePlan,
     schema: DbSchema,
     limits: Limits,
 }
@@ -93,57 +92,23 @@ impl LocalGit {
             return Err(Binding);
         }
         let files = plain::write(view, MemoryStage::new()).map_err(codec_error)?;
-        let mut objects = Vec::new();
-        let mut tree = Vec::new();
-        let entries = files
-            .blobs
-            .into_iter()
-            .enumerate()
-            .map(|(i, data)| (format!("{i:03}"), data))
-            .chain(std::iter::once(("manifest".into(), files.manifest)));
-        for (slot, data) in entries {
-            let object = Object::new(Kind::Blob, data)?;
-            tree.extend_from_slice(format!("100644 {slot}\0").as_bytes());
-            tree.extend_from_slice(object.id.as_bytes());
-            objects.push(object);
-        }
-        let tree = Object::new(Kind::Tree, tree)?;
-        let meta = graph::Commit {
-            tree: tree.id,
-            parent: base.map(|h| h.commit),
-            repository: match base {
-                Some(b) => b.repository.clone(),
-                None => random()?,
-            },
-            attempt: random()?,
+        let repository = match base {
+            Some(b) => b.repository.clone(),
+            None => random()?,
         };
-        let commit = Object::new(Kind::Commit, meta.encode())?;
-        let target = Head {
-            name: name.to_owned(),
-            repository: meta.repository,
+        let bytes = BytePlan::new(
+            name,
+            graph::Profile::Plain,
+            repository,
             binding,
-            commit: commit.id,
-        };
-        objects.extend([tree, commit]);
-        let schema = DbSchema {
-            _version: view.0.version,
-            models: view
-                .0
-                .tables
-                .iter()
-                .map(|(k, t)| (k.clone(), (*t.model).clone()))
-                .collect(),
-        };
+            base.map(|h| h.commit),
+            files,
+        )?;
         Ok(Plan {
             git: self,
-            objects,
-            schema,
+            bytes,
+            schema: view.0.schema(),
             limits: view.0.limits,
-            receipt: Receipt {
-                target,
-                parent: meta.parent,
-                attempt: meta.attempt,
-            },
         })
     }
 
@@ -167,32 +132,45 @@ impl LocalGit {
             return Ok(Resolution::Unresolved);
         }
         Ok(receipt
-            .resolve(&parent, schema, limits)
+            .resolve(&parent, |graph| {
+                require(graph.meta.profile == graph::Profile::Plain)?;
+                plain::open(schema, limits, &graph.files).map_err(codec_error)?;
+                Ok::<_, GitError>(())
+            })
             .unwrap_or(Resolution::Unresolved))
     }
 }
 
 impl Receipt {
-    fn resolve(&self, parent: &Dir, schema: DbSchema, limits: Limits) -> Result<Resolution> {
+    pub(super) fn resolve<E: From<GitError>>(
+        &self,
+        parent: &Dir,
+        verify: impl FnOnce(&graph::Graph) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Resolution, E> {
         let name = &self.target.name;
         if parent.absent(name)? {
-            require(self.parent.is_none())?;
+            if self.parent.is_some() {
+                return Ok(Resolution::Unresolved);
+            }
             files::sync(&parent.0)?;
             require(parent.absent(name)?)?;
             return Ok(Resolution::Unchanged);
         }
         let root = parent.dir(name)?;
         let (objects, id) = root.layout()?;
+        if id != self.target.commit && Some(id) != self.parent {
+            return Ok(Resolution::Unresolved);
+        }
         let graph = graph::load(objects, id)?;
+        verify(&graph)?;
         require(graph.meta.repository == self.target.repository)?;
         let outcome = if id == self.target.commit {
             require(graph.meta.parent == self.parent && graph.meta.attempt == self.attempt)?;
             Resolution::Confirmed(self.target())
         } else {
-            require(Some(id) == self.parent)?;
             Resolution::Unchanged
         };
-        plain::open(schema, limits, &graph.files).map_err(codec_error)?;
+
         root.flush(&graph.members)?;
         files::sync(&parent.0)?;
         recheck(parent, name, &root, id)?;
@@ -221,12 +199,94 @@ fn initialize(root: &Dir, reference: &[u8]) -> Result<()> {
 
 impl Plan<'_> {
     pub fn receipt(&self) -> Receipt {
-        self.receipt.clone()
+        self.bytes.receipt.clone()
     }
 
     pub fn publish(self) -> std::result::Result<Head, PublishError> {
-        use PublishError::{Rejected, Unknown};
-        let parent = self.git.parent.lock()?;
+        let head = self.bytes.receipt.target();
+        self.bytes
+            .publish(self.git, |graph| {
+                require(graph.meta.profile == graph::Profile::Plain)?;
+                plain::open(self.schema, self.limits, &graph.files).map_err(codec_error)?;
+                Ok::<_, GitError>(())
+            })
+            .map_err(|error| match error {
+                SwitchError::Rejected(e) => PublishError::Rejected(e),
+                SwitchError::Unknown => PublishError::Unknown,
+            })?;
+        Ok(head)
+    }
+}
+
+// Storage receives encoded objects and public evidence only.
+pub(super) struct BytePlan {
+    pub(super) receipt: Receipt,
+    objects: Vec<Object>,
+}
+pub(super) enum SwitchError<E> {
+    Rejected(E),
+    Unknown,
+}
+impl<E: From<GitError>> From<GitError> for SwitchError<E> {
+    fn from(error: GitError) -> Self {
+        Self::Rejected(error.into())
+    }
+}
+impl BytePlan {
+    pub(super) fn new(
+        name: &str,
+        profile: graph::Profile,
+        repository: String,
+        binding: String,
+        parent: Option<ObjectId>,
+        files: MemoryFiles,
+    ) -> Result<Self> {
+        let mut objects = Vec::new();
+        let mut tree = Vec::new();
+        let entries = files
+            .blobs
+            .into_iter()
+            .enumerate()
+            .map(|(i, data)| (format!("{i:03}"), data))
+            .chain(std::iter::once(("manifest".into(), files.manifest)));
+        for (slot, data) in entries {
+            let object = Object::new(Kind::Blob, data)?;
+            tree.extend_from_slice(format!("100644 {slot}\0").as_bytes());
+            tree.extend_from_slice(object.id.as_bytes());
+            objects.push(object);
+        }
+        let tree = Object::new(Kind::Tree, tree)?;
+        let meta = graph::Commit {
+            tree: tree.id,
+            profile,
+            parent,
+            repository,
+            attempt: random()?,
+        };
+        let commit = Object::new(Kind::Commit, meta.encode())?;
+        let target = Head {
+            name: name.to_owned(),
+            repository: meta.repository,
+            binding,
+            commit: commit.id,
+        };
+        objects.extend([tree, commit]);
+        Ok(Self {
+            objects,
+            receipt: Receipt {
+                target,
+                parent,
+                attempt: meta.attempt,
+            },
+        })
+    }
+    pub(super) fn publish<E: From<GitError>>(
+        self,
+        git: &LocalGit,
+        verify: impl FnOnce(&graph::Graph) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), SwitchError<E>> {
+        use SwitchError::{Rejected, Unknown};
+        let parent = git.parent.lock()?;
         let target = self.receipt.target;
         let name = &target.name;
         let reference = format!("{}\n", target.commit);
@@ -235,14 +295,14 @@ impl Plan<'_> {
             let root = parent.dir(name)?;
             let (objects, id) = root.layout()?;
             let graph = graph::load(objects, id)?;
-            plain::open(self.schema, self.limits, &graph.files).map_err(codec_error)?;
+            verify(&graph).map_err(Rejected)?;
             if id != base || graph.meta.repository != target.repository {
-                return Err(Rejected(Conflict));
+                return Err(Conflict.into());
             }
             root
         } else {
             if !parent.absent(name)? {
-                return Err(Rejected(Exists));
+                return Err(Exists.into());
             }
             let root = parent.mkdir(&stage)?;
             initialize(&root, reference.as_bytes())?;
@@ -277,7 +337,7 @@ impl Plan<'_> {
         } else {
             recheck(&parent, &stage, &root, target.commit)?;
             if !parent.absent(name)? {
-                return Err(Rejected(Exists));
+                return Err(Exists.into());
             }
             #[cfg(test)]
             tests::publication::switching(false);
@@ -288,6 +348,6 @@ impl Plan<'_> {
         }
         files::sync(&parent.0).map_err(|_| Unknown)?;
         recheck(&parent, name, &root, target.commit).map_err(|_| Unknown)?;
-        Ok(target)
+        Ok(())
     }
 }

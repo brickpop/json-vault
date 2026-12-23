@@ -382,3 +382,6 @@ fn invalid_limits_precede_repository_access() {
 }
 
 pub(super) mod publication;
+
+#[cfg(feature = "client-codec")]
+pub(super) mod encrypted;

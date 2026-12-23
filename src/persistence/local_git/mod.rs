@@ -1,5 +1,9 @@
-//! Blocking local Git trial for synthetic plaintext on qualified Linux overlayfs.
+//! Blocking local Git trial for synthetic data on qualified Linux overlayfs.
 //! Hashes check consistency. Compare an independently retained head before using data.
+#[cfg(feature = "client-codec")]
+mod encrypted;
+#[cfg(feature = "client-codec")]
+pub use encrypted::*;
 mod files;
 mod graph;
 mod loose;
@@ -77,6 +81,7 @@ impl LocalGit {
         #[cfg(test)]
         tests::publication::pinned();
         let graph = graph::load(objects, commit)?;
+        require(graph.meta.profile == graph::Profile::Plain)?;
         let db = plain::open(schema, limits, &graph.files).map_err(codec_error)?;
         let head = Head {
             name: name.to_owned(),

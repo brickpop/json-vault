@@ -8,22 +8,22 @@ thread_local! {
     static DECRYPTS:Cell<usize>=const {Cell::new(0)};
     static NEXT:Cell<Option<u8>>=const {Cell::new(None)};
 }
-pub(super) fn reset() {
+pub(crate) fn reset() {
     SEALS.set(0);
     OUTPUTS.set(0);
     DERIVES.set(0);
     DECRYPTS.set(0);
 }
-pub(super) fn seals() -> usize {
+pub(crate) fn seals() -> usize {
     SEALS.get()
 }
-pub(super) fn outputs() -> usize {
+pub(crate) fn outputs() -> usize {
     OUTPUTS.get()
 }
-pub(super) fn derivations() -> usize {
+pub(crate) fn derivations() -> usize {
     DERIVES.get()
 }
-pub(super) fn decryptions() -> usize {
+pub(crate) fn decryptions() -> usize {
     DECRYPTS.get()
 }
 pub(super) fn sealed() {
@@ -39,14 +39,18 @@ pub(super) fn decrypted() {
     DECRYPTS.set(decryptions() + 1);
 }
 
-pub(super) fn fixed<T>(run: impl FnOnce() -> T) -> T {
+pub(crate) fn fixed<T>(run: impl FnOnce() -> T) -> T {
+    fixed_from(1, run)
+}
+
+pub(crate) fn fixed_from<T>(first: u8, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<u8>);
     impl Drop for Restore {
         fn drop(&mut self) {
             NEXT.set(self.0);
         }
     }
-    let _reset = Restore(NEXT.replace(Some(1)));
+    let _reset = Restore(NEXT.replace(Some(first)));
     run()
 }
 pub(super) fn entropy(bytes: &mut [u8]) -> Option<Result<()>> {

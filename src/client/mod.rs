@@ -7,7 +7,7 @@ mod crypto;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod trace;
+pub(crate) mod trace;
 mod wire;
 
 use crate::{
@@ -55,7 +55,7 @@ fn bounded(size: usize, limit: usize) -> Result<()> {
         Ok(())
     }
 }
-fn credential(value: &str) -> Result<()> {
+pub(crate) fn credential(value: &str) -> Result<()> {
     if (1..=1024).contains(&value.len()) {
         Ok(())
     } else {
@@ -174,20 +174,104 @@ pub(crate) fn open(
     parent: Parent,
     files: &MemoryFiles,
 ) -> Result<(Database, VerifiedBase)> {
-    let password = Zeroizing::new(password);
+    open_bound(
+        vault,
+        Zeroizing::new(password),
+        schema,
+        limits,
+        Source {
+            parent,
+            files,
+            repository: None,
+        },
+        None,
+    )
+}
+
+fn slot_digest(slot: &Slot) -> String {
+    wire::digest(&serde_json::to_vec(slot).expect("fixed public slot"))
+}
+
+#[cfg(all(feature = "local-git", target_os = "linux"))]
+impl Genesis {
+    pub(crate) fn slot_digest(&self) -> String {
+        slot_digest(&self.0.slot)
+    }
+}
+#[cfg(all(feature = "local-git", target_os = "linux"))]
+impl Candidate {
+    pub(crate) fn into_files(self) -> MemoryFiles {
+        self.0
+    }
+}
+
+pub(crate) struct Source<'a> {
+    pub(crate) parent: Parent,
+    pub(crate) files: &'a MemoryFiles,
+    pub(crate) repository: Option<&'a str>,
+}
+
+pub(crate) fn open_bound(
+    vault: [u8; 16],
+    password: Zeroizing<String>,
+    schema: DbSchema,
+    limits: Limits,
+    source: Source<'_>,
+    expected_slot: Option<&str>,
+) -> Result<(Database, VerifiedBase)> {
     limits.validate()?;
     credential(&password)?;
-    let mut state = State::start(schema, limits, 0)?;
-    let mut manifest = wire::inspect(files, limits.rows)?;
-    if manifest.vault != hex(vault)
+    let (state, manifest) = inspect(vault, schema, limits, &source)?;
+    let files = source.files;
+    if expected_slot.is_some_and(|expected| expected != slot_digest(&manifest.slots[0])) {
+        return Err(Binding);
+    }
+    let key = crypto::unlock(password, &manifest.vault, &manifest.slots[0])?;
+    let (db, manifest) = verify(state, manifest, &key, source.parent, files)?;
+    let slot = &manifest.slots[0];
+    let base = VerifiedBase {
+        keys: Keys {
+            vault,
+            slot: slot.clone(),
+            key,
+        },
+        live: db.0.clone(),
+        saved: db.0.base.clone(),
+        manifest,
+        files: MemoryFiles {
+            manifest: files.manifest.clone(),
+            blobs: files.blobs.clone(),
+        },
+    };
+    Ok((db, base))
+}
+
+fn inspect(
+    vault: [u8; 16],
+    schema: DbSchema,
+    limits: Limits,
+    source: &Source<'_>,
+) -> Result<(State, Manifest)> {
+    let state = State::start(schema, limits, 0)?;
+    let manifest = wire::inspect(source.files, limits.rows)?;
+    if source.repository.is_some_and(|id| id != manifest.vault)
+        || manifest.vault != hex(vault)
         || manifest.schema != state.version
         || manifest.binding != serialization::binding(&state)
     {
         return Err(Binding);
     }
-    let key = crypto::unlock(password, &manifest.vault, &manifest.slots[0])?;
-    manifest.verify(&key, parent, files)?;
-    let slot = &manifest.slots[0];
+    Ok((state, manifest))
+}
+
+fn verify(
+    mut state: State,
+    mut manifest: Manifest,
+    key: &Secret,
+    parent: Parent,
+    files: &MemoryFiles,
+) -> Result<(Database, Manifest)> {
+    manifest.verify(key, parent, files)?;
     require(files.blobs.len() == state.tables.len())?;
     for (i, name) in state
         .tables
@@ -205,7 +289,7 @@ pub(crate) fn open(
             require(previous.as_ref().is_none_or(|p: &String| p < &id))?;
             #[cfg(test)]
             trace::decrypted();
-            let payload = crypto::decrypt(&key, &nonce, &data, &manifest.row_aad(i, &id))?;
+            let payload = crypto::decrypt(key, &nonce, &data, &manifest.row_aad(i, &id))?;
             bounded(payload.len(), MIB)?;
             let mut row = serialization::canonical(&payload, Some(&state.tables[name].model.root))
                 .map_err(|e| {
@@ -219,20 +303,22 @@ pub(crate) fn open(
             previous = Some(id);
         }
     }
-    let db = Database::finish(state)?;
-    let base = VerifiedBase {
-        keys: Keys {
-            vault,
-            slot: slot.clone(),
-            key,
-        },
-        live: db.0.clone(),
-        saved: db.0.base.clone(),
-        manifest,
-        files: MemoryFiles {
-            manifest: files.manifest.clone(),
-            blobs: files.blobs.clone(),
-        },
-    };
-    Ok((db, base))
+    Ok((Database::finish(state)?, manifest))
+}
+
+#[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
+impl VerifiedBase {
+    pub(crate) fn verify_current(&self, source: Source<'_>) -> Result<()> {
+        let (state, m) = inspect(
+            self.keys.vault,
+            self.saved.schema(),
+            self.saved.limits,
+            &source,
+        )?;
+        if m.slots[0] != self.keys.slot {
+            return Err(Binding);
+        }
+        verify(state, m, &self.keys.key, source.parent, source.files)?;
+        Ok(())
+    }
 }

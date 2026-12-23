@@ -10,6 +10,7 @@ help: default
 # Build the release library for the host and WebAssembly
 [group('project')]
 build:
+    if [ "{{os()}}" = linux ]; then cargo build --locked --release --features local-git,client-codec; fi
     cargo build --locked --release --features client-codec
     cargo build --locked --release --features client-codec --target wasm32-unknown-unknown
     cargo build --locked --release
@@ -20,6 +21,7 @@ build:
 [group('project')]
 check:
     cargo fmt --all --check
+    if [ "{{os()}}" = linux ]; then cargo clippy --locked --features local-git,client-codec --all-targets -- -D warnings; fi
     cargo clippy --locked --features client-codec --all-targets -- -D warnings
     cargo clippy --locked --features client-codec --target wasm32-unknown-unknown --all-targets -- -D warnings
     cargo clippy --locked --all-targets -- -D warnings
@@ -34,6 +36,7 @@ test-native:
     cargo test --locked --doc
     if [ "{{os()}}" = linux ]; then cargo test --locked --features local-git --lib; fi
     if [ "{{os()}}" = linux ]; then just _git-tests all; fi
+    if [ "{{os()}}" = linux ]; then cargo test --locked --release --features local-git,client-codec --lib && just _git-tests all encrypted; fi
 
 # Run the same tests in Node’s WebAssembly engine
 [group('test')]
@@ -50,17 +53,28 @@ test: test-native test-wasm
 [group('test')]
 smoke: (_git-tests "smoke")
 
+# Create, save and recover an encrypted synthetic repository across workers
 [linux]
-_git-tests scope:
+[group('test')]
+smoke-encrypted: (_git-tests "smoke" "encrypted")
+
+[linux]
+_git-tests scope profile="plain":
     #!/bin/sh
     set -eu
-    set -- cargo test --locked --features local-git --test local_git --
-    if [ "{{scope}}" = smoke ]; then set -- "$@" --exact create_save_reopen; fi
+    if [ "{{profile}}" = encrypted ]; then
+        name=create_save_reopen_encrypted
+        set -- cargo test --locked --release --features local-git,client-codec --test encrypted_git --
+    else
+        name=create_save_reopen
+        set -- cargo test --locked --features local-git --test local_git --
+    fi
+    if [ "{{scope}}" = smoke ]; then set -- "$@" --exact "$name"; fi
     list=$("$@" --list)
-    printf '%s\n' "$list" | grep -Fx 'create_save_reopen: test'
+    printf '%s\n' "$list" | grep -Fx "$name: test"
     result=$("$@" --format pretty --color never) || { printf '%s\n' "$result"; exit 1; }
     printf '%s\n' "$result"
-    printf '%s\n' "$result" | grep -Fqx 'test create_save_reopen ... ok'
+    printf '%s\n' "$result" | grep -Fqx "test $name ... ok"
     if [ "{{scope}}" = smoke ]; then
         printf '%s\n' "$result" | grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
     fi

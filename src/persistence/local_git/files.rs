@@ -263,6 +263,8 @@ impl Dir {
         let mut f =
             File::from(fs::openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR).map_err(|_| Io)?);
         same(&f, &self.file(name)?)?;
+        #[cfg(all(test, feature = "client-codec"))]
+        tests::encrypted::exposure::observe(name, bytes);
         f.write_all(bytes).map_err(|_| Io)?;
         sync(&f)?;
         Ok(f)

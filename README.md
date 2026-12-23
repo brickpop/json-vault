@@ -26,7 +26,7 @@ compile-time checks. `just test` runs both. The bare WASM harness reports failur
 through its exit status and does not print individual test names.
 
 On Linux, `just check`, `just test-native` and `just build` also lint, test
-and build the optional `local-git` feature. The Linux tests require overlayfs,
+and build `local-git` alone and together with `client-codec`. The Linux tests require overlayfs,
 openat2, directory sync, advisory locks and a writable private scratch
 directory under the system temporary directory. They fail on unsupported hosts.
 Default builds on both targets use only the in-memory SDK dependencies.
@@ -37,7 +37,7 @@ includes wasm_js and wasm-bindgen.
 ### Experimental client codec
 
 Use synthetic data only. The private `client-codec` feature tests encrypted
-format 2 in memory. It adds no public API or encrypted Git storage.
+format 2 in memory. By itself it adds no public API. The Linux trial below combines it with `local-git`.
 Plaintext and encrypted readers are separate. Net Worth format 1 remains
 in its own repository.
 
@@ -60,7 +60,7 @@ and the 64 MiB password derivation cost do not bound peak memory.
 The codec clears owned secret buffers on drop. Documents, views and
 runtime copies may remain in memory.
 
-### Experimental Linux storage
+### Plaintext Linux storage trial
 
 Use disposable **synthetic plaintext only**. History and abandoned objects
 can retain deleted records indefinitely. Disk use can grow without bound.
@@ -123,6 +123,50 @@ Timeouts and lock acquisition cannot prove termination.
 - For `Unresolved`, any error including `Busy`, lost parent continuity or
   missing evidence, keep the receipt and later edits for inspection. A later
   head may follow a successful attempt. Never retry blindly.
+
+### Encrypted Linux storage trial
+
+Enable both `local-git` and `client-codec` on the same qualified Linux
+storage. Run `just smoke-encrypted` for the supervised process journey in
+[tests/encrypted_git.rs](tests/encrypted_git.rs). The default Linux tests
+include that journey, publication faults and recovery. Use **disposable
+synthetic data only**. Never put passwords in arguments, environment,
+logs or worker messages. Each worker obtains its own password.
+
+A surviving supervisor retains the original qualified parent, trusted
+basename, vault ID, schema and confirmed receipt outside Git. Opening
+requires this evidence. There is no discovery or migration from plaintext.
+
+1. For a new destination call
+   `git.prepare_encrypted_create(name, &db.view(), password, approve)`.
+   Register `plan.vault_id()` independently. Approve only opaque public IDs
+   by collection and ID, including unchanged rows on every changed export.
+2. Before dispatch, check `plan.receipt().check_origin(name, vault, &schema, prior)`.
+   Use `None` only for trusted absence. Otherwise use the confirmed head.
+   Reserve one worker per destination. Bind its exact receipt bytes to a
+   fresh operation ID and a private channel. Echo the tuple both ways,
+   then record possible authorization **before** sending a distinct final
+   authorization. A failed send can still deliver it. Retain the previous
+   confirmed receipt separately. Origin checks alone cannot prove dispatch.
+3. Consume `plan.publish()` once. Promote only the matching target.
+   For a rejected save retain the draft. For an unknown outcome or lost
+   reply block further saves. Resolve only the verified pending receipt
+   with `git.resolve_encrypted(name, vault, password, schema, limits, &receipt, publisher)`.
+   The same termination and continuity rules as plaintext apply. Retire a
+   proven never-authorized attempt only after reaping its worker.
+   Never promote provisional bytes. Keep uncertain evidence for inspection.
+4. Reopen with `git.open_encrypted(name, vault, &confirmed.target(), password, schema, limits)`.
+   The returned database and base belong together. After editing call
+   `base.prepare_save(revision, approve)`. A changed plan borrows the base.
+   `None` means the current snapshot was verified under lock and matched
+   at that instant. No ancestor walk or fresh password is needed to save.
+   Reopen after confirmation and explicitly reapply later edits. An empty
+   dirty set against the old base can hide an undo after submission.
+
+Git exposes the basename, attempts, parent links, timestamps and persistent
+history in addition to the public codec metadata. Abandoned files may
+persist. Replacing both evidence and storage can hide rollback. This
+trial offers no power-loss guarantee or recovery of lost unsaved edits.
 
 ### In-memory input
 
@@ -551,11 +595,11 @@ in-memory database. Reads from storage travel in the opposite direction.
                         Local Git      Other
 ```
 
-1. **Plaintext and local Git.** The [Linux trial](#experimental-linux-storage)
-   verifies the current manifest and ordered files together before exposing
-   a clean view. It buffers a bounded snapshot in memory.
-2. **Encryption and local recovery.** A client codec will support selectable
-   encryption without silently falling back to plaintext. A Session will
+1. **Local Git trials.** The [plaintext](#plaintext-linux-storage-trial)
+   and [encrypted](#encrypted-linux-storage-trial) Linux trials verify the
+   current snapshot before exposing a clean view. Both use synthetic data.
+   The encrypted reader rejects plaintext.
+2. **Planned local recovery.** A Session will
    coordinate working edits and explicit saves. Optional recovery will keep
    a verified base and private journal of concrete edits. Rejected edits
    and no-ops add no entry. A protected edit can still be unsaved.

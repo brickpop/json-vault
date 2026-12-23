@@ -84,8 +84,8 @@ fn receipt_is_bounded_canonical_and_redacted() {
 
 thread_local! {
     static FAIL:Cell<usize>=const {Cell::new(0)};
-    static FILE_SYNCS:std::cell::RefCell<Vec<u64>>=const {std::cell::RefCell::new(Vec::new())};
-    static SYNCS:std::cell::RefCell<Vec<u64>>=const {std::cell::RefCell::new(Vec::new())};
+    pub(super) static FILE_SYNCS:std::cell::RefCell<Vec<u64>>=const {std::cell::RefCell::new(Vec::new())};
+    pub(super) static SYNCS:std::cell::RefCell<Vec<u64>>=const {std::cell::RefCell::new(Vec::new())};
 }
 pub(in crate::persistence::local_git) fn barrier(f: &fs::File) -> Result<()> {
     let meta = f.metadata().unwrap();
@@ -101,7 +101,7 @@ pub(in crate::persistence::local_git) fn barrier(f: &fs::File) -> Result<()> {
     }
     Ok(())
 }
-fn inject(n: usize) {
+pub(super) fn inject(n: usize) {
     SYNCS.take();
     FILE_SYNCS.take();
     FAIL.set(n);
@@ -253,9 +253,9 @@ fn depth_does_not_change_open_or_save_work() {
 }
 
 thread_local! {
-    static ON_PIN:Cell<Option<Box<dyn FnOnce()>>>=const {Cell::new(None)};
+    pub(super) static ON_PIN:Cell<Option<Box<dyn FnOnce()>>>=const {Cell::new(None)};
     static BEFORE:Cell<Option<Box<dyn FnOnce()>>>=const {Cell::new(None)};
-    static ON_SWITCH:Cell<Option<fn(bool)>>=const {Cell::new(None)};
+    pub(super) static ON_SWITCH:Cell<Option<fn(bool)>>=const {Cell::new(None)};
 }
 pub(in crate::persistence::local_git) fn pinned() {
     if let Some(action) = ON_PIN.take() {

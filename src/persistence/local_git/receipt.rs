@@ -21,22 +21,33 @@ impl Receipt {
 
     // A checked basename cannot contain NUL. Absence of a parent means create.
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.encode(graph::Profile::Plain)
+    }
+    pub(super) fn encode(&self, profile: graph::Profile) -> Vec<u8> {
         let h = &self.target;
         let base = self.parent.map(|id| id.to_string()).unwrap_or_default();
         format!(
-            "jv-receipt-1\0jv-plain-1\0{}\0{}\0{}\0{base}\0{}\0{}",
-            h.name, h.repository, h.binding, h.commit, self.attempt
+            "jv-receipt-1\0{}\0{}\0{}\0{}\0{base}\0{}\0{}",
+            profile.label(),
+            h.name,
+            h.repository,
+            h.binding,
+            h.commit,
+            self.attempt
         )
         .into_bytes()
     }
 
     pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        Self::decode(raw, graph::Profile::Plain)
+    }
+    pub(super) fn decode(raw: &[u8], profile: graph::Profile) -> Result<Self> {
         if raw.len() > 1024 {
             return Err(InvalidInput);
         }
         let mut fields = raw.split(|&b| b == 0);
         let mut next = || fields.next().ok_or(InvalidInput);
-        if next()? != b"jv-receipt-1" || next()? != b"jv-plain-1" {
+        if next()? != b"jv-receipt-1" || next()? != profile.label().as_bytes() {
             return Err(InvalidInput);
         }
         let name = std::str::from_utf8(next()?).map_err(|_| InvalidInput)?;

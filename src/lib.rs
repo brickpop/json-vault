@@ -157,6 +157,21 @@ impl Database {
 }
 
 impl State {
+    #[cfg(any(
+        all(test, feature = "client-codec"),
+        all(feature = "local-git", target_os = "linux")
+    ))]
+    fn schema(&self) -> DbSchema {
+        DbSchema {
+            _version: self.version,
+            models: self
+                .tables
+                .iter()
+                .map(|(name, t)| (name.clone(), (*t.model).clone()))
+                .collect(),
+        }
+    }
+
     fn start(schema: DbSchema, limits: Limits, count: usize) -> Result<Self, Error> {
         limits.validate()?;
         if count > limits.rows {

@@ -456,3 +456,25 @@ fn expanded_line_and_total_include_lf() {
     files.blobs.push(vec![b'\n']);
     f.reject(&files, LimitExceeded, 0, 0);
 }
+
+#[test]
+fn verify_current_borrows_key_and_checks_slot_and_links() {
+    let f = Fixture::new();
+    let verify = |files: &MemoryFiles| {
+        f.base.verify_current(Source {
+            parent: Parent::Genesis,
+            files,
+            repository: None,
+        })
+    };
+    trace::reset();
+    verify(&f.base.files).unwrap();
+    assert_eq!(trace::decryptions(), 2);
+    let other_slot = f.modified(|m| flip(&mut m.slots[0].4));
+    assert_eq!(verify(&other_slot), Err(Binding));
+    assert_eq!(trace::decryptions(), 2);
+    let invalid = f.resign(1, f.row(1, "b", br#"{"id":"b","owner":"missing"}"#));
+    assert_eq!(verify(&invalid), Err(Damaged));
+    assert_eq!(trace::decryptions(), 4);
+    assert_eq!(trace::derivations(), 0);
+}

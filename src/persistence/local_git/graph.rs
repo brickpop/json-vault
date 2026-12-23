@@ -14,9 +14,24 @@ pub(super) fn id(bytes: &[u8]) -> Result<ObjectId> {
     ObjectId::from_hex(bytes).map_err(|_| Damaged)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Profile {
+    Plain,
+    Encrypted,
+}
+impl Profile {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "jv-plain-1",
+            Self::Encrypted => "jv-encrypted-2",
+        }
+    }
+}
+
 const IDENTITY: &str = "Vault <vault@invalid> 0 +0000";
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Commit {
+    pub(super) profile: Profile,
     pub(super) tree: ObjectId,
     pub(super) parent: Option<ObjectId>,
     pub(super) repository: String,
@@ -29,8 +44,11 @@ impl Commit {
             .map(|id| format!("parent {id}\n"))
             .unwrap_or_default();
         format!(
-            "tree {}\n{parent}author {IDENTITY}\ncommitter {IDENTITY}\n\njv-plain-1 {} {}\n",
-            self.tree, self.repository, self.attempt
+            "tree {}\n{parent}author {IDENTITY}\ncommitter {IDENTITY}\n\n{} {} {}\n",
+            self.tree,
+            self.profile.label(),
+            self.repository,
+            self.attempt
         )
         .into_bytes()
     }
@@ -40,15 +58,22 @@ fn parse_commit(bytes: &[u8]) -> Result<Commit> {
     require(c.parents.len() <= 1)?;
     let tree = id(c.tree)?;
     let parent = c.parents.first().map(|raw| id(raw)).transpose()?;
-    let msg = c
+    let mut fields = c
         .message
-        .strip_prefix(b"jv-plain-1 ")
-        .and_then(|v| v.strip_suffix(b"\n"))
+        .strip_suffix(b"\n")
+        .ok_or(Damaged)?
+        .splitn(2, |&b| b == b' ');
+    let label = fields.next().ok_or(Damaged)?;
+    let profile = [Profile::Plain, Profile::Encrypted]
+        .into_iter()
+        .find(|p| p.label().as_bytes() == label)
         .ok_or(Damaged)?;
+    let msg = fields.next().ok_or(Damaged)?;
     let (repo, attempt) = msg.split_at_checked(32).ok_or(Damaged)?;
     let repo = hex(repo, 32)?;
     let attempt = hex(attempt.strip_prefix(b" ").ok_or(Damaged)?, 32)?;
     let commit = Commit {
+        profile,
         tree,
         parent,
         repository: repo.to_owned(),
@@ -128,5 +153,24 @@ fn commit_requires_one_profile_and_at_most_one_parent() {
         format!("{child}\n"),
     ] {
         assert_eq!(parse_commit(invalid.as_bytes()), Err(Damaged));
+    }
+}
+
+#[test]
+fn distinct_profiles_round_trip_without_changing_plain_bytes() {
+    for (profile, label) in [
+        (Profile::Plain, "jv-plain-1"),
+        (Profile::Encrypted, "jv-encrypted-2"),
+    ] {
+        let bytes = format!(
+            "tree {}\nauthor {IDENTITY}\ncommitter {IDENTITY}\n\n{} {} {}\n",
+            "a".repeat(64),
+            label,
+            "0".repeat(32),
+            "1".repeat(32)
+        );
+        let meta = parse_commit(bytes.as_bytes()).unwrap();
+        assert_eq!(meta.profile, profile);
+        assert_eq!(meta.encode(), bytes.as_bytes());
     }
 }
