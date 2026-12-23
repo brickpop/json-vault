@@ -82,7 +82,7 @@ impl LocalGit {
             name: name.to_owned(),
             repository: graph.meta.repository,
             commit,
-            binding: plain::binding(&db.view().0),
+            binding: crate::serialization::binding(&db.view().0),
         };
         Ok((db, head))
     }

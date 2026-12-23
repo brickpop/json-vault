@@ -1,28 +1,16 @@
-use super::{Kind, Shape, SnapshotError};
+use super::{Kind, Shape};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Fault {
+pub(crate) enum Fault {
     Syntax,
     Duplicate,
     Field,
     Limit,
 }
-impl From<Fault> for SnapshotError {
-    fn from(f: Fault) -> Self {
-        if f == Fault::Field {
-            Self::Validation(crate::Error::Document)
-        } else if f == Fault::Limit {
-            Self::LimitExceeded
-        } else {
-            Self::Malformed
-        }
-    }
-}
-
-pub(super) fn decode(bytes: &[u8], manifest: bool, shape: Option<&Shape>) -> Result<Value, Fault> {
+pub(crate) fn decode(bytes: &[u8], manifest: bool, shape: Option<&Shape>) -> Result<Value, Fault> {
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     let mut budget = Budget {
         manifest,

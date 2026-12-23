@@ -2,13 +2,12 @@
 //! aliases or extra entries. Digests do not authenticate the manifest.
 use crate::{
     Database, DbSchema, Error, Limits, State, View,
-    schema::{Kind, Shape},
+    serialization::{binding, canonical, encode, hex, parse},
     validation::MIB,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Read;
-mod parse;
 #[cfg(test)]
 mod tests;
 
@@ -46,48 +45,22 @@ impl From<Fault> for SnapshotError {
 
 const CHUNK: usize = 16 * 1024;
 
-fn encode(mut value: Value) -> Vec<u8> {
-    value.sort_all_objects();
-    serde_json::to_vec(&value).expect("bounded JSON value")
-}
-fn hex(digest: impl AsRef<[u8]>) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(64);
-    for byte in digest.as_ref() {
-        write!(text, "{byte:02x}").unwrap();
-    }
-    text
-}
-fn shape(s: &Shape) -> Value {
-    match &s.kind {
-        Kind::Text => json!("text"),
-        Kind::Integer => json!("integer"),
-        Kind::Array(inner) => Value::Array(vec![shape(inner)]),
-        Kind::Object(fields) => {
-            Value::Object(fields.iter().map(|(k, v)| (k.clone(), shape(v))).collect())
+impl From<parse::Fault> for SnapshotError {
+    fn from(f: parse::Fault) -> Self {
+        if f == parse::Fault::Field {
+            Self::Validation(crate::Error::Document)
+        } else if f == parse::Fault::Limit {
+            Self::LimitExceeded
+        } else {
+            Self::Malformed
         }
     }
 }
-pub(crate) fn binding(state: &State) -> String {
-    fingerprint(
-        state.version,
-        state
-            .tables
-            .iter()
-            .map(|(name, table)| (name, table.model.as_ref())),
-    )
-}
 
-pub(crate) fn fingerprint<'a>(
-    version: u32,
-    models: impl Iterator<Item = (&'a String, &'a crate::Definition)>,
-) -> String {
-    let models: Vec<_> = models
-        .map(|(name, m)| json!([name, m.id, shape(&m.root), m.references, m.indexes]))
-        .collect();
-    hex(Sha256::digest(encode(json!([version, models]))))
-}
-
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "standalone codec build without the Git caller")
+)]
 pub(crate) fn write<S: Stage>(view: &View, mut stage: S) -> Result<S::Files> {
     let state = &view.0;
     let mut files = vec![];
@@ -139,14 +112,6 @@ fn read_manifest(mut reader: impl Read) -> Result<Vec<u8>> {
         return Err(LimitExceeded);
     }
     Ok(bytes)
-}
-fn canonical(bytes: &[u8], shape: Option<&Shape>) -> Result<Value> {
-    let mut value = parse::decode(bytes, shape.is_none(), shape)?;
-    value.sort_all_objects();
-    if serde_json::to_vec(&value).map_err(|_| Malformed)? != bytes {
-        return Err(Malformed);
-    }
-    Ok(value)
 }
 fn digest(value: &Value) -> Result<&str> {
     value
@@ -265,6 +230,10 @@ fn load_file(state: &mut State, file: File<'_>, mut reader: impl Read) -> Result
     Ok(())
 }
 
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "standalone codec build without the Git caller")
+)]
 pub(crate) fn open(schema: DbSchema, limits: Limits, files: &impl Files) -> Result<Database> {
     let mut state = State::start(schema, limits, 0)?;
     let count = files.count()?;

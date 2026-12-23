@@ -11,8 +11,14 @@ matches together. Both paths check the revision and publish once.
 ## Run the in-memory SDK
 
 Install stable Rust with Cargo, rustfmt, Clippy, a native linker, Node.js
-and just. Run `rustup target add wasm32-unknown-unknown` once. From
-the repository root use `just` to list tasks, `just check` to check formatting
+with Web Crypto and just. For the WASM tests install the CLI matching Cargo.lock.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+```
+
+From the repository root use `just` to list tasks, `just check` to check formatting
 and lint both targets, and `just build` for both release libraries.
 `just test-native` and `just test-wasm` run the same Rust tests on the host
 and in Node. The native recipe also runs the documentation examples and
@@ -23,7 +29,36 @@ On Linux, `just check`, `just test-native` and `just build` also lint, test
 and build the optional `local-git` feature. The Linux tests require overlayfs,
 openat2, directory sync, advisory locks and a writable private scratch
 directory under the system temporary directory. They fail on unsupported hosts.
-Default library builds and WebAssembly keep their memory-only dependencies.
+Default builds on both targets use only the in-memory SDK dependencies.
+On non-Linux targets, `local-git` enables no storage API but Cargo still
+selects the shared serde, sha2 and getrandom dependencies. On WASM this
+includes wasm_js and wasm-bindgen.
+
+### Experimental client codec
+
+Use synthetic data only. The private `client-codec` feature tests encrypted
+format 2 in memory. It adds no public API or encrypted Git storage.
+Plaintext and encrypted readers are separate. Net Worth format 1 remains
+in its own repository.
+
+`just test-client-native` and `just test-client-wasm` run the codec checks
+as part of the corresponding default test suites. Each requires both
+`client::tests::round_trip` and `client::tests::golden`. The Node runner
+checks a completion marker derived from each compiled test path. An
+unrecognized Rust type name fails the check. Fixed randomness is test-only.
+
+The caller supplies trusted vault, schema and parent evidence and approves
+every public row ID on each export. IDs, sizes, order, schema fingerprint
+and change patterns remain visible. Use opaque IDs. Without independent
+evidence a caller can accept an older valid snapshot. A local no-op says
+nothing about destination freshness.
+
+Encrypted snapshots allow at most 100,000 rows even if the caller raises
+`max_rows` to 200,000. Lines include framing and a newline. Expansion can exceed the
+1 MiB line or 64 MiB total limit even when plaintext fits. These limits
+and the 64 MiB password derivation cost do not bound peak memory.
+The codec clears owned secret buffers on drop. Documents, views and
+runtime copies may remain in memory.
 
 ### Experimental Linux storage
 

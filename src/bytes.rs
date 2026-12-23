@@ -56,6 +56,10 @@ pub(crate) struct MemoryStage {
 }
 
 impl MemoryStage {
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "standalone codec build without the Git caller")
+    )]
     pub(crate) fn new() -> Self {
         Self {
             blobs: vec![],

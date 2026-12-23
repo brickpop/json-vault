@@ -1,0 +1,84 @@
+use super::*;
+use std::cell::Cell;
+
+thread_local! {
+    static SEALS:Cell<usize>=const {Cell::new(0)};
+    static OUTPUTS:Cell<usize>=const {Cell::new(0)};
+    static DERIVES:Cell<usize>=const {Cell::new(0)};
+    static DECRYPTS:Cell<usize>=const {Cell::new(0)};
+    static NEXT:Cell<Option<u8>>=const {Cell::new(None)};
+}
+pub(super) fn reset() {
+    SEALS.set(0);
+    OUTPUTS.set(0);
+    DERIVES.set(0);
+    DECRYPTS.set(0);
+}
+pub(super) fn seals() -> usize {
+    SEALS.get()
+}
+pub(super) fn outputs() -> usize {
+    OUTPUTS.get()
+}
+pub(super) fn derivations() -> usize {
+    DERIVES.get()
+}
+pub(super) fn decryptions() -> usize {
+    DECRYPTS.get()
+}
+pub(super) fn sealed() {
+    SEALS.set(seals() + 1);
+}
+pub(super) fn output() {
+    OUTPUTS.set(outputs() + 1);
+}
+pub(super) fn derived() {
+    DERIVES.set(derivations() + 1);
+}
+pub(super) fn decrypted() {
+    DECRYPTS.set(decryptions() + 1);
+}
+
+pub(super) fn fixed<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u8>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NEXT.set(self.0);
+        }
+    }
+    let _reset = Restore(NEXT.replace(Some(1)));
+    run()
+}
+pub(super) fn entropy(bytes: &mut [u8]) -> Option<Result<()>> {
+    let n = NEXT.get()?;
+    if n == 0 {
+        return Some(Err(RandomUnavailable));
+    }
+    NEXT.set(Some(n.wrapping_add(1)));
+    bytes.fill(n);
+    Some(Ok(()))
+}
+pub(super) fn passed<F: Fn()>(_: F) {
+    let name = std::any::type_name::<F>()
+        .strip_prefix("json_vault::")
+        .and_then(|path| path.strip_suffix("::{{closure}}"))
+        .expect("unexpected test identity");
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::prelude::*;
+        #[wasm_bindgen]
+        extern "C" {
+            fn vault_test_passed(name: &str);
+        }
+        vault_test_passed(name);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = name;
+}
+
+pub(super) fn unavailable<T>(run: impl FnOnce() -> T) -> T {
+    fixed(|| {
+        NEXT.set(Some(0));
+        run()
+    })
+}

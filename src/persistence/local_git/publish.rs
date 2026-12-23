@@ -88,7 +88,7 @@ impl LocalGit {
         self.prepare(&base.name, Some(base), view)
     }
     fn prepare(&self, name: &str, base: Option<&Head>, view: &View) -> Result<Plan<'_>> {
-        let binding = plain::binding(&view.0);
+        let binding = crate::serialization::binding(&view.0);
         if base.is_some_and(|b| b.binding != binding) {
             return Err(Binding);
         }
@@ -161,7 +161,8 @@ impl LocalGit {
         let parent = self.parent.lock()?;
         if publisher != Publisher::Stopped
             || receipt.target.name != name
-            || plain::fingerprint(schema._version, schema.models.iter()) != receipt.target.binding
+            || crate::serialization::fingerprint(schema._version, schema.models.iter())
+                != receipt.target.binding
         {
             return Ok(Resolution::Unresolved);
         }

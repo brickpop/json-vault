@@ -1,11 +1,21 @@
 //! In-memory JSON documents, indexed reads and atomic edits.
-#[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
+#[cfg(any(
+    test,
+    feature = "client-codec",
+    all(feature = "local-git", target_os = "linux")
+))]
 mod bytes;
+#[cfg(feature = "client-codec")]
+mod client;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
 mod limits;
-#[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
+#[cfg(any(
+    test,
+    feature = "client-codec",
+    all(feature = "local-git", target_os = "linux")
+))]
 mod plain;
 mod query;
 #[cfg(test)]
@@ -13,6 +23,12 @@ mod query_tests;
 #[cfg(test)]
 mod replay;
 mod schema;
+#[cfg(any(
+    test,
+    feature = "client-codec",
+    all(feature = "local-git", target_os = "linux")
+))]
+mod serialization;
 #[cfg(test)]
 mod tests;
 mod validation;
@@ -62,7 +78,11 @@ struct Table {
 type Key = (String, String);
 #[derive(Clone)]
 struct State {
-    #[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
+    #[cfg(any(
+        test,
+        feature = "client-codec",
+        all(feature = "local-git", target_os = "linux")
+    ))]
     version: u32,
     limits: Limits,
     tables: BTreeMap<String, Table>,
@@ -143,7 +163,11 @@ impl State {
             return Err(Error::LimitExceeded);
         }
         let mut state = State {
-            #[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
+            #[cfg(any(
+                test,
+                feature = "client-codec",
+                all(feature = "local-git", target_os = "linux")
+            ))]
             version: schema._version,
             limits,
             tables: BTreeMap::new(),
