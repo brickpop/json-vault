@@ -70,11 +70,15 @@ _git-tests scope profile="plain":
         set -- cargo test --locked --features local-git --test local_git --
     fi
     if [ "{{scope}}" = smoke ]; then set -- "$@" --exact "$name"; fi
+    required=$name
+    if [ "{{profile}}" = encrypted ] && [ "{{scope}}" = all ]; then
+        required="$required inspect_restore_encrypted"
+    fi
     list=$("$@" --list)
-    printf '%s\n' "$list" | grep -Fx "$name: test"
+    for case_name in $required; do printf '%s\n' "$list" | grep -Fx "$case_name: test"; done
     result=$("$@" --format pretty --color never) || { printf '%s\n' "$result"; exit 1; }
     printf '%s\n' "$result"
-    printf '%s\n' "$result" | grep -Fqx "test $name ... ok"
+    for case_name in $required; do printf '%s\n' "$result" | grep -Fqx "test $case_name ... ok"; done
     if [ "{{scope}}" = smoke ]; then
         printf '%s\n' "$result" | grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
     fi

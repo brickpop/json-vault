@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use supervisor::{Fault, Supervisor};
+use supervisor::{Fault, Supervisor, discovery};
 
 const REPO: &str = "library.git";
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,6 +37,11 @@ const DRAFT: &str = "DraftPrivate34";
 const TIDES: &str = "TidesPrivate48";
 const WAVES: &str = "WavesPrivate59";
 const PASSWORD: &str = "SyntheticUnlockPrivate72";
+
+#[test]
+fn inspect_restore_encrypted() {
+    discovery::restore_and_continue();
+}
 
 #[test]
 fn create_save_reopen_encrypted() {
@@ -132,6 +137,10 @@ fn encrypted_worker() {
     }
     let root = env::current_dir().unwrap();
     let git = LocalGit::qualify(&root).unwrap();
+    if matches!(role, Preview | Continue | Reopen | Restart) {
+        discovery::worker(ch, role, start, &git);
+        return;
+    }
     if role == Create {
         assert!(start.is_empty());
         let db = initial();
@@ -264,7 +273,7 @@ fn later_undo_requires_explicit_reapplication() {
         }
         let (_, b) = s.current();
         let (db, _) = s
-            .git
+            .git()
             .open_encrypted(
                 REPO,
                 vault,
@@ -280,7 +289,7 @@ fn later_undo_requires_explicit_reapplication() {
         assert_ne!(c.target(), a.target());
         assert_ne!(c.target(), b.target());
         let (db, _) = s
-            .git
+            .git()
             .open_encrypted(
                 REPO,
                 vault,
@@ -293,7 +302,7 @@ fn later_undo_requires_explicit_reapplication() {
         check(&db, DRAFT, true);
         assert!(db.view().dirty_keys().is_empty());
         assert!(matches!(
-            s.git.resolve_encrypted(
+            s.git().resolve_encrypted(
                 REPO,
                 vault,
                 PASSWORD.into(),

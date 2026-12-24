@@ -16,6 +16,10 @@ pub enum Tag {
     Relay,
     Pause,
     Create,
+    Preview,
+    Continue,
+    Reopen,
+    Restart,
     EditBook,
     UndoWhileSaving,
     ReapplyUndo,
@@ -81,6 +85,10 @@ impl Channel {
         assert!(id == op);
         let role = [
             Create,
+            Preview,
+            Continue,
+            Reopen,
+            Restart,
             EditBook,
             UndoWhileSaving,
             ReapplyUndo,

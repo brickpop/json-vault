@@ -17,6 +17,10 @@ use crate::{
     validation::MIB,
 };
 use Failure::*;
+#[cfg(all(feature = "local-git", target_os = "linux"))]
+pub(crate) fn decode_vault(value: &str) -> Result<[u8; 16]> {
+    crypto::decode(value)
+}
 use crypto::{Secret, fill};
 use std::sync::Arc;
 use wire::{Manifest, Slot};
@@ -174,7 +178,7 @@ pub(crate) fn open(
     parent: Parent,
     files: &MemoryFiles,
 ) -> Result<(Database, VerifiedBase)> {
-    open_bound(
+    authenticate(
         vault,
         Zeroizing::new(password),
         schema,
@@ -186,6 +190,7 @@ pub(crate) fn open(
         },
         None,
     )
+    .map(Authenticated::into_open)
 }
 
 fn slot_digest(slot: &Slot) -> String {
@@ -211,14 +216,22 @@ pub(crate) struct Source<'a> {
     pub(crate) repository: Option<&'a str>,
 }
 
-pub(crate) fn open_bound(
+pub(crate) struct Authenticated<'a> {
+    db: Database,
+    key: Secret,
+    manifest: Manifest,
+    vault: [u8; 16],
+    files: &'a MemoryFiles,
+}
+
+pub(crate) fn authenticate<'a>(
     vault: [u8; 16],
     password: Zeroizing<String>,
     schema: DbSchema,
     limits: Limits,
-    source: Source<'_>,
+    source: Source<'a>,
     expected_slot: Option<&str>,
-) -> Result<(Database, VerifiedBase)> {
+) -> Result<Authenticated<'a>> {
     limits.validate()?;
     credential(&password)?;
     let (state, manifest) = inspect(vault, schema, limits, &source)?;
@@ -228,24 +241,53 @@ pub(crate) fn open_bound(
     }
     let key = crypto::unlock(password, &manifest.vault, &manifest.slots[0])?;
     let (db, manifest) = verify(state, manifest, &key, source.parent, files)?;
-    let slot = &manifest.slots[0];
-    let base = VerifiedBase {
-        keys: Keys {
-            vault,
-            slot: slot.clone(),
-            key,
-        },
-        live: db.0.clone(),
-        saved: db.0.base.clone(),
+    Ok(Authenticated {
+        db,
+        key,
         manifest,
-        files: MemoryFiles {
-            manifest: files.manifest.clone(),
-            blobs: files.blobs.clone(),
-        },
-    };
-    Ok((db, base))
+        vault,
+        files,
+    })
 }
 
+impl Authenticated<'_> {
+    #[cfg(all(feature = "local-git", target_os = "linux"))]
+    pub(crate) fn into_preview(self) -> (View, String, String) {
+        drop(self.key);
+        (
+            self.db.view(),
+            self.manifest.binding,
+            slot_digest(&self.manifest.slots[0]),
+        )
+    }
+    pub(crate) fn into_open(self) -> (Database, VerifiedBase) {
+        let Self {
+            db,
+            key,
+            manifest,
+            vault,
+            files,
+        } = self;
+        #[cfg(test)]
+        trace::base_created();
+        let slot = &manifest.slots[0];
+        let base = VerifiedBase {
+            keys: Keys {
+                vault,
+                slot: slot.clone(),
+                key,
+            },
+            live: db.0.clone(),
+            saved: db.0.base.clone(),
+            manifest,
+            files: MemoryFiles {
+                manifest: files.manifest.clone(),
+                blobs: files.blobs.clone(),
+            },
+        };
+        (db, base)
+    }
+}
 fn inspect(
     vault: [u8; 16],
     schema: DbSchema,

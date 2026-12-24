@@ -50,6 +50,24 @@ fn only_current_and_candidate_objects_are_read_or_synced() {
         inject(0);
         REQUESTS.take();
         trace::reset();
+        if matches!(depth, 1 | 64) {
+            exposure::reset();
+            for trust in [
+                InspectionTrust::Unidentified,
+                InspectionTrust::Vault(v),
+                InspectionTrust::Known(&head),
+            ] {
+                let (_, observed) = g
+                    .inspect_encrypted(NAME, trust, password(), schema(), Limits::default())
+                    .unwrap();
+                assert_eq!(observed, head);
+                assert_eq!(REQUESTS.take(), members);
+            }
+            assert_eq!(trace::bases(), 0);
+            assert_eq!(exposure::writes(), 0);
+            assert!(SYNCS.take().is_empty());
+            trace::reset();
+        }
         let (db, base) = open(&g, v, &head);
         assert_eq!(REQUESTS.take(), members);
         assert_eq!(trace::derivations(), 1);

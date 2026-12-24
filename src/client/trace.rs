@@ -2,13 +2,22 @@ use super::*;
 use std::cell::Cell;
 
 thread_local! {
+    static BASES:Cell<usize>=const{Cell::new(0)};
     static SEALS:Cell<usize>=const {Cell::new(0)};
     static OUTPUTS:Cell<usize>=const {Cell::new(0)};
     static DERIVES:Cell<usize>=const {Cell::new(0)};
     static DECRYPTS:Cell<usize>=const {Cell::new(0)};
     static NEXT:Cell<Option<u8>>=const {Cell::new(None)};
 }
+pub(super) fn base_created() {
+    BASES.set(BASES.get() + 1);
+}
+#[cfg(all(feature = "local-git", target_os = "linux"))]
+pub(crate) fn bases() -> usize {
+    BASES.get()
+}
 pub(crate) fn reset() {
+    BASES.set(0);
     SEALS.set(0);
     OUTPUTS.set(0);
     DERIVES.set(0);

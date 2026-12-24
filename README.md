@@ -134,20 +134,23 @@ synthetic data only**. Never put passwords in arguments, environment,
 logs or worker messages. Each worker obtains its own password.
 
 A surviving supervisor retains the original qualified parent, trusted
-basename, vault ID, schema and confirmed receipt outside Git. Opening
-requires this evidence. There is no discovery or migration from plaintext.
+basename, vault ID, schema and confirmed receipt or accepted head outside
+Git. Editing requires an exact reopen. There is no migration from plaintext.
 
 1. For a new destination call
    `git.prepare_encrypted_create(name, &db.view(), password, approve)`.
    Register `plan.vault_id()` independently. Approve only opaque public IDs
    by collection and ID, including unchanged rows on every changed export.
 2. Before dispatch, check `plan.receipt().check_origin(name, vault, &schema, prior)`.
-   Use `None` only for trusted absence. Otherwise use the confirmed head.
+   Use `None` only for creation against trusted absence. For the first save
+   after adoption without a receipt, pass `Some(&accepted_head)` as `prior`.
+   When a confirmed receipt exists, use `Some(&confirmed.target())`.
+   Retain that baseline separately until the new save is confirmed.
    Reserve one worker per destination. Bind its exact receipt bytes to a
    fresh operation ID and a private channel. Echo the tuple both ways,
    then record possible authorization **before** sending a distinct final
-   authorization. A failed send can still deliver it. Retain the previous
-   confirmed receipt separately. Origin checks alone cannot prove dispatch.
+   authorization. A failed send can still deliver it. Origin checks alone
+   cannot prove dispatch.
 3. Consume `plan.publish()` once. Promote only the matching target.
    For a rejected save retain the draft. For an unknown outcome or lost
    reply block further saves. Resolve only the verified pending receipt
@@ -167,6 +170,55 @@ Git exposes the basename, attempts, parent links, timestamps and persistent
 history in addition to the public codec metadata. Abandoned files may
 persist. Replacing both evidence and storage can hide rollback. This
 trial offers no power-loss guarantee or recovery of lost unsaved edits.
+
+#### Inspect a copy without entering a Git hash
+
+With filesystem read access to a local Git repository, you can read its
+current commit ID and copy the encrypted snapshot without the vault
+password. This SDK version has no public API for that locked read.
+Use the parent directory and basename to locate the repository. You can
+compare the stored vault ID with one you trust. A match alone cannot
+authenticate the snapshot. The ID grants no access and cannot tell you
+the path.
+
+Reserve the destination in the supervisor before inspection.
+`git.inspect_encrypted(name, trust, password, schema, limits)` requires
+the unlock password because it decrypts and validates the records.
+It discards the unlocked key before returning an immutable `View` and
+an observed `EncryptedHead`. Run this blocking call off the UI thread.
+Select `InspectionTrust` from independent records.
+
+- `Unidentified` is for first contact only. Confirm the source independently.
+  Another vault can have the same schema and password.
+- `Vault(vault_id)` checks the expected identity before password derivation.
+  It cannot establish wrapping slot continuity or freshness.
+- `Known(&remembered)` also checks the basename, schema and slot. Check
+  any separately retained ID against `remembered.vault_id()` first. Compare
+  the returned head with the remembered one. A difference requires review.
+  Neither equality nor difference proves which snapshot is latest.
+
+For routine editing, open the confirmed head directly. On conflict, keep
+the draft and inspect with `Known`. Never retry in a weaker mode.
+For a fresh association or a deliberate idle restore, default to cancel.
+Preserve the old copy, evidence and edits. Exclude all writers before
+offline replacement, close old handles and requalify at the same location.
+Returning to the prior snapshot requires its complete preserved copy.
+
+After explicit approval of the source and exact observed head, call
+`git.open_encrypted(name, observed.vault_id(), &observed, password, schema, limits)`.
+Supply the vault’s unlock password again. A changed head requires renewed
+review even when the rows match. Before releasing the editor, atomically recheck the idle
+reservation and record the selected baseline and new generation, preserving
+prior evidence and edits. On failure discard the candidate editor. Block
+both generations if recording is uncertain.
+
+Keep `observed.to_bytes()` outside Git. `EncryptedHead::from_bytes` checks
+syntax only. A head cannot settle an attempt. Inspection never clears a
+pending operation, even if its target is visible. After a restore breaks
+writer continuity, do not use `Stopped` to settle an old attempt.
+A previously managed destination with missing evidence or unexplained
+replacement stays inspection-only. Stop on contradictory evidence.
+This trial has no durable draft cache. Unsaved edits can be lost on exit.
 
 ### In-memory input
 

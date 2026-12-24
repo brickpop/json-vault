@@ -478,3 +478,17 @@ fn verify_current_borrows_key_and_checks_slot_and_links() {
     assert_eq!(trace::decryptions(), 4);
     assert_eq!(trace::derivations(), 0);
 }
+
+// Keep the manifest authentic so a reader must reach row authentication.
+#[cfg(all(feature = "local-git", target_os = "linux"))]
+impl VerifiedBase {
+    pub(crate) fn damaged_row(mut self) -> MemoryFiles {
+        let mut row = wire::envelope(&self.files.blobs[0], &self.keys.slot.0).unwrap();
+        flip(&mut row.4);
+        self.files.blobs[0] = wire::line(&row);
+        self.manifest.files[0].1 = wire::digest(&self.files.blobs[0]);
+        self.manifest.sign(&self.keys.key).unwrap();
+        self.files.manifest = wire::line(&self.manifest);
+        self.files
+    }
+}

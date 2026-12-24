@@ -111,32 +111,90 @@ fn source(graph: &Graph) -> Checked<client::Source<'_>> {
     })
 }
 
+/// Choose from caller-held evidence. Never retry a refusal with weaker trust.
+pub enum InspectionTrust<'a> {
+    /// Fresh source with no established identity or freshness.
+    Unidentified,
+    /// Independent vault identity without a trusted wrapping slot.
+    Vault([u8; 16]),
+    /// Check the remembered identity and slot, allowing a different valid revision.
+    Known(&'a EncryptedHead),
+}
+
 struct Opening {
-    vault: [u8; 16],
     password: Zeroizing<String>,
     schema: DbSchema,
     limits: Limits,
 }
 impl Opening {
-    fn check(&self, name: &str, head: &EncryptedHead) -> Checked<()> {
+    fn check(&self, name: &str) -> Checked<()> {
         self.limits.validate().map_err(|_| E::InvalidLimits)?;
         client::credential(&self.password)?;
         files::basename(name)?;
-        head.check(name, self.vault, &self.schema)
+        Ok(())
     }
-    fn verify(self, graph: &Graph, slot: &str) -> Checked<(Database, VerifiedBase)> {
-        Ok(client::open_bound(
-            self.vault,
+    fn verify<'a>(
+        self,
+        graph: &'a Graph,
+        vault: [u8; 16],
+        slot: Option<&str>,
+    ) -> Checked<client::Authenticated<'a>> {
+        Ok(client::authenticate(
+            vault,
             self.password,
             self.schema,
             self.limits,
             source(graph)?,
-            Some(slot),
+            slot,
         )?)
     }
 }
 
 impl LocalGit {
+    fn pinned(&self, name: &str) -> Checked<(ObjectId, Graph)> {
+        self.parent.check()?;
+        let (objects, id) = self.parent.dir(name)?.layout()?;
+        #[cfg(test)]
+        tests::publication::pinned();
+        Ok((id, graph::load(objects, id)?))
+    }
+
+    /// Verify a single pinned snapshot and discard its unlocked key.
+    /// The observed head may differ from a remembered one. Neither proves
+    /// freshness or resolves an outstanding publication.
+    pub fn inspect_encrypted(
+        &self,
+        name: &str,
+        trust: InspectionTrust<'_>,
+        password: String,
+        schema: DbSchema,
+        limits: Limits,
+    ) -> Checked<(View, EncryptedHead)> {
+        let opening = Opening {
+            password: Zeroizing::new(password),
+            schema,
+            limits,
+        };
+        opening.check(name)?;
+        if let InspectionTrust::Known(head) = trust {
+            head.check(name, head.vault_id(), &opening.schema)?;
+        }
+        let (commit, graph) = self.pinned(name)?;
+        let (vault, slot) = match trust {
+            InspectionTrust::Unidentified => (client::decode_vault(&graph.meta.repository)?, None),
+            InspectionTrust::Vault(v) => (v, None),
+            InspectionTrust::Known(head) => (head.vault_id(), Some(head.slot.as_str())),
+        };
+        let (view, binding, slot) = opening.verify(&graph, vault, slot)?.into_preview();
+        let head = Head {
+            name: name.to_owned(),
+            repository: graph.meta.repository,
+            commit,
+            binding,
+        };
+        Ok((view, EncryptedHead { head, slot }))
+    }
+
     pub fn prepare_encrypted_create(
         &self,
         name: &str,
@@ -179,20 +237,17 @@ impl LocalGit {
     ) -> Checked<(Database, EncryptedBase<'_>)> {
         let opening = Opening {
             password: Zeroizing::new(password),
-            vault,
             schema,
             limits,
         };
-        opening.check(name, expected)?;
-        self.parent.check()?;
-        let (objects, id) = self.parent.dir(name)?.layout()?;
-        #[cfg(test)]
-        tests::publication::pinned();
-        let graph = graph::load(objects, id)?;
-        let (db, verified) = opening.verify(&graph, &expected.slot)?;
+        opening.check(name)?;
+        expected.check(name, vault, &opening.schema)?;
+        let (id, graph) = self.pinned(name)?;
+        let authenticated = opening.verify(&graph, vault, Some(&expected.slot))?;
         if id != expected.head.commit {
             return Err(Conflict.into());
         }
+        let (db, verified) = authenticated.into_open();
         Ok((
             db,
             EncryptedBase {
@@ -218,17 +273,17 @@ impl LocalGit {
     ) -> Checked<EncryptedResolution> {
         let opening = Opening {
             password: Zeroizing::new(password),
-            vault,
             schema,
             limits,
         };
-        opening.check(name, &receipt.target())?;
+        opening.check(name)?;
+        receipt.target().check(name, vault, &opening.schema)?;
         let lock = self.parent.lock()?;
         if publisher != Publisher::Stopped {
             return Ok(EncryptedResolution::Unresolved);
         }
         let result = receipt.inner.resolve(&lock, |graph| {
-            opening.verify(graph, &receipt.slot).map(drop)
+            opening.verify(graph, vault, Some(&receipt.slot)).map(drop)
         })?;
         Ok(match result {
             Resolution::Confirmed(_) => EncryptedResolution::Confirmed(receipt.target()),

@@ -30,7 +30,7 @@ fn receipt_profiles_are_mandatory() {
 }
 
 // Rebuild every enclosing Git object so the refusal reaches the client.
-fn rebuild(
+pub(super) fn rebuild(
     g: &LocalGit,
     root: &Path,
     change: impl FnOnce(&mut graph::Commit, &mut MemoryFiles),
@@ -151,6 +151,23 @@ fn competing(fault: Fault, expected: E) {
     trace::reset();
     inject(0);
     exposure::reset();
+    let baseline = a.to_bytes();
+    assert_eq!(
+        g.inspect_encrypted(
+            NAME,
+            InspectionTrust::Known(&a),
+            password(),
+            schema(),
+            limits
+        )
+        .err(),
+        Some(expected),
+        "{fault:?}"
+    );
+    assert_eq!(trace::derivations(), usize::from(!early));
+    assert_eq!(trace::bases(), 0);
+    assert!(baseline == a.to_bytes());
+    trace::reset();
     assert_eq!(read().err(), Some(expected), "{fault:?}");
     assert_eq!(
         base.prepare_save(db.view().revision(), approve)

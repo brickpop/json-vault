@@ -1,4 +1,7 @@
 use super::*;
+use json_vault::local_git::EncryptedHead;
+#[path = "discovery.rs"]
+pub(super) mod discovery;
 use channel::{Tag, Worker, random};
 use std::os::unix::fs::DirBuilderExt;
 
@@ -37,7 +40,10 @@ impl Evidence {
 // Test-only retained state. Only the supervisor can change the confirmed record.
 pub struct Supervisor {
     pub root: PathBuf,
-    pub git: LocalGit,
+    git: Option<LocalGit>,
+    adopted: Option<EncryptedHead>,
+    owns_root: bool,
+    reviewing: bool,
     confirmed: Option<Evidence>,
     pending: Option<Evidence>,
     authorized: bool,
@@ -55,9 +61,15 @@ impl Supervisor {
             fs::remove_dir_all(&root).unwrap();
             panic!("storage qualification failed")
         });
+        Self::at(root, git, true)
+    }
+    fn at(root: PathBuf, git: LocalGit, owns_root: bool) -> Self {
         Self {
             root,
-            git,
+            git: Some(git),
+            adopted: None,
+            owns_root,
+            reviewing: false,
             confirmed: None,
             pending: None,
             authorized: false,
@@ -67,41 +79,59 @@ impl Supervisor {
             retired: [0; 16],
         }
     }
+    pub fn git(&self) -> &LocalGit {
+        self.git.as_ref().expect("qualified parent")
+    }
+    fn baseline(&self) -> Option<EncryptedHead> {
+        self.adopted
+            .clone()
+            .or_else(|| self.confirmed.as_ref().map(Evidence::head))
+    }
     pub fn blocked(&self) -> bool {
-        self.pending.is_some() || !self.continuous
+        self.reviewing || !self.idle()
+    }
+    fn idle(&self) -> bool {
+        self.stopped && self.pending.is_none() && self.continuous && self.git.is_some()
     }
     pub fn current(&self) -> ([u8; 16], Receipt) {
         let e = self.confirmed.as_ref().unwrap();
         (e.vault, receipt(&e.bytes))
     }
     fn check(&self, vault: [u8; 16], bytes: &[u8]) -> Result<(), Error> {
-        let prior = self.confirmed.as_ref().map(Evidence::head);
+        let prior = self.baseline();
         receipt(bytes).check_origin(REPO, vault, &catalog(), prior.as_ref())
     }
-    fn retire(&mut self, op: [u8; 16]) {
-        assert!(self.try_retire(op));
+    fn cancel(&mut self, op: [u8; 16]) {
+        assert!(self.try_cancel(op));
     }
-    fn try_retire(&mut self, op: [u8; 16]) -> bool {
-        assert!(self.stopped);
-        if self.pending.as_ref().is_none_or(|p| p.op != op) {
+    fn try_cancel(&mut self, op: [u8; 16]) -> bool {
+        if self.authorized || !self.stopped || self.pending.as_ref().is_none_or(|p| p.op != op) {
             return false;
         }
-        let pending = self.pending.take().unwrap();
-        self.previous = pending.bytes;
-        self.retired = op;
-        self.authorized = false;
+        self.clear_pending();
         true
     }
+    fn settle(&mut self, e: &Evidence) {
+        assert!(self.stopped && self.authorized && self.continuous && self.git.is_some());
+        assert!(self.pending.as_ref() == Some(e));
+        self.clear_pending();
+    }
+    fn clear_pending(&mut self) {
+        let pending = self.pending.take().unwrap();
+        self.previous = pending.bytes;
+        self.retired = pending.op;
+        self.authorized = false;
+    }
     fn promote(&mut self, e: &Evidence) {
-        assert!(self.stopped && self.authorized && self.pending.as_ref() == Some(e));
+        self.settle(e);
         self.confirmed = Some(e.clone());
-        self.retire(e.op);
+        self.adopted = None;
     }
     fn resolve(&self, publisher: Publisher) -> Result<Resolution, Error> {
         let e = self.pending.as_ref().unwrap();
         assert!(self.authorized && self.continuous);
         self.check(e.vault, &e.bytes).unwrap();
-        self.git.resolve_encrypted(
+        self.git().resolve_encrypted(
             REPO,
             e.vault,
             PASSWORD.into(),
@@ -115,20 +145,29 @@ impl Supervisor {
         assert!(self.reconcile());
     }
     pub fn reconcile(&mut self) -> bool {
-        if !self.continuous || !self.stopped || !self.authorized {
+        if self.git.is_none() || !self.continuous || !self.stopped || !self.authorized {
             return false;
         }
         let e = self.pending.clone().unwrap();
         match self.resolve(Publisher::Stopped) {
             Ok(Resolution::Confirmed(head)) if head == e.head() => self.promote(&e),
-            Ok(Resolution::Unchanged) => self.retire(e.op),
+            Ok(Resolution::Unchanged) => self.settle(&e),
             _ => return false,
         }
         true
     }
     pub fn run(&mut self, role: Tag, fault: Fault) {
-        assert!(!self.blocked());
-        assert_eq!(role == Create, self.confirmed.is_none());
+        assert!(self.try_run(role, fault));
+    }
+    fn try_run(&mut self, role: Tag, fault: Fault) -> bool {
+        if self.blocked() {
+            return false;
+        }
+        self.launch(role, fault);
+        true
+    }
+    fn launch(&mut self, role: Tag, fault: Fault) {
+        assert_eq!(role == Create, self.baseline().is_none());
         let op = random();
         let mode = match fault {
             Fault::LostReply | Fault::LostAck => 1,
@@ -136,6 +175,7 @@ impl Supervisor {
             _ => 0,
         };
         let predecessor = self.confirmed.clone();
+        let baseline = self.baseline();
         self.stopped = false;
         self.pending = Some(Evidence {
             op,
@@ -147,13 +187,17 @@ impl Supervisor {
         let vault = if role == Create {
             ch.send(Create, &[]);
             ch.expect(Vault).try_into().unwrap()
+        } else if matches!(role, Continue | Reopen | Restart) {
+            let prior = self.baseline().unwrap();
+            ch.send(role, &prior.to_bytes());
+            prior.vault_id()
         } else {
             let prior = self.confirmed.as_ref().unwrap();
             ch.send(role, &prior.vault);
             ch.send(Prior, &prior.bytes);
             prior.vault
         };
-        if role == Read {
+        if matches!(role, Read | Reopen | Restart) {
             assert!(ch.matches(Done, &[]));
             w.reap(0);
             self.stopped = true;
@@ -183,7 +227,7 @@ impl Supervisor {
             assert!(ch.matches(Refused, &[]));
             w.reap(0);
             self.stopped = true;
-            self.retire(op);
+            self.cancel(op);
             return;
         }
         match fault {
@@ -198,7 +242,7 @@ impl Supervisor {
             w.reap(0);
             self.stopped = true;
             assert!(!self.authorized);
-            self.retire(op);
+            self.cancel(op);
             return;
         }
         let reserved = ch.socket_id();
@@ -227,7 +271,7 @@ impl Supervisor {
             assert!(ch.matches(Refused, &[]));
             w.reap(0);
             self.stopped = true;
-            self.retire(op);
+            self.cancel(op);
             return;
         }
 
@@ -264,7 +308,11 @@ impl Supervisor {
                     _ => panic!("unexpected channel failure"),
                 }
                 self.stopped = true;
-                assert!(self.pending.as_ref() == Some(&offer) && self.confirmed == predecessor);
+                assert!(
+                    self.pending.as_ref() == Some(&offer)
+                        && self.confirmed == predecessor
+                        && self.baseline() == baseline
+                );
                 return;
             }
             Ok(reply) => reply,
@@ -284,7 +332,7 @@ impl Supervisor {
         drop(lock);
         self.stopped = true;
         match fault {
-            Fault::Contention => self.retire(op),
+            Fault::Contention => self.settle(&offer),
             Fault::None => self.promote(&offer),
             _ => assert!(self.blocked()),
         }
@@ -295,7 +343,9 @@ impl Drop for Supervisor {
         if !std::thread::panicking() {
             inspect::tree(&self.root);
         }
-        fs::remove_dir_all(&self.root).unwrap();
+        if self.owns_root {
+            fs::remove_dir_all(&self.root).unwrap();
+        }
     }
 }
 
@@ -363,7 +413,7 @@ fn pending_blocks_restart_until_exact_confirmation() {
         Ok(Resolution::Unresolved)
     ));
     assert!(matches!(
-        s.git.resolve_encrypted(
+        s.git().resolve_encrypted(
             REPO,
             b.vault,
             "incorrect".into(),
@@ -398,13 +448,13 @@ fn uncertain_channel_keeps_exact_pending_record() {
         let prior = s.confirmed.clone().unwrap();
         s.run(EditBook, fault);
         let pending = s.pending.clone().unwrap();
-        assert!(!s.try_retire(prior.op));
+        assert!(!s.try_cancel(prior.op));
         assert!(s.blocked() && s.pending.as_ref() == Some(&pending) && s.confirmed == Some(prior));
         s.recover();
         assert!(s.confirmed == Some(pending) && !s.blocked());
         let (v, r) = s.current();
         let (db, _) = s
-            .git
+            .git()
             .open_encrypted(
                 REPO,
                 v,
