@@ -17,7 +17,10 @@ use crate::{
     validation::MIB,
 };
 use Failure::*;
-#[cfg(all(feature = "local-git", target_os = "linux"))]
+#[cfg(all(
+    feature = "local-git",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 pub(crate) fn decode_vault(value: &str) -> Result<[u8; 16]> {
     crypto::decode(value)
 }
@@ -197,13 +200,19 @@ fn slot_digest(slot: &Slot) -> String {
     wire::digest(&serde_json::to_vec(slot).expect("fixed public slot"))
 }
 
-#[cfg(all(feature = "local-git", target_os = "linux"))]
+#[cfg(all(
+    feature = "local-git",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 impl Genesis {
     pub(crate) fn slot_digest(&self) -> String {
         slot_digest(&self.0.slot)
     }
 }
-#[cfg(all(feature = "local-git", target_os = "linux"))]
+#[cfg(all(
+    feature = "local-git",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 impl Candidate {
     pub(crate) fn into_files(self) -> MemoryFiles {
         self.0
@@ -251,7 +260,10 @@ pub(crate) fn authenticate<'a>(
 }
 
 impl Authenticated<'_> {
-    #[cfg(all(feature = "local-git", target_os = "linux"))]
+    #[cfg(all(
+        feature = "local-git",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
     pub(crate) fn into_preview(self) -> (View, String, String) {
         drop(self.key);
         (
@@ -348,7 +360,13 @@ fn verify(
     Ok((Database::finish(state)?, manifest))
 }
 
-#[cfg(any(test, all(feature = "local-git", target_os = "linux")))]
+#[cfg(any(
+    test,
+    all(
+        feature = "local-git",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )
+))]
 impl VerifiedBase {
     pub(crate) fn verify_current(&self, source: Source<'_>) -> Result<()> {
         let (state, m) = inspect(

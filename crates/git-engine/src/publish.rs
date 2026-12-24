@@ -1,6 +1,5 @@
 use super::*;
 use flate2::{Compression, write::ZlibEncoder};
-use rustix::fs::{self, RenameFlags};
 use std::io::Write;
 
 struct Object {
@@ -34,8 +33,7 @@ impl Object {
         let temp = random()?;
         let f = tmp.put(&temp, &z.finish().map_err(|_| Io)?)?;
         files::same(&f, &tmp.file(&temp)?)?;
-        fs::renameat_with(&tmp.0, &temp, &bucket.0, suffix, RenameFlags::NOREPLACE)
-            .map_err(|_| Io)?;
+        tmp.install(&temp, &bucket, suffix).map_err(|_| Io)?;
         files::same(&f, &bucket.file(suffix)?)
     }
 }
@@ -240,10 +238,10 @@ impl BytePlan {
             let handle = tmp.put(&temp, reference.as_bytes())?;
             files::same(&handle, &tmp.file(&temp)?)?;
             recheck(&parent, name, &root, base)?;
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(false);
-            fs::renameat(&tmp.0, &temp, &heads.0, "vault").map_err(|_| Unknown)?;
-            #[cfg(any(test, feature = "test-hooks"))]
+            tmp.replace(&temp, &heads, "vault").map_err(|_| Unknown)?;
+            #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(true);
             root.flush_ref().map_err(|_| Unknown)?;
         } else {
@@ -251,11 +249,10 @@ impl BytePlan {
             if !parent.absent(name)? {
                 return Err(Exists.into());
             }
-            #[cfg(any(test, feature = "test-hooks"))]
+            #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(false);
-            fs::renameat_with(&parent.0, &stage, &parent.0, name, RenameFlags::NOREPLACE)
-                .map_err(|_| Unknown)?;
-            #[cfg(any(test, feature = "test-hooks"))]
+            parent.install(&stage, &parent, name).map_err(|_| Unknown)?;
+            #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(true);
         }
         files::sync(&parent.0).map_err(|_| Unknown)?;

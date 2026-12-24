@@ -38,7 +38,7 @@ sha2 = "0.10"
 client-codec = ["dep:json-vault-storage", "dep:serde", "dep:sha2", "dep:argon2", "dep:base64", "dep:chacha20poly1305", "dep:getrandom", "dep:zeroize", "dep:wasm-bindgen"]
 local-git = ["dep:serde", "dep:sha2", "dep:json-vault-git-engine", "dep:json-vault-storage"]
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 json-vault-git-engine = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

@@ -2,7 +2,10 @@
 #[cfg(any(
     test,
     feature = "client-codec",
-    all(feature = "local-git", target_os = "linux")
+    all(
+        feature = "local-git",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )
 ))]
 mod bytes;
 #[cfg(feature = "client-codec")]
@@ -14,7 +17,10 @@ mod limits;
 #[cfg(any(
     test,
     feature = "client-codec",
-    all(feature = "local-git", target_os = "linux")
+    all(
+        feature = "local-git",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )
 ))]
 mod plain;
 mod query;
@@ -26,7 +32,10 @@ mod schema;
 #[cfg(any(
     test,
     feature = "client-codec",
-    all(feature = "local-git", target_os = "linux")
+    all(
+        feature = "local-git",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )
 ))]
 mod serialization;
 #[cfg(test)]
@@ -81,7 +90,10 @@ struct State {
     #[cfg(any(
         test,
         feature = "client-codec",
-        all(feature = "local-git", target_os = "linux")
+        all(
+            feature = "local-git",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        )
     ))]
     version: u32,
     limits: Limits,
@@ -159,7 +171,10 @@ impl Database {
 impl State {
     #[cfg(any(
         all(test, feature = "client-codec"),
-        all(feature = "local-git", target_os = "linux")
+        all(
+            feature = "local-git",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        )
     ))]
     fn schema(&self) -> DbSchema {
         DbSchema {
@@ -181,7 +196,10 @@ impl State {
             #[cfg(any(
                 test,
                 feature = "client-codec",
-                all(feature = "local-git", target_os = "linux")
+                all(
+                    feature = "local-git",
+                    any(target_os = "linux", target_os = "macos", target_os = "windows")
+                )
             ))]
             version: schema._version,
             limits,
@@ -298,7 +316,13 @@ impl Collection {
     }
 }
 
-#[cfg(all(feature = "local-git", target_os = "linux"))]
+#[cfg(all(
+    feature = "local-git",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 mod persistence;
-#[cfg(all(feature = "local-git", target_os = "linux"))]
+#[cfg(all(
+    feature = "local-git",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 pub use persistence::local_git;

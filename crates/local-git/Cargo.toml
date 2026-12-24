@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 json-vault-storage.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 json-vault-git-engine.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

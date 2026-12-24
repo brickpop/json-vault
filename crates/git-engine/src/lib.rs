@@ -1,14 +1,17 @@
-//! Internal Linux implementation shared by the client and the read adapter.
-#![cfg(target_os = "linux")]
+//! Internal desktop implementation shared by the client and the read adapter.
+#![cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod files;
 pub mod graph;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
 pub mod hooks;
 mod loose;
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(not(target_os = "linux"), path = "unsupported.rs")]
+mod platform;
 mod read;
 pub use read::error as read_error;
 mod publish;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 use GitError::*;
 #[cfg(feature = "test-hooks")]
@@ -56,7 +59,7 @@ impl Parent {
         basename(name)?;
         self.0.check()?;
         let (objects, id) = self.0.dir(name)?.layout()?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
         hooks::pinned();
         Ok((id, graph::load(objects, id)?))
     }

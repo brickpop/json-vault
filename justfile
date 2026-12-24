@@ -23,6 +23,8 @@ build:
 [group('project')]
 check:
     cargo fmt --all --check
+    cargo fmt --manifest-path tests/desktop/Cargo.toml --check
+    if [ "{{os()}}" = linux ]; then cargo clippy --locked --manifest-path tests/desktop/Cargo.toml --all-targets -- -D warnings; fi
     cargo clippy --locked -p json-vault-storage -p json-vault-local-git --all-targets -- -D warnings
     cargo clippy --locked -p json-vault-local-git --target wasm32-unknown-unknown --all-targets -- -D warnings
     if [ "{{os()}}" = linux ]; then cargo clippy --locked -p json-vault-git-engine --all-targets -- -D warnings; fi
@@ -36,15 +38,51 @@ check:
 # Run unit and caller tests on the host
 [group('test')]
 test-native:
+    if [ "{{os()}}" = linux ]; then just test-desktop; fi
     just test-client-native
     just _suite tests::bounded_parts -p json-vault-storage --lib
     just _suite tests::rejects_bad_declarations -p json-vault --tests
     cargo test --locked -p json-vault --doc
-    if [ "{{os()}}" = linux ]; then just _suite "tests::lock_excludes_other_descriptions_and_processes tests::wrong_tree_membership hooks::unwind_restores_probes" -p json-vault-git-engine --lib; fi
+    if [ "{{os()}}" = linux ]; then just _suite "tests::lock_excludes_other_descriptions_and_processes tests::wrong_tree_membership files::probe_rejects_replaced_file_before_writing hooks::unwind_restores_probes" -p json-vault-git-engine --lib; fi
     if [ "{{os()}}" = linux ]; then just _suite "persistence::local_git::tests::publication::depth_does_not_change_open_or_save_work persistence::local_git::tests::publication::recovery_never_confirms_a_failed_barrier" -p json-vault --features local-git --lib; fi
     if [ "{{os()}}" = linux ]; then just _git-tests all; fi
     if [ "{{os()}}" = linux ]; then just _suite "persistence::local_git::tests::encrypted::depth::only_current_and_candidate_objects_are_read_or_synced persistence::local_git::tests::encrypted::exposure::observe_before_rename_and_inspect_remnants" -p json-vault --release --features local-git,client-codec --lib && just _git-tests all encrypted; fi
     if [ "{{os()}}" = linux ]; then just test-locked; fi
+
+# Run the standalone desktop consumer on synthetic Linux storage
+[linux]
+[group('test')]
+test-desktop: (_desktop "round_trip")
+
+[positional-arguments]
+_desktop mode:
+    #!/bin/sh
+    set -eu
+    umask 077
+    scratch=$(mktemp -d /tmp/json-vault.XXXXXXXXXX)
+    trap 'rm -r -- "$scratch"' EXIT
+    mkdir -m 700 "$scratch/parent"
+    mode=$1
+    set -- "$scratch/parent"
+    metadata() { stat -c '%d %i %a %u %g %s %h %y %z' "$scratch/parent"; }
+    if [ "$mode" = unsupported ]; then
+        before=$(metadata)
+        set -- --unsupported "$@"
+    fi
+    cargo run --release --locked --manifest-path tests/desktop/Cargo.toml -- "$@" > "$scratch/output"
+    if [ "$mode" = unsupported ]; then
+        after=$(metadata)
+        [ "$before" = "$after" ] || { echo "Refusal changed parent metadata" >&2; exit 1; }
+        rmdir "$scratch/parent"
+    fi
+    printf 'desktop_%s\n' "$mode" | cmp - "$scratch/output"
+    cat "$scratch/output"
+
+# Type-check both desktop imports and the plaintext feature for an installed target
+[group('project')]
+check-desktop target:
+    cargo check --locked -p json-vault --features local-git --target {{quote(target)}}
+    cargo check --locked --manifest-path tests/desktop/Cargo.toml --target {{quote(target)}}
 
 # Verify opaque snapshot reads for both profiles on qualified Linux
 [linux]
@@ -90,6 +128,8 @@ smoke-encrypted: (_git-tests "smoke" "encrypted")
 _git-tests scope profile="plain":
     #!/bin/sh
     set -eu
+    export JV_TEST_GIT="$(command -v git)"
+    case "$JV_TEST_GIT" in /*) ;; *) exit 1 ;; esac
     if [ "{{profile}}" = encrypted ]; then
         name=create_save_reopen_encrypted
         set -- cargo test --locked -p json-vault --release --features local-git,client-codec --test encrypted_git --

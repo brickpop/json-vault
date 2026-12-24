@@ -101,8 +101,9 @@ pub fn snapshot(root: &Path) -> Snapshot {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
     }
+    let executable = git::executable();
     let git = |args: &[&str]| {
-        let mut child = Command::new("/usr/bin/git")
+        let mut child = Command::new(&executable)
             .current_dir(root.join(REPO))
             .env_clear()
             .env("HOME", &home)

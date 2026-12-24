@@ -30,7 +30,19 @@ and build `local-git` alone and together with `client-codec`. The Linux tests re
 openat2, directory sync, advisory locks and a writable private scratch
 directory under the system temporary directory. They fail on unsupported hosts.
 Default builds on both targets use only the in-memory SDK dependencies.
-On non-Linux targets the root `local-git` feature has no storage API.
+The root `local-git` feature exposes the same client API on Linux, macOS
+and Windows. Both the client and the read adapter refuse qualification
+with `UnsupportedStorage` on macOS and Windows before accessing the parent.
+APFS and NTFS remain disabled. Other targets, including WASM, omit the
+Git engine and the root storage API.
+
+Run `just test-desktop` on qualified Linux for the standalone Rust caller
+in `tests/desktop`. It uses both imports against disposable synthetic data.
+Linux `just test` includes it. With the relevant Rust targets installed,
+use `just check-desktop aarch64-apple-darwin` and
+`just check-desktop x86_64-pc-windows-msvc` to check the plaintext client
+and the combined caller. Cross-checks establish compilation only.
+
 The workspace uses the root package by default. Linux tests also compile
 the shared Git engine with test probes. Ordinary builds omit the probes.
 
@@ -125,8 +137,8 @@ Use disposable **synthetic plaintext only**. History and abandoned objects
 can retain deleted records indefinitely. Disk use can grow without bound.
 There is no encryption, rollback protection or production durability guarantee.
 
-On Linux ARM64 with local overlayfs and a SHA-256 capable Git at
-`/usr/bin/git`, run `just smoke`. A supervisor creates a private directory,
+On Linux ARM64 with local overlayfs and a SHA-256 capable Git on
+`PATH`, run `just smoke`. A supervisor creates a private directory,
 then separate processes create a repository, save an edit and reopen it.
 The test checks the generated files with Git. The adapter never runs Git.
 `just test` includes the same journey, interruption tests and fault checks.

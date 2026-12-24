@@ -4,6 +4,8 @@
 
 #[path = "encrypted_git/channel.rs"]
 mod channel;
+#[path = "common/git.rs"]
+mod git;
 #[path = "encrypted_git/inspect.rs"]
 mod inspect;
 #[path = "encrypted_git/supervisor.rs"]

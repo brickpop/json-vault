@@ -11,7 +11,7 @@ mod publish;
 mod receipt;
 pub use publish::{Plan, PublishError, Publisher, Resolution};
 pub use receipt::Receipt;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use crate::{Database, DbSchema, Limits, bytes::MemoryFiles, plain};

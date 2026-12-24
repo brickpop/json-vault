@@ -33,7 +33,7 @@ impl Parent {
         self.0.check().map_err(error)?;
         let root = self.0.dir(name).map_err(error)?;
         let (objects, id) = root.layout().map_err(error)?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
         hooks::pinned();
         let mut store = loose::Store::new(objects);
         let meta = graph::load_commit(&mut store, id).map_err(error)?;
@@ -77,7 +77,7 @@ impl Selection for Pin<'_> {
     fn fetch(self) -> std::result::Result<Snapshot, ReadError> {
         let child = self.reopen().map_err(error)?;
         let (objects, id) = child.layout().map_err(error)?;
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
         hooks::pinned();
         if id != self.id {
             return Err(ReadError::Conflict);

@@ -26,9 +26,15 @@ pub(crate) trait Stage: Sized {
     fn finish(self, manifest: Vec<u8>) -> Result<Self::Files>;
 }
 
-#[cfg(all(feature = "local-git", target_os = "linux"))]
+#[cfg(all(
+    feature = "local-git",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 pub(crate) use json_vault_git_engine::MemoryFiles;
-#[cfg(not(all(feature = "local-git", target_os = "linux")))]
+#[cfg(not(all(
+    feature = "local-git",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+)))]
 pub(crate) struct MemoryFiles {
     pub(crate) manifest: Vec<u8>,
     pub(crate) blobs: Vec<Vec<u8>>,

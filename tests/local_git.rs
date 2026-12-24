@@ -2,6 +2,8 @@
 //! create, edit and reopen a disposable bare repository. No power-loss claim.
 #![cfg(all(target_os = "linux", feature = "local-git"))]
 
+#[path = "common/git.rs"]
+mod git;
 use json_vault::{
     Database, DbSchema, Document, Edit, Error, Limits, Model, Type,
     local_git::{GitError, LocalGit, Plan, PublishError, Publisher, Receipt, Resolution},
@@ -328,8 +330,9 @@ impl Worker {
 fn verify_git(root: &Path) {
     let home = root.join("empty");
     directory(&home);
+    let executable = git::executable();
     let git = |args: &[&str]| {
-        let child = Command::new("/usr/bin/git")
+        let child = Command::new(&executable)
             .current_dir(root.join(REPO))
             .env_clear()
             .env("HOME", &home)

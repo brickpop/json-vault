@@ -1,5 +1,5 @@
 //! Read-only snapshot access for qualified local Git storage.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use json_vault_git_engine as engine;
 pub use json_vault_storage::{Profile, ReadError, Selection, Snapshot, Storage};
 use std::path::Path;
@@ -8,13 +8,13 @@ mod tests;
 
 /// One trusted destination. The supervisor must exclude handoff through delivery.
 pub struct LocalGit {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     _unavailable: std::convert::Infallible,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     parent: engine::Parent,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     name: String,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     profile: Profile,
 }
 impl std::fmt::Debug for LocalGit {
@@ -22,7 +22,7 @@ impl std::fmt::Debug for LocalGit {
         f.write_str("LocalGit(..)")
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl LocalGit {
     /// Probe the writable private parent. Subsequent reads never write.
     pub fn qualify(parent: &Path, name: &str, profile: Profile) -> Result<Self, ReadError> {
@@ -34,13 +34,13 @@ impl LocalGit {
         })
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl Storage for LocalGit {
     fn observe(&self, vault: [u8; 16]) -> Result<impl Selection + '_, ReadError> {
         self.parent.observe(&self.name, self.profile, vault)
     }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod unsupported {
     use super::*;
     impl LocalGit {

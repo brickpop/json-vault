@@ -15,7 +15,7 @@ impl Store {
         }
     }
     pub(super) fn load(&mut self, id: ObjectId, kind: Kind, cap: usize) -> Result<Vec<u8>> {
-        #[cfg(any(test, feature = "test-hooks"))]
+        #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
         hooks::request(id);
         let name = id.to_string();
         let (prefix, suffix) = name.split_at(2);
