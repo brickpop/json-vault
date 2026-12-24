@@ -349,3 +349,6 @@ impl EncryptedPlan<'_> {
         Ok(head)
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod trial;

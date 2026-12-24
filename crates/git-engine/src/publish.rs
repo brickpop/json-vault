@@ -187,6 +187,15 @@ impl BytePlan {
             profile,
         })
     }
+    #[cfg(feature = "test-hooks")]
+    pub fn matches_files(&self, files: &MemoryFiles) -> bool {
+        self.objects.len() == files.blobs.len() + 3
+            && self
+                .objects
+                .iter()
+                .zip(files.blobs.iter().chain([&files.manifest]))
+                .all(|(object, input)| object.kind == Kind::Blob && object.data == *input)
+    }
     pub fn evidence(&self) -> &Evidence {
         &self.evidence
     }
@@ -225,6 +234,10 @@ impl BytePlan {
         let mut store = loose::Store::new(root.dir("objects")?);
         for obj in &self.objects {
             obj.install(&store.objects, &tmp)?;
+            #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
+            if std::ptr::eq(obj, &self.objects[0]) {
+                hooks::checkpoint(hooks::Step::First)?;
+            }
         }
         let mut ids = Vec::new();
         for obj in &self.objects {
@@ -240,9 +253,13 @@ impl BytePlan {
             recheck(&parent, name, &root, base)?;
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(false);
+            #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
+            hooks::checkpoint(hooks::Step::Before)?;
             tmp.replace(&temp, &heads, "vault").map_err(|_| Unknown)?;
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(true);
+            #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
+            hooks::checkpoint(hooks::Step::After).map_err(|_| Unknown)?;
             root.flush_ref().map_err(|_| Unknown)?;
         } else {
             recheck(&parent, &stage, &root, target.commit)?;
@@ -251,9 +268,13 @@ impl BytePlan {
             }
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(false);
+            #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
+            hooks::checkpoint(hooks::Step::Before)?;
             parent.install(&stage, &parent, name).map_err(|_| Unknown)?;
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(true);
+            #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
+            hooks::checkpoint(hooks::Step::After).map_err(|_| Unknown)?;
         }
         files::sync(&parent.0).map_err(|_| Unknown)?;
         recheck(&parent, name, &root, target.commit).map_err(|_| Unknown)?;

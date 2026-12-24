@@ -382,3 +382,8 @@ impl VerifiedBase {
         Ok(())
     }
 }
+
+#[cfg(all(test, target_os = "linux", feature = "local-git"))]
+pub(crate) fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+    wire::fingerprint(bytes)
+}

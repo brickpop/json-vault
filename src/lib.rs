@@ -326,3 +326,12 @@ mod persistence;
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub use persistence::local_git;
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "client-codec",
+    feature = "local-git"
+))]
+#[path = "persistence/store/mod.rs"]
+mod store;

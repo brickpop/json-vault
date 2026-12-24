@@ -1,5 +1,7 @@
 mod replay_flow;
 mod snapshot_flow;
+#[cfg(all(target_os = "linux", feature = "local-git", feature = "client-codec"))]
+mod store_flow;
 
 use super::*;
 use serde_json::json;

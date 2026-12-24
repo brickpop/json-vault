@@ -26,7 +26,8 @@ compile-time checks. `just test` runs both. The bare WASM harness reports failur
 through its exit status and does not print individual test names.
 
 On Linux, `just check`, `just test-native` and `just build` also lint, test
-and build `local-git` alone and together with `client-codec`. The Linux tests require overlayfs,
+and build `local-git` alone and together with `client-codec`.
+The Linux tests require GNU `timeout` from coreutils, overlayfs,
 openat2, directory sync, advisory locks and a writable private scratch
 directory under the system temporary directory. They fail on unsupported hosts.
 Default builds on both targets use only the in-memory SDK dependencies.
@@ -130,6 +131,21 @@ Encrypted snapshots allow at most 100,000 rows even if the caller raises
 and the 64 MiB password derivation cost do not bound peak memory.
 The codec clears owned secret buffers on drop. Documents, views and
 runtime copies may remain in memory.
+
+### Private storage tests on Linux
+
+Run `just test-store` for the encrypted Git and in-memory snapshot tests.
+Linux `just test` includes them. They interrupt synthetic workers around
+publication and check recovery while the supervisor remains alive.
+The snapshot fixture is test-only and loses its contents on process exit.
+
+Git and the fixture use different parent identifiers. Changing stores in
+either direction requires an explicit verified import. Authenticate the
+source, approve ID disclosure and reseal the rows under a fresh vault ID
+at an empty destination. Reopen and compare the result, then recheck the
+source and outstanding edits before adoption. Keep the original and any
+drafts. The trial provides no transfer command. Existing Git repositories
+need no migration.
 
 ### Plaintext Linux storage trial
 

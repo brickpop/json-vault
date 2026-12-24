@@ -64,6 +64,12 @@ impl Parent {
         Ok((id, graph::load(objects, id)?))
     }
     #[cfg(feature = "test-hooks")]
+    pub fn absent(&self, name: &str) -> Result<bool> {
+        basename(name)?;
+        self.0.check()?;
+        self.0.absent(name)
+    }
+    #[cfg(feature = "test-hooks")]
     pub fn current(&self, name: &str) -> Result<ObjectId> {
         basename(name)?;
         Ok(self.0.dir(name)?.layout()?.1)

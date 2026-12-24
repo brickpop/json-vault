@@ -46,8 +46,25 @@ test-native:
     if [ "{{os()}}" = linux ]; then just _suite "tests::lock_excludes_other_descriptions_and_processes tests::wrong_tree_membership files::probe_rejects_replaced_file_before_writing hooks::unwind_restores_probes" -p json-vault-git-engine --lib; fi
     if [ "{{os()}}" = linux ]; then just _suite "persistence::local_git::tests::publication::depth_does_not_change_open_or_save_work persistence::local_git::tests::publication::recovery_never_confirms_a_failed_barrier" -p json-vault --features local-git --lib; fi
     if [ "{{os()}}" = linux ]; then just _git-tests all; fi
-    if [ "{{os()}}" = linux ]; then just _suite "persistence::local_git::tests::encrypted::depth::only_current_and_candidate_objects_are_read_or_synced persistence::local_git::tests::encrypted::exposure::observe_before_rename_and_inspect_remnants" -p json-vault --release --features local-git,client-codec --lib && just _git-tests all encrypted; fi
+    if [ "{{os()}}" = linux ]; then just test-store && just _git-tests all encrypted; fi
     if [ "{{os()}}" = linux ]; then just test-locked; fi
+
+# Verify both private encrypted stores and supervised fault cases on Linux
+[linux]
+[group('test')]
+test-store:
+    #!/bin/sh
+    set -eu
+    host=$(rustc -vV | sed -n 's/^host: //p' | tr '[:lower:]-' '[:upper:]_')
+    test -n "$host"
+    export "CARGO_TARGET_${host}_RUNNER=timeout --foreground --signal=KILL 180s"
+    flow=tests::store_flow
+    faults=$flow::faults
+    internal=store::tests
+    cases="$internal::settlement_needs_exclusion $internal::competing_publishers $internal::pending_blocks_retry $internal::unsafe_storage_stays_readable"
+    cases="$cases $internal::package_admission $internal::mixed_packages_fail_before_delivery"
+    cases="$cases $internal::retired_generation_blocks_delayed_work $internal::conditional_switch"
+    just _suite "$cases $flow::git $flow::snapshot $flow::extra_author_fails_membership $faults::git_interruptions $faults::snapshot_interruptions $faults::snapshot_substitution store::tests::actual_write_must_match_submission store::tests::retained_evidence_is_independent persistence::local_git::tests::encrypted::depth::only_current_and_candidate_objects_are_read_or_synced persistence::local_git::tests::encrypted::exposure::observe_before_rename_and_inspect_remnants" -p json-vault --release --features local-git,client-codec --lib
 
 # Run the standalone desktop consumer on synthetic Linux storage
 [linux]

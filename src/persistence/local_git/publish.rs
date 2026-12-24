@@ -144,6 +144,18 @@ pub(super) struct BytePlan {
     plan: engine::BytePlan,
 }
 impl BytePlan {
+    #[cfg(all(test, target_os = "linux", feature = "client-codec"))]
+    pub(super) fn matches(&self, files: &MemoryFiles) -> bool {
+        let e = self.plan.evidence();
+        let h = &self.receipt.target;
+        e.name == h.name
+            && e.repository == h.repository
+            && e.commit == h.commit
+            && e.parent == self.receipt.parent
+            && e.attempt == self.receipt.attempt
+            && self.plan.matches_files(files)
+    }
+
     pub(super) fn new(
         name: &str,
         profile: graph::Profile,

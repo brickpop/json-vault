@@ -10,6 +10,7 @@ struct State {
     file_syncs: Vec<u64>,
     fail: usize,
     writes: usize,
+    checkpoint: Option<Box<dyn Fn(Step) -> bool>>,
     observer: Option<fn(&str, &[u8])>,
     pin: Option<Action>,
     before: Option<Action>,
@@ -126,4 +127,21 @@ fn unwind_restores_probes() {
     pinned();
     pinned();
     assert_eq!(requests(), [ObjectId::Sha256([1; 32])]);
+}
+
+#[derive(Clone, Copy)]
+pub enum Step {
+    First,
+    Before,
+    After,
+}
+pub fn checkpoints(f: impl Fn(Step) -> bool + 'static) {
+    with(|s| s.checkpoint = Some(Box::new(f)))
+}
+pub(crate) fn checkpoint(step: Step) -> Result<()> {
+    if with(|s| s.checkpoint.as_ref().is_some_and(|f| !f(step))) {
+        Err(Io)
+    } else {
+        Ok(())
+    }
 }

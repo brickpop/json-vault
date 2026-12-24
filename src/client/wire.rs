@@ -94,7 +94,10 @@ pub(super) fn ordinal(i: usize) -> String {
     format!("{i:032x}")
 }
 pub(super) fn digest(data: &[u8]) -> String {
-    hex(Sha256::digest(data))
+    hex(fingerprint(data))
+}
+pub(super) fn fingerprint(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
 }
 pub(super) fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     data.split_inclusive(|&b| b == b'\n')
