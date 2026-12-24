@@ -28,6 +28,7 @@ fn resolve(git: &LocalGit, r: &Receipt) -> Resolution {
 
 #[test]
 fn receipt_is_bounded_canonical_and_redacted() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let git = LocalGit::qualify(&s.0).unwrap();
     let source = db("synthetic-secret");
@@ -57,7 +58,7 @@ fn receipt_is_bounded_canonical_and_redacted() {
         .unwrap();
     let view = Database::memory(other, vec![]).unwrap().view();
     assert!(matches!(git.prepare_plain_save(&head, &view), Err(Binding)));
-    REQUESTS.take();
+    requests();
     assert_eq!(
         git.resolve_plain(
             NAME,
@@ -68,7 +69,7 @@ fn receipt_is_bounded_canonical_and_redacted() {
         ),
         Err(InvalidInput)
     );
-    assert!(REQUESTS.take().is_empty());
+    assert!(requests().is_empty());
     let mut wrong = r.clone();
     wrong.attempt = if r.attempt.starts_with('0') {
         "1".repeat(32)
@@ -82,33 +83,10 @@ fn receipt_is_bounded_canonical_and_redacted() {
     assert_eq!(resolve(&git, &r), Resolution::Confirmed(head));
 }
 
-thread_local! {
-    static FAIL:Cell<usize>=const {Cell::new(0)};
-    pub(super) static FILE_SYNCS:std::cell::RefCell<Vec<u64>>=const {std::cell::RefCell::new(Vec::new())};
-    pub(super) static SYNCS:std::cell::RefCell<Vec<u64>>=const {std::cell::RefCell::new(Vec::new())};
-}
-pub(in crate::persistence::local_git) fn barrier(f: &fs::File) -> Result<()> {
-    let meta = f.metadata().unwrap();
-    if meta.is_file() {
-        FILE_SYNCS.with_borrow_mut(|v| v.push(meta.ino()));
-    }
-    let count = SYNCS.with_borrow_mut(|v| {
-        v.push(meta.ino());
-        v.len()
-    });
-    if FAIL.get() == count {
-        return Err(Io);
-    }
-    Ok(())
-}
-pub(super) fn inject(n: usize) {
-    SYNCS.take();
-    FILE_SYNCS.take();
-    FAIL.set(n);
-}
-
+use hooks::{file_syncs, inject, syncs};
 #[test]
 fn every_publication_barrier_preserves_a_complete_snapshot() {
+    let _scope = hooks::scope();
     use PublishError::*;
     // One blob, manifest, tree and commit. Create syncs the parent after
     // switching. Save syncs the ref, both rename directories and their parents.
@@ -130,8 +108,8 @@ fn every_publication_barrier_preserves_a_complete_snapshot() {
             let r = p.receipt();
             inject(fault);
             let result = p.publish();
-            assert_eq!(SYNCS.take().len(), fault);
-            FAIL.set(0);
+            assert_eq!(syncs().len(), fault);
+            inject(0);
             let expected = if fault <= before {
                 assert_eq!(result, Err(Rejected(Io)));
                 assert_eq!(resolve(&git, &r), Resolution::Unchanged);
@@ -170,6 +148,7 @@ fn every_publication_barrier_preserves_a_complete_snapshot() {
 
 #[test]
 fn recovery_never_confirms_a_failed_barrier() {
+    let _scope = hooks::scope();
     for save in [false, true] {
         let s = Scratch::new();
         let git = LocalGit::qualify(&s.0).unwrap();
@@ -181,7 +160,7 @@ fn recovery_never_confirms_a_failed_barrier() {
         for n in 1..=if save { 20 } else { 1 } {
             inject(n);
             assert_eq!(resolve(&git, &r), Resolution::Unresolved);
-            assert_eq!(SYNCS.take().len(), n);
+            assert_eq!(syncs().len(), n);
         }
         inject(0);
         assert_eq!(resolve(&git, &r), Resolution::Unchanged);
@@ -193,7 +172,7 @@ fn recovery_never_confirms_a_failed_barrier() {
         for n in 1..=20 {
             inject(n);
             assert_eq!(resolve(&git, &r), Resolution::Unresolved);
-            assert_eq!(SYNCS.take().len(), n);
+            assert_eq!(syncs().len(), n);
         }
         inject(0);
         assert_eq!(resolve(&git, &r), Resolution::Confirmed(r.target()));
@@ -202,6 +181,7 @@ fn recovery_never_confirms_a_failed_barrier() {
 
 #[test]
 fn depth_does_not_change_open_or_save_work() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let git = LocalGit::qualify(&s.0).unwrap();
     let mut head = create(&git);
@@ -213,23 +193,23 @@ fn depth_does_not_change_open_or_save_work() {
         if depth == 64 {
             fs::remove_file(&genesis).unwrap();
         }
-        REQUESTS.take();
+        requests();
         inject(0);
         let (db, current) = open(&git).unwrap();
         assert_eq!(current, head);
-        let reads = REQUESTS.take();
+        let reads = requests();
         assert_eq!(reads.len(), 4);
         assert_eq!(reads[0], head.commit);
-        assert!(SYNCS.take().is_empty());
+        assert!(syncs().is_empty());
         let p = git.prepare_plain_save(&current, &db.view()).unwrap();
         let old_ref = inode(root.join("refs/heads/vault"));
         let next = p.publish().unwrap();
-        let work = REQUESTS.take();
+        let work = requests();
         assert_eq!(&work[..4], reads);
         assert_eq!(&work[4..7], [reads[3], reads[2], reads[1]]);
         assert_eq!(work[7], next.commit);
         assert_eq!(work.len(), 8);
-        let syncs = SYNCS.take();
+        let syncs = syncs();
         // The temporary commit and ref keep their inodes across rename.
         // Look up live identities after publication, even after deleting genesis.
         let objects = work[4..]
@@ -246,45 +226,27 @@ fn depth_does_not_change_open_or_save_work() {
             new_ref,
             new_ref,
         ]);
-        assert_eq!(FILE_SYNCS.take(), expected, "depth {depth}");
+        assert_eq!(file_syncs(), expected, "depth {depth}");
         assert_eq!(syncs.len(), *baseline.get_or_insert(syncs.len()));
         head = next;
     }
 }
 
-thread_local! {
-    pub(super) static ON_PIN:Cell<Option<Box<dyn FnOnce()>>>=const {Cell::new(None)};
-    static BEFORE:Cell<Option<Box<dyn FnOnce()>>>=const {Cell::new(None)};
-    pub(super) static ON_SWITCH:Cell<Option<fn(bool)>>=const {Cell::new(None)};
-}
-pub(in crate::persistence::local_git) fn pinned() {
-    if let Some(action) = ON_PIN.take() {
-        action();
-    }
-}
-pub(in crate::persistence::local_git) fn switching(after: bool) {
-    if !after && let Some(f) = BEFORE.take() {
-        f();
-    }
-    if let Some(action) = ON_SWITCH.get() {
-        action(after);
-    }
-}
-
 #[test]
 fn reader_finishes_from_the_pinned_ref() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let git = std::rc::Rc::new(LocalGit::qualify(&s.0).unwrap());
     let first = create(&git);
     let writer = git.clone();
     let base = first.clone();
-    ON_PIN.set(Some(Box::new(move || {
+    hooks::on_pin(move || {
         writer
             .prepare_plain_save(&base, &db("b").view())
             .unwrap()
             .publish()
             .unwrap();
-    })));
+    });
     let (a, head) = open(&git).unwrap();
     assert_eq!(head, first);
     assert!(a.collection("items").unwrap().get("a").unwrap().is_some());
@@ -295,6 +257,7 @@ const ROLE: &str = "JV_EXIT_POINT";
 #[test]
 #[ignore = "explicit supervised publisher"]
 fn publisher_child() {
+    let _scope = hooks::scope();
     use std::io::Read;
     let role = std::env::var(ROLE).unwrap();
     let dir = supervised_dir();
@@ -311,7 +274,7 @@ fn publisher_child() {
         assert_eq!(ack, [1]);
     };
     wait();
-    ON_SWITCH.set(Some(|after| {
+    hooks::on_switch(|after| {
         let role = std::env::var(ROLE).unwrap();
         if role.ends_with("before") && !after {
             std::process::exit(41);
@@ -319,7 +282,7 @@ fn publisher_child() {
         if role.ends_with("after") && after {
             std::process::exit(42);
         }
-    }));
+    });
     p.publish().unwrap();
     panic!("expected publisher exit");
 }
@@ -380,6 +343,7 @@ fn interrupted(git: &LocalGit, s: &Scratch, save: bool, after: bool) -> Receipt 
 
 #[test]
 fn worker_exit_on_each_side_of_each_switch() {
+    let _scope = hooks::scope();
     for save in [false, true] {
         for after in [false, true] {
             let s = Scratch::new();
@@ -426,6 +390,7 @@ fn worker_exit_on_each_side_of_each_switch() {
 
 #[test]
 fn save_after_interrupted_install_requires_parent_sync() {
+    let _scope = hooks::scope();
     for fail in [false, true] {
         let s = Scratch::new();
         let git = LocalGit::qualify(&s.0).unwrap();
@@ -436,7 +401,7 @@ fn save_after_interrupted_install_requires_parent_sync() {
         let b = p.receipt();
         inject(if fail { 31 } else { 0 });
         let result = p.publish();
-        assert_eq!(SYNCS.take().last(), Some(&parent));
+        assert_eq!(syncs().last(), Some(&parent));
         assert_eq!(
             result,
             if fail {
@@ -447,7 +412,7 @@ fn save_after_interrupted_install_requires_parent_sync() {
         );
         inject(0);
         assert_eq!(resolve(&git, &b), Resolution::Confirmed(b.target()));
-        assert_eq!(SYNCS.take().last(), Some(&parent));
+        assert_eq!(syncs().last(), Some(&parent));
         assert_eq!(resolve(&git, &a), Resolution::Unresolved);
         assert_eq!(open(&git).unwrap().1, b.target());
     }
@@ -455,6 +420,7 @@ fn save_after_interrupted_install_requires_parent_sync() {
 
 #[test]
 fn save_uses_submitted_limits_before_validation_or_staging() {
+    let _scope = hooks::scope();
     use crate::edit::WORK;
     let s = Scratch::new();
     let git = LocalGit::qualify(&s.0).unwrap();
@@ -476,7 +442,7 @@ fn save_uses_submitted_limits_before_validation_or_staging() {
         inject(0);
         assert_eq!(p.publish(), Err(PublishError::Rejected(error)));
         assert_eq!(WORK.take().validations, validations);
-        assert!(SYNCS.take().is_empty());
+        assert!(syncs().is_empty());
     };
     for base in [direct, receipt.target()] {
         check(&base, &a.view(), LimitExceeded, 0);
@@ -515,6 +481,7 @@ pub(super) fn contend(git: &LocalGit) {
 
 #[test]
 fn switch_excludes_writers_and_resolution_until_release() {
+    let _scope = hooks::scope();
     use std::rc::Rc;
     let s = Rc::new(Scratch::new());
     let git = Rc::new(LocalGit::qualify(&s.0).unwrap());
@@ -524,11 +491,11 @@ fn switch_excludes_writers_and_resolution_until_release() {
     let marker = ran.clone();
     let other = git.clone();
     let scratch = s.clone();
-    BEFORE.set(Some(Box::new(move || {
+    hooks::before(move || {
         contend(&other);
-        check_child_busy(&scratch, true);
+        check_child_busy(&scratch);
         marker.set(true);
-    })));
+    });
     let b = winner.publish().unwrap();
     assert!(ran.get());
     assert_eq!(
@@ -540,6 +507,7 @@ fn switch_excludes_writers_and_resolution_until_release() {
 
 #[test]
 fn abandoned_object_and_ref_have_no_authority() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let git = LocalGit::qualify(&s.0).unwrap();
     let a = create(&git);

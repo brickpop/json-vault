@@ -130,7 +130,7 @@ impl Opening {
     fn check(&self, name: &str) -> Checked<()> {
         self.limits.validate().map_err(|_| E::InvalidLimits)?;
         client::credential(&self.password)?;
-        files::basename(name)?;
+        engine::basename(name)?;
         Ok(())
     }
     fn verify<'a>(
@@ -152,11 +152,7 @@ impl Opening {
 
 impl LocalGit {
     fn pinned(&self, name: &str) -> Checked<(ObjectId, Graph)> {
-        self.parent.check()?;
-        let (objects, id) = self.parent.dir(name)?.layout()?;
-        #[cfg(test)]
-        tests::publication::pinned();
-        Ok((id, graph::load(objects, id)?))
+        Ok(self.parent.load(name)?)
     }
 
     /// Verify a single pinned snapshot and discard its unlocked key.
@@ -203,7 +199,7 @@ impl LocalGit {
         approve: impl Fn(&str, &str) -> bool,
     ) -> Checked<EncryptedPlan<'_>> {
         let mut password = Zeroizing::new(password);
-        files::basename(name)?;
+        engine::basename(name)?;
         let genesis = client::Genesis::new(std::mem::take(&mut *password))?;
         let vault = genesis.id();
         let slot = genesis.slot_digest();
@@ -304,8 +300,7 @@ impl EncryptedBase<'_> {
         let evidence = h.commit.as_bytes().try_into().map_err(|_| E::Damaged)?;
         let Some(candidate) = self.verified.encode(revision, evidence, approve)? else {
             let lock = self.git.parent.lock()?;
-            let (objects, id) = lock.dir(&h.name)?.layout()?;
-            let graph = graph::load(objects, id)?;
+            let (id, graph) = lock.load(&h.name)?;
             self.verified.verify_current(source(&graph)?)?;
             if id != h.commit {
                 return Err(Conflict.into());

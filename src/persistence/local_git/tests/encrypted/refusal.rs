@@ -1,5 +1,7 @@
 use super::*;
 use crate::client::trace;
+use gix_hash::Kind::Sha256 as SHA256;
+use gix_object::Kind;
 use graph::Profile;
 
 fn replace(bytes: &[u8], old: &str, new: &str) -> Vec<u8> {
@@ -11,6 +13,7 @@ fn replace(bytes: &[u8], old: &str, new: &str) -> Vec<u8> {
 }
 #[test]
 fn receipt_profiles_are_mandatory() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     let raw = create(&g).receipt().to_bytes();
@@ -35,8 +38,7 @@ pub(super) fn rebuild(
     root: &Path,
     change: impl FnOnce(&mut graph::Commit, &mut MemoryFiles),
 ) -> ObjectId {
-    let (objects, id) = g.parent.dir(NAME).unwrap().layout().unwrap();
-    let mut snapshot = graph::load(objects, id).unwrap();
+    let (_, mut snapshot) = g.parent.load(NAME).unwrap();
     change(&mut snapshot.meta, &mut snapshot.files);
     let mut tree = vec![];
     let install = |kind: Kind, bytes: &[u8]| {
@@ -64,6 +66,8 @@ pub(super) fn rebuild(
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    Suite,
+    Content,
     MissingLf,
     Line,
     ExtraRow,
@@ -90,7 +94,8 @@ fn competing(fault: Fault, expected: E) {
         .unwrap()
         .unwrap();
     let root = s.0.join(NAME);
-    let prior = g.parent.dir(NAME).unwrap().layout().unwrap().1;
+    let prior = g.parent.current(NAME).unwrap();
+    let mut expected_bytes = None;
     let id = rebuild(&g, &root, |meta, files| {
         if matches!(
             fault,
@@ -99,6 +104,15 @@ fn competing(fault: Fault, expected: E) {
             meta.repository = hex_foreign(v);
         }
         match fault {
+            Fault::Suite => {
+                files.manifest = replace(&files.manifest, r#""suite":1"#, r#""suite":2"#)
+            }
+            Fault::Content => {
+                let blob = &mut files.blobs[0];
+                // Keep the row framing intact but change the stored ciphertext.
+                let i = blob.iter().rposition(|b| *b == b',').unwrap() + 2;
+                blob[i] = if blob[i] == b'A' { b'B' } else { b'A' };
+            }
             Fault::MissingLf => {
                 files.manifest.pop();
             }
@@ -140,6 +154,12 @@ fn competing(fault: Fault, expected: E) {
                 };
             }
         }
+        expected_bytes = Some((
+            meta.profile,
+            meta.repository.clone(),
+            files.manifest.clone(),
+            files.blobs.clone(),
+        ));
     });
     let exact = EncryptedReceipt::from_bytes(&replace(
         &receipt.to_bytes(),
@@ -147,11 +167,35 @@ fn competing(fault: Fault, expected: E) {
         &id.to_string(),
     ))
     .unwrap();
-    let early = !matches!(fault, Fault::Parent | Fault::Tag);
+    let early = !matches!(fault, Fault::Parent | Fault::Tag | Fault::Content);
     trace::reset();
     inject(0);
-    exposure::reset();
+    hooks::reset_writes();
     let baseline = a.to_bytes();
+    let pending = plan.receipt().to_bytes();
+    let revision = other.view().revision();
+    let (label, repository, manifest, blobs) = expected_bytes.unwrap();
+    let advertised = u128::from_str_radix(&repository, 16).unwrap().to_be_bytes();
+    use json_vault_storage::{Profile as Label, Selection};
+    let label = match label {
+        Profile::Plain => Label::Plain1,
+        Profile::Encrypted => Label::Encrypted2,
+    };
+    let snapshot = g
+        .parent
+        .observe(NAME, label, advertised)
+        .unwrap()
+        .fetch()
+        .unwrap();
+    assert!(snapshot.revision_id() == id.as_bytes());
+    assert!(snapshot.manifest() == manifest);
+    assert!(snapshot.collections().eq(blobs.iter().map(Vec::as_slice)));
+    assert_eq!(
+        (trace::derivations(), trace::decryptions(), trace::bases()),
+        (0, 0, 0)
+    );
+    assert_eq!(other.view().revision(), revision);
+    assert!(pending == plan.receipt().to_bytes());
     assert_eq!(
         g.inspect_encrypted(
             NAME,
@@ -191,12 +235,12 @@ fn competing(fault: Fault, expected: E) {
     );
     assert_eq!(trace::derivations(), if early { 0 } else { 2 });
     assert_eq!(trace::decryptions(), 0);
-    assert_eq!(exposure::writes(), 0);
-    assert!(SYNCS.take().is_empty());
-    assert_eq!(g.parent.dir(NAME).unwrap().layout().unwrap().1, id);
-    REQUESTS.take();
+    assert_eq!(hooks::writes(), 0);
+    assert!(syncs().is_empty());
+    assert_eq!(g.parent.current(NAME).unwrap(), id);
+    requests();
     assert_eq!(resolve(&g, v, &receipt), Ok(R::Unresolved));
-    assert!(REQUESTS.take().is_empty());
+    assert!(requests().is_empty());
 }
 fn hex_foreign(mut vault: [u8; 16]) -> String {
     vault[0] ^= 1;
@@ -204,6 +248,7 @@ fn hex_foreign(mut vault: [u8; 16]) -> String {
 }
 #[test]
 fn public_framing_precedes_foreign_vault() {
+    let _scope = hooks::scope();
     competing(Fault::MissingLf, E::Damaged);
     competing(Fault::Line, E::LimitExceeded);
     competing(Fault::ExtraRow, E::LimitExceeded);
@@ -211,21 +256,25 @@ fn public_framing_precedes_foreign_vault() {
 }
 #[test]
 fn wrong_profile_slot_tag_and_actual_parent() {
+    let _scope = hooks::scope();
     competing(Fault::WrongProfile, E::Unsupported);
     competing(Fault::Slot, E::Binding);
     competing(Fault::Tag, E::Damaged);
+    competing(Fault::Suite, E::Unsupported);
+    competing(Fault::Content, E::Damaged);
     competing(Fault::Parent, E::Damaged);
 }
 
 #[test]
 fn damaged_prior_blob_cannot_be_reused_on_delete() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     let p = create(&g);
     let v = p.vault_id();
     let a = p.publish().unwrap();
-    let (objects, id) = g.parent.dir(NAME).unwrap().layout().unwrap();
-    let blob = graph::load(objects, id).unwrap().members[3];
+    let (_, loaded) = g.parent.load(NAME).unwrap();
+    let blob = loaded.members[3];
     let (db, base) = open(&g, v, &a);
     let b = base
         .prepare_save(add(&db, "b"), approve)
@@ -246,6 +295,7 @@ fn damaged_prior_blob_cannot_be_reused_on_delete() {
 
 #[test]
 fn arguments_and_failed_unlock_keep_the_confirmed_target() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     let p = create(&g);
@@ -261,7 +311,7 @@ fn arguments_and_failed_unlock_keep_the_confirmed_target() {
             .build()
             .unwrap()
     };
-    REQUESTS.take();
+    requests();
     trace::reset();
     assert_eq!(
         g.open_encrypted("/", other, &a, String::new(), wrong(), limits.max_rows(0))
@@ -293,7 +343,7 @@ fn arguments_and_failed_unlock_keep_the_confirmed_target() {
         g.resolve_encrypted(NAME, v, password(), wrong(), limits, &r, Publisher::Stopped),
         Err(E::Binding)
     );
-    assert!(REQUESTS.take().is_empty());
+    assert!(requests().is_empty());
     assert_eq!(trace::derivations(), 0);
     assert_eq!(
         g.open_encrypted(NAME, v, &a, "wrong".into(), schema(), limits)
@@ -317,6 +367,7 @@ fn arguments_and_failed_unlock_keep_the_confirmed_target() {
 
 #[test]
 fn valid_competitor_conflicts_only_after_limit_checks() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     let p = create(&g);
@@ -343,7 +394,7 @@ fn valid_competitor_conflicts_only_after_limit_checks() {
         .unwrap()
         .publish()
         .unwrap();
-    exposure::reset();
+    hooks::reset_writes();
     assert_eq!(read().err(), Some(E::LimitExceeded));
     assert_eq!(
         unchanged
@@ -353,6 +404,6 @@ fn valid_competitor_conflicts_only_after_limit_checks() {
     );
     assert_eq!(small.publish(), Err(P::Rejected(E::LimitExceeded)));
     assert_eq!(competing.publish(), Err(P::Rejected(E::Storage(Conflict))));
-    assert_eq!(exposure::writes(), 0);
+    assert_eq!(hooks::writes(), 0);
     open(&g, v, &b);
 }

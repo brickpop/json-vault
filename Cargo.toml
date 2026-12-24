@@ -1,3 +1,12 @@
+[workspace]
+members = ["crates/*"]
+default-members = ["."]
+resolver = "3"
+
+[workspace.dependencies]
+json-vault-storage = { path = "crates/storage" }
+json-vault-git-engine = { path = "crates/git-engine" }
+
 [package]
 name = "json-vault"
 version = "0.1.0"
@@ -5,6 +14,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+json-vault-storage = { workspace = true, optional = true }
 serde_json = "1"
 
 argon2 = { version = "0.6.0", optional = true, default-features = false, features = ["alloc", "zeroize"] }
@@ -20,15 +30,21 @@ wasm-bindgen = { version = "=0.2.130", optional = true }
 getrandom = { version = "0.4.4", optional = true, features = ["wasm_js"] }
 
 [dev-dependencies]
+json-vault-storage.workspace = true
 serde = "1"
 sha2 = "0.10"
 
 [features]
-client-codec = ["dep:serde", "dep:sha2", "dep:argon2", "dep:base64", "dep:chacha20poly1305", "dep:getrandom", "dep:zeroize", "dep:wasm-bindgen"]
-local-git = ["dep:serde", "dep:sha2", "dep:rustix", "dep:getrandom", "dep:flate2", "dep:gix-hash", "dep:gix-object"]
+client-codec = ["dep:json-vault-storage", "dep:serde", "dep:sha2", "dep:argon2", "dep:base64", "dep:chacha20poly1305", "dep:getrandom", "dep:zeroize", "dep:wasm-bindgen"]
+local-git = ["dep:serde", "dep:sha2", "dep:json-vault-git-engine", "dep:json-vault-storage"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gix-object = { version = "=0.67.0", default-features = false, features = ["sha256"], optional = true }
-gix-hash = { version = "=0.29.0", default-features = false, features = ["sha256"], optional = true }
-flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"], optional = true }
-rustix = { version = "=1.1.6", features = ["fs","process"], optional = true }
+json-vault-git-engine = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+json-vault-git-engine = { workspace = true, features = ["test-hooks"] }
+gix-object = { version = "=0.67.0", default-features = false, features = ["sha256"] }
+gix-hash = { version = "=0.29.0", default-features = false, features = ["sha256"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+rustix = { version = "=1.1.6", features = ["fs","process"] }
+getrandom = "0.4.4"

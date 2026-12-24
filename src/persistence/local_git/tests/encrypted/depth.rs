@@ -3,6 +3,7 @@ use std::os::unix::fs::MetadataExt;
 
 #[test]
 fn pinned_open_survives_a_competing_publish() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = std::rc::Rc::new(LocalGit::qualify(&s.0).unwrap());
     let p = create(&g);
@@ -10,14 +11,14 @@ fn pinned_open_survives_a_competing_publish() {
     let a = p.publish().unwrap();
     let other = g.clone();
     let head = a.clone();
-    publication::ON_PIN.set(Some(Box::new(move || {
+    hooks::on_pin(move || {
         let (db, base) = open(&other, v, &head);
         base.prepare_save(add(&db, "b"), approve)
             .unwrap()
             .unwrap()
             .publish()
             .unwrap();
-    })));
+    });
     let (db, base) = open(&g, v, &a);
     assert!(db.collection("items").unwrap().get("b").unwrap().is_none());
     assert_eq!(
@@ -29,6 +30,7 @@ fn pinned_open_survives_a_competing_publish() {
 
 #[test]
 fn only_current_and_candidate_objects_are_read_or_synced() {
+    let _scope = hooks::scope();
     use crate::client::trace;
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
@@ -36,22 +38,22 @@ fn only_current_and_candidate_objects_are_read_or_synced() {
     let v = p.vault_id();
     let mut head = p.publish().unwrap();
     let root = s.0.join(NAME);
-    let mut current = g.parent.dir(NAME).unwrap().layout().unwrap().1;
+    let mut current = g.parent.current(NAME).unwrap();
     let genesis = path(&root, &current.to_string());
     let inode = |p: PathBuf| fs::metadata(p).unwrap().ino();
     for depth in 1..=64 {
         if depth == 64 {
             fs::remove_file(&genesis).unwrap();
         }
-        let (objects, id) = g.parent.dir(NAME).unwrap().layout().unwrap();
-        let members = graph::load(objects, id).unwrap().members;
+        let (_, loaded) = g.parent.load(NAME).unwrap();
+        let members = loaded.members;
         assert_eq!(members.len(), 4);
         assert_eq!(members[0], current);
         inject(0);
-        REQUESTS.take();
+        requests();
         trace::reset();
         if matches!(depth, 1 | 64) {
-            exposure::reset();
+            hooks::reset_writes();
             for trust in [
                 InspectionTrust::Unidentified,
                 InspectionTrust::Vault(v),
@@ -61,29 +63,29 @@ fn only_current_and_candidate_objects_are_read_or_synced() {
                     .inspect_encrypted(NAME, trust, password(), schema(), Limits::default())
                     .unwrap();
                 assert_eq!(observed, head);
-                assert_eq!(REQUESTS.take(), members);
+                assert_eq!(requests(), members);
             }
             assert_eq!(trace::bases(), 0);
-            assert_eq!(exposure::writes(), 0);
-            assert!(SYNCS.take().is_empty());
+            assert_eq!(hooks::writes(), 0);
+            assert!(syncs().is_empty());
             trace::reset();
         }
         let (db, base) = open(&g, v, &head);
-        assert_eq!(REQUESTS.take(), members);
+        assert_eq!(requests(), members);
         assert_eq!(trace::derivations(), 1);
-        assert!(SYNCS.take().is_empty());
+        assert!(syncs().is_empty());
         trace::reset();
-        exposure::reset();
+        hooks::reset_writes();
         let before = inode(root.join("refs/heads/vault"));
         assert!(
             base.prepare_save(db.view().revision(), |_, _| panic!())
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(REQUESTS.take(), members);
-        assert!(SYNCS.take().is_empty());
+        assert_eq!(requests(), members);
+        assert!(syncs().is_empty());
         assert_eq!(trace::decryptions(), 1 + usize::from(depth % 2 == 0));
-        assert_eq!(exposure::writes(), 0);
+        assert_eq!(hooks::writes(), 0);
         assert_eq!((trace::seals(), trace::outputs()), (0, 0));
         let edit = if depth % 2 == 1 {
             Edit::put("items", json!({"id":"b"}))
@@ -92,12 +94,12 @@ fn only_current_and_candidate_objects_are_read_or_synced() {
         };
         let revision = db.apply(db.view().revision(), vec![edit]).unwrap().revision;
         let p = base.prepare_save(revision, approve).unwrap().unwrap();
-        assert!(REQUESTS.take().is_empty());
+        assert!(requests().is_empty());
         head = p.publish().unwrap();
         assert_eq!(trace::derivations(), 0);
-        let work = REQUESTS.take();
-        let (objects, id) = g.parent.dir(NAME).unwrap().layout().unwrap();
-        let next = graph::load(objects, id).unwrap().members;
+        let work = requests();
+        let (id, loaded) = g.parent.load(NAME).unwrap();
+        let next = loaded.members;
         current = id;
         assert_eq!(&work[..4], members);
         assert_eq!(&work[4..], &[next[3], next[2], next[1], next[0]]);
@@ -118,7 +120,7 @@ fn only_current_and_candidate_objects_are_read_or_synced() {
             after,
             after,
         ]);
-        assert_eq!(FILE_SYNCS.take(), expected);
-        assert_eq!(SYNCS.take().len(), 31 - reused);
+        assert_eq!(file_syncs(), expected);
+        assert_eq!(syncs().len(), 31 - reused);
     }
 }

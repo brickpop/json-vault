@@ -2,19 +2,7 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flate2::{Decompress, FlushDecompress, Status};
-use std::cell::Cell;
-
-thread_local! {
-    static WRITES:Cell<usize>=const{Cell::new(0)};
-    static ACTIVE:Cell<bool>=const{Cell::new(false)};
-}
-pub(super) fn reset() {
-    WRITES.set(0)
-}
-pub(super) fn writes() -> usize {
-    WRITES.get()
-}
-
+use hooks::{reset_writes as reset, writes};
 const COLLECTION: &str = "private-collection-canary";
 const FIELD: &str = "private-field-canary";
 const VALUE: &str = "private-value-canary";
@@ -70,12 +58,18 @@ fn scan(bytes: &[u8], compressed: bool) -> std::result::Result<(), Fault> {
 fn reference(bytes: &[u8]) -> bool {
     bytes.len() == 65 && bytes[64] == b'\n' && graph::id(&bytes[..64]).is_ok()
 }
-pub(in crate::persistence::local_git) fn observe(name: &str, bytes: &[u8]) {
-    WRITES.set(writes() + 1);
-    if ACTIVE.get() {
-        raw(name.as_bytes()).unwrap();
-        scan(bytes, name.len() == 32 && !reference(bytes)).unwrap();
-    }
+thread_local! {
+    static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn check_scans(expected: usize) {
+    assert_eq!(writes(), expected);
+    assert_eq!(SCANS.take(), expected, "completed client scans");
+    reset();
+}
+fn observe(name: &str, bytes: &[u8]) {
+    raw(name.as_bytes()).unwrap();
+    scan(bytes, name.len() == 32 && !reference(bytes)).unwrap();
+    SCANS.set(SCANS.get() + 1);
 }
 #[derive(Default)]
 struct Inventory {
@@ -109,6 +103,7 @@ impl Inventory {
 
 #[test]
 fn raw_and_inflated_controls() {
+    let _scope = hooks::scope();
     for marker in canaries() {
         let mut z = ZlibEncoder::new(vec![], Compression::fast());
         z.write_all(&marker).unwrap();
@@ -124,6 +119,7 @@ fn raw_and_inflated_controls() {
 
 #[test]
 fn observe_before_rename_and_inspect_remnants() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     let catalog = || {
@@ -143,15 +139,8 @@ fn observe_before_rename_and_inspect_remnants() {
         g.prepare_encrypted_create(NAME, &source.view(), password(), allow)
             .unwrap()
     };
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ACTIVE.set(false);
-            inject(0);
-        }
-    }
-    let _guard = Restore;
-    ACTIVE.set(true);
+    SCANS.set(0);
+    hooks::on_write(observe);
     reset();
     inject(4);
     crate::client::trace::fixed_from(ABANDONED, || {
@@ -160,7 +149,7 @@ fn observe_before_rename_and_inspect_remnants() {
         raw(&p.receipt().to_bytes()).unwrap();
         assert_eq!(p.publish(), Err(P::Rejected(E::Storage(Io))));
     });
-    assert_eq!(writes(), 4);
+    check_scans(4);
     inject(0);
     crate::client::trace::fixed_from(INSTALLED, || {
         let p = prepare();
@@ -169,6 +158,7 @@ fn observe_before_rename_and_inspect_remnants() {
         raw(&p.receipt().to_bytes()).unwrap();
         raw(format!("{p:?} {:?}", p.receipt()).as_bytes()).unwrap();
         let a = p.publish().unwrap();
+        check_scans(7);
         let (db, base) = g
             .open_encrypted(NAME, v, &a, password(), catalog(), Limits::default())
             .unwrap();
@@ -183,7 +173,7 @@ fn observe_before_rename_and_inspect_remnants() {
             reset();
             inject(if fail { 24 } else { 0 });
             let result = p.publish();
-            assert_eq!(writes(), 5);
+            check_scans(5);
             if fail {
                 assert_eq!(result, Err(P::Rejected(E::Storage(Io))))
             } else {

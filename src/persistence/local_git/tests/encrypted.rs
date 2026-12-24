@@ -28,6 +28,7 @@ fn create(g: &LocalGit) -> EncryptedPlan<'_> {
 
 #[test]
 fn retained_evidence_and_destination_checks() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     let p = create(&g);
@@ -103,7 +104,7 @@ mod depth;
 pub(in crate::persistence::local_git) mod exposure;
 mod refusal;
 use EncryptedPublishError as P;
-use publication::{FILE_SYNCS, SYNCS, inject};
+use hooks::{file_syncs, inject, syncs};
 
 fn open<'a>(g: &'a LocalGit, v: [u8; 16], head: &EncryptedHead) -> (Database, EncryptedBase<'a>) {
     g.open_encrypted(NAME, v, head, password(), schema(), Limits::default())

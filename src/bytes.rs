@@ -1,11 +1,6 @@
 //! One opaque manifest and contiguous numbered files, all from one pinned set.
-use crate::validation::MIB;
+pub(crate) use json_vault_storage::{DATA, MANIFEST, SLOTS};
 use std::io::Read;
-
-pub(crate) const MANIFEST: usize = 512 * 1024;
-pub(crate) const SLOTS: usize = 256;
-// Compact document budget plus one line feed per row.
-pub(crate) const DATA: usize = 64 * MIB + 200_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
@@ -31,6 +26,9 @@ pub(crate) trait Stage: Sized {
     fn finish(self, manifest: Vec<u8>) -> Result<Self::Files>;
 }
 
+#[cfg(all(feature = "local-git", target_os = "linux"))]
+pub(crate) use json_vault_git_engine::MemoryFiles;
+#[cfg(not(all(feature = "local-git", target_os = "linux")))]
 pub(crate) struct MemoryFiles {
     pub(crate) manifest: Vec<u8>,
     pub(crate) blobs: Vec<Vec<u8>>,

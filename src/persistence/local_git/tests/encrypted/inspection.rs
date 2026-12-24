@@ -4,6 +4,7 @@ use InspectionTrust::*;
 
 #[test]
 fn head_decoder_refuses_both_receipt_formats() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     for r in [
@@ -19,6 +20,7 @@ fn head_decoder_refuses_both_receipt_formats() {
 
 #[test]
 fn foreign_vault_never_derives_even_with_matching_password() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     let p = create(&g);
@@ -27,7 +29,7 @@ fn foreign_vault_never_derives_even_with_matching_password() {
     let mut other = v;
     other[0] ^= 1;
     let read = |trust, pw| g.inspect_encrypted(NAME, trust, pw, schema(), Limits::default());
-    exposure::reset();
+    hooks::reset_writes();
     trace::reset();
     for pw in [password(), "other".to_string()] {
         assert_eq!(read(Vault(other), pw).err(), Some(E::Binding));
@@ -48,7 +50,7 @@ fn foreign_vault_never_derives_even_with_matching_password() {
                 .is_some()
         );
     }
-    assert_eq!(exposure::writes(), 0);
+    assert_eq!(hooks::writes(), 0);
     assert_eq!(trace::bases(), 0);
     drop(open(&g, v, &a));
     assert_eq!(trace::bases(), 1);
@@ -56,6 +58,7 @@ fn foreign_vault_never_derives_even_with_matching_password() {
 
 #[test]
 fn preview_and_observed_head_come_from_the_same_pin() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = std::rc::Rc::new(LocalGit::qualify(&s.0).unwrap());
     let p = create(&g);
@@ -66,7 +69,7 @@ fn preview_and_observed_head_come_from_the_same_pin() {
     let prior = a.clone();
     let next = std::rc::Rc::new(std::cell::OnceCell::new());
     let installed = next.clone();
-    publication::ON_PIN.set(Some(Box::new(move || {
+    hooks::on_pin(move || {
         let (db, base) = open(&writer, v, &prior);
         let b = base
             .prepare_save(add(&db, "b"), approve)
@@ -75,8 +78,8 @@ fn preview_and_observed_head_come_from_the_same_pin() {
             .publish()
             .unwrap();
         installed.set(b).unwrap();
-        exposure::reset();
-    })));
+        hooks::reset_writes();
+    });
     let inspect = || {
         g.inspect_encrypted(NAME, Known(&a), password(), schema(), Limits::default())
             .unwrap()
@@ -121,11 +124,12 @@ fn preview_and_observed_head_come_from_the_same_pin() {
     assert!(rows.get("b").unwrap().is_none());
     assert!(a.to_bytes() == remembered);
     assert_eq!(trace::bases(), 0);
-    assert_eq!(exposure::writes(), 0);
+    assert_eq!(hooks::writes(), 0);
 }
 
 #[test]
 fn trusted_arguments_precede_access_and_damage_precedes_mismatch() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     let p = create(&g);
@@ -139,9 +143,9 @@ fn trusted_arguments_precede_access_and_damage_precedes_mismatch() {
             .build()
             .unwrap()
     };
-    REQUESTS.take();
+    requests();
     trace::reset();
-    exposure::reset();
+    hooks::reset_writes();
     let check = |name: &str, pw, model, policy| {
         g.inspect_encrypted(name, Known(&a), pw, model, policy)
             .err()
@@ -163,9 +167,9 @@ fn trusted_arguments_precede_access_and_damage_precedes_mismatch() {
         Some(E::Binding)
     );
     assert_eq!(check(NAME, password(), other(), limits), Some(E::Binding));
-    assert!(REQUESTS.take().is_empty());
+    assert!(requests().is_empty());
     assert_eq!(trace::derivations(), 0);
-    assert_eq!(exposure::writes(), 0);
+    assert_eq!(hooks::writes(), 0);
     let id = super::refusal::rebuild(&g, &s.0.join(NAME), |_, files| {
         let (_, base) = crate::client::open(
             v,
@@ -179,12 +183,12 @@ fn trusted_arguments_precede_access_and_damage_precedes_mismatch() {
         *files = base.damaged_row();
     });
     trace::reset();
-    exposure::reset();
-    REQUESTS.take();
+    hooks::reset_writes();
+    requests();
     assert_eq!(check(NAME, password(), schema(), limits), Some(E::Damaged));
-    assert_eq!(REQUESTS.take()[0], id);
+    assert_eq!(requests()[0], id);
     assert_eq!(trace::decryptions(), 1);
     assert_eq!(trace::bases(), 0);
-    assert_eq!(exposure::writes(), 0);
+    assert_eq!(hooks::writes(), 0);
     assert!(before == a.to_bytes());
 }

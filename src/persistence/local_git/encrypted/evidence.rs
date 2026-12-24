@@ -45,7 +45,7 @@ impl EncryptedHead {
             return Err(E::InvalidInput);
         }
         let name = std::str::from_utf8(next()?).map_err(|_| E::InvalidInput)?;
-        files::basename(name)?;
+        engine::basename(name)?;
         let checked = |bytes, n| {
             graph::hex(bytes, n)
                 .map(str::to_owned)
@@ -115,7 +115,7 @@ impl EncryptedReceipt {
         schema: &DbSchema,
         prior: Option<&EncryptedHead>,
     ) -> Checked<()> {
-        files::basename(name)?;
+        engine::basename(name)?;
         self.target().check(name, vault, schema)?;
         if let Some(head) = prior {
             head.check(name, vault, schema)?;

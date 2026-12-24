@@ -1,0 +1,19 @@
+[package]
+name = "json-vault-git-engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+test-hooks = []
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+json-vault-storage.workspace = true
+gix-object = { version = "=0.67.0", default-features = false, features = ["sha256"] }
+gix-hash = { version = "=0.29.0", default-features = false, features = ["sha256"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+rustix = { version = "=1.1.6", features = ["fs","process"] }
+getrandom = "0.4.4"

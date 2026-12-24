@@ -1,26 +1,23 @@
 use super::*;
-use crate::{
-    bytes::{DATA, MANIFEST, SLOTS},
-    validation::MIB,
-};
+use json_vault_storage::{DATA, MANIFEST, SLOTS};
 use loose::Store;
 
-pub(super) fn hex(bytes: &[u8], len: usize) -> Result<&str> {
+pub fn hex(bytes: &[u8], len: usize) -> Result<&str> {
     require(bytes.len() == len && bytes.iter().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')))?;
     std::str::from_utf8(bytes).map_err(|_| Damaged)
 }
-pub(super) fn id(bytes: &[u8]) -> Result<ObjectId> {
+pub fn id(bytes: &[u8]) -> Result<ObjectId> {
     hex(bytes, 64)?;
     ObjectId::from_hex(bytes).map_err(|_| Damaged)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Profile {
+pub enum Profile {
     Plain,
     Encrypted,
 }
 impl Profile {
-    pub(super) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Plain => "jv-plain-1",
             Self::Encrypted => "jv-encrypted-2",
@@ -30,15 +27,15 @@ impl Profile {
 
 const IDENTITY: &str = "Vault <vault@invalid> 0 +0000";
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Commit {
-    pub(super) profile: Profile,
-    pub(super) tree: ObjectId,
-    pub(super) parent: Option<ObjectId>,
-    pub(super) repository: String,
-    pub(super) attempt: String,
+pub struct Commit {
+    pub profile: Profile,
+    pub tree: ObjectId,
+    pub parent: Option<ObjectId>,
+    pub repository: String,
+    pub attempt: String,
 }
 impl Commit {
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let parent = self
             .parent
             .map(|id| format!("parent {id}\n"))
@@ -83,10 +80,10 @@ fn parse_commit(bytes: &[u8]) -> Result<Commit> {
     Ok(commit)
 }
 
-pub(super) struct Graph {
-    pub(super) meta: Commit,
-    pub(super) files: MemoryFiles,
-    pub(super) members: Vec<ObjectId>,
+pub struct Graph {
+    pub meta: Commit,
+    pub files: MemoryFiles,
+    pub members: Vec<ObjectId>,
 }
 fn entry(data: &mut &[u8], name: &str) -> Result<ObjectId> {
     let body = data
@@ -97,12 +94,12 @@ fn entry(data: &mut &[u8], name: &str) -> Result<ObjectId> {
     Ok(ObjectId::Sha256(raw.try_into().map_err(|_| Damaged)?))
 }
 
+pub(super) fn load_commit(store: &mut Store, id: ObjectId) -> Result<Commit> {
+    parse_commit(&store.load(id, Kind::Commit, 4096)?)
+}
 pub(super) fn load(objects: Dir, commit: ObjectId) -> Result<Graph> {
-    let mut store = Store {
-        objects,
-        remaining: 80 * MIB as u64,
-    };
-    let meta = parse_commit(&store.load(commit, Kind::Commit, 4096)?)?;
+    let mut store = Store::new(objects);
+    let meta = load_commit(&mut store, commit)?;
     let tree = store.load(meta.tree, Kind::Tree, 32 * 1024)?;
     let mut data = tree.as_slice();
     let mut ids = vec![];

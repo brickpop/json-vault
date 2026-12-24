@@ -534,6 +534,8 @@ dependencies = [
  "getrandom",
  "gix-hash",
  "gix-object",
+ "json-vault-git-engine",
+ "json-vault-storage",
  "rustix",
  "serde",
  "serde_json",
@@ -541,6 +543,33 @@ dependencies = [
  "wasm-bindgen",
  "zeroize",
 ]
+
+[[package]]
+name = "json-vault-git-engine"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "getrandom",
+ "gix-hash",
+ "gix-object",
+ "json-vault-storage",
+ "rustix",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "json-vault-local-git"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "json-vault-git-engine",
+ "json-vault-storage",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "json-vault-storage"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

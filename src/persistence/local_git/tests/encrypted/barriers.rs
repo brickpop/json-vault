@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn refusal_or_unknown_at_each_publication_barrier() {
+    let _scope = hooks::scope();
     for (save, before, after) in [(false, 26, 1), (true, 24, 7)] {
         for fault in 1..=before + after {
             let s = Scratch::new();
@@ -19,7 +20,7 @@ fn refusal_or_unknown_at_each_publication_barrier() {
             let receipt = p.receipt();
             inject(fault);
             let outcome = p.publish();
-            assert_eq!(SYNCS.take().len(), fault);
+            assert_eq!(syncs().len(), fault);
             inject(0);
             let expected = if fault <= before {
                 assert_eq!(outcome, Err(P::Rejected(E::Storage(Io))));
@@ -35,6 +36,7 @@ fn refusal_or_unknown_at_each_publication_barrier() {
 
 #[test]
 fn exact_evidence_survives_every_recovery_barrier_failure() {
+    let _scope = hooks::scope();
     let s = Scratch::new();
     let g = LocalGit::qualify(&s.0).unwrap();
     let plan = create(&g);
@@ -67,7 +69,7 @@ fn exact_evidence_survives_every_recovery_barrier_failure() {
         for fault in 1..=20 {
             inject(fault);
             assert_eq!(resolve(&g, v, &r), Err(E::Storage(Io)));
-            assert_eq!(SYNCS.take().len(), fault);
+            assert_eq!(syncs().len(), fault);
         }
         inject(0);
         assert_eq!(resolve(&g, v, &r), Ok(expected));

@@ -83,6 +83,7 @@ fn expect(socket: &mut Channel, bytes: &[u8]) {
 #[test]
 #[ignore = "explicit supervised encrypted publisher"]
 fn publisher_child() {
+    let _scope = hooks::scope();
     assert!(
         std::env::args_os()
             .skip(1)
@@ -117,7 +118,7 @@ fn publisher_child() {
     expect(&mut socket, &frame(2, op, &r));
     socket.write_all(&frame(3, op, &r)).unwrap();
     expect(&mut socket, &frame(4, op, &r));
-    publication::ON_SWITCH.set(Some(match after {
+    hooks::on_switch(match after {
         0 => |switched| {
             if !switched {
                 std::process::exit(41)
@@ -129,7 +130,7 @@ fn publisher_child() {
             }
         },
         _ => panic!("invalid switch point"),
-    }));
+    });
     plan.publish().unwrap();
     panic!("expected publisher exit");
 }
@@ -144,6 +145,7 @@ impl Drop for Reap {
 
 #[test]
 fn exit_immediately_before_and_after_each_switch() {
+    let _scope = hooks::scope();
     for save in [false, true] {
         for after in [false, true] {
             let s = Scratch::new();
@@ -236,6 +238,7 @@ fn exit_immediately_before_and_after_each_switch() {
 
 #[test]
 fn expired_channel_neither_accepts_ready_bytes_nor_sends_authorization() {
+    let _scope = hooks::scope();
     use std::io::ErrorKind;
     let (a, mut b) = UnixStream::pair().unwrap();
     let mut channel = Channel::new(a);

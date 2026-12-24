@@ -30,9 +30,68 @@ and build `local-git` alone and together with `client-codec`. The Linux tests re
 openat2, directory sync, advisory locks and a writable private scratch
 directory under the system temporary directory. They fail on unsupported hosts.
 Default builds on both targets use only the in-memory SDK dependencies.
-On non-Linux targets, `local-git` enables no storage API but Cargo still
-selects the shared serde, sha2 and getrandom dependencies. On WASM this
-includes wasm_js and wasm-bindgen.
+On non-Linux targets the root `local-git` feature has no storage API.
+The workspace uses the root package by default. Linux tests also compile
+the shared Git engine with test probes. Ordinary builds omit the probes.
+
+### Read snapshots without unlocking
+
+For synthetic data on qualified Linux, add only `json-vault-local-git`
+as a path dependency from `crates/local-git`. It re-exports the shared
+storage contract. Neither the adapter nor its private Git engine needs a
+database schema, codec or password. Other platforms return
+`ReadError::UnsupportedStorage` at qualification.
+
+Configure one private parent and one repository basename with
+`LocalGit::qualify(parent, name, profile)`. Choose `Profile::Plain1` or
+`Profile::Encrypted2` from trusted configuration. Qualification writes
+disposable probes and needs a writable parent. Subsequent reads are
+blocking and read-only. Keep the destination and vault ID together.
+Get the ID from a confirmed plaintext `Head::vault_id()` or encrypted
+`EncryptedHead::vault_id()`. Provision the mapping separately for copies.
+
+Use the same caller for both profiles. This example assumes the destination
+stays reserved through delivery.
+
+```rust
+use json_vault_local_git::{ReadError, Selection, Snapshot, Storage};
+
+fn pull(store: &impl Storage, vault: [u8; 16], last: Option<&[u8]>)
+    -> Result<Option<Snapshot>, ReadError>
+{
+    let selected = store.observe(vault)?;
+    if last == Some(selected.revision_id()) {
+        return Ok(None);
+    }
+    selected.fetch().map(Some)
+}
+```
+
+Observation checks the public profile and vault in one commit. A missing
+tree can still prevent download. Fetch checks the same repository directory
+and pins current again. A changed ref at this point returns `Conflict`.
+A later advance can still deliver the selected bytes. Fetch verifies the
+complete Git graph for that commit without following history, then checks
+directory identity again. Drop unused selections promptly to release handles.
+
+Treat the manifest and ordered collection bytes as sensitive, untrusted
+input. Even an encrypted label can cover plaintext. A revision marker
+compares bytes within one installation. It proves neither freshness nor
+authority to edit or recover. `Snapshot::from_parts` checks sizes only.
+Authenticated inspection selects current independently and cannot certify
+an earlier download by name.
+
+Before a restore or handoff, block new work, drain readers, invalidate
+outstanding selections and markers, and close handles before moving files.
+If releasing the reservation between calls, bind each selection to the
+destination and its active generation. Recheck both under the reservation
+before fetch and hold it through delivery. Require a new generation and
+observation even after restoring identical bytes. Directory checks cannot
+detect an in-place restore or a swap reversed between checks. If continuity
+is uncertain, block reuse and retain pending publication evidence.
+
+Run `just test-locked` for the adapter checks and both external caller cases.
+Linux `just test` includes them.
 
 ### Experimental client codec
 
@@ -173,13 +232,11 @@ trial offers no power-loss guarantee or recovery of lost unsaved edits.
 
 #### Inspect a copy without entering a Git hash
 
-With filesystem read access to a local Git repository, you can read its
-current commit ID and copy the encrypted snapshot without the vault
-password. This SDK version has no public API for that locked read.
-Use the parent directory and basename to locate the repository. You can
-compare the stored vault ID with one you trust. A match alone cannot
-authenticate the snapshot. The ID grants no access and cannot tell you
-the path.
+Use [`json-vault-local-git`](#read-snapshots-without-unlocking) to check
+the current revision and copy snapshot bytes without the vault password.
+The configured parent and basename locate the repository. A matching
+vault ID alone cannot authenticate the snapshot, grant access or locate
+the repository.
 
 Reserve the destination in the supervisor before inspection.
 `git.inspect_encrypted(name, trust, password, schema, limits)` requires

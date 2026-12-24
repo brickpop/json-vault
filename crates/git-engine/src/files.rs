@@ -10,11 +10,11 @@ use std::{
 };
 
 pub(super) const HEAD: &[u8] = b"ref: refs/heads/vault\n";
-pub(super) const CONFIG: &[u8] =
+pub const CONFIG: &[u8] =
     b"[core]\nrepositoryformatversion = 1\nbare = true\n[extensions]\nobjectformat = sha256\n";
 const OVERLAYFS_MAGIC: i64 = 0x794c7630;
 
-pub(super) fn basename(name: &str) -> Result<()> {
+pub fn basename(name: &str) -> Result<()> {
     if matches!(name, "" | "." | "..")
         || name.len() > 128
         || name.contains(['/', '\0'])
@@ -263,8 +263,8 @@ impl Dir {
         let mut f =
             File::from(fs::openat(&self.0, name, flags, Mode::RUSR | Mode::WUSR).map_err(|_| Io)?);
         same(&f, &self.file(name)?)?;
-        #[cfg(all(test, feature = "client-codec"))]
-        tests::encrypted::exposure::observe(name, bytes);
+        #[cfg(any(test, feature = "test-hooks"))]
+        hooks::observe(name, bytes);
         f.write_all(bytes).map_err(|_| Io)?;
         sync(&f)?;
         Ok(f)
@@ -300,8 +300,8 @@ impl Dir {
     }
 }
 pub(super) fn sync(file: &File) -> Result<()> {
-    #[cfg(test)]
-    tests::publication::barrier(file)?;
+    #[cfg(any(test, feature = "test-hooks"))]
+    hooks::barrier(file)?;
     file.sync_all().map_err(|_| Io)
 }
 

@@ -8,9 +8,15 @@ pub(super) struct Store {
 }
 
 impl Store {
+    pub(super) fn new(objects: Dir) -> Self {
+        Self {
+            objects,
+            remaining: 80 * MIB as u64,
+        }
+    }
     pub(super) fn load(&mut self, id: ObjectId, kind: Kind, cap: usize) -> Result<Vec<u8>> {
-        #[cfg(test)]
-        tests::REQUESTS.with_borrow_mut(|ids| ids.push(id));
+        #[cfg(any(test, feature = "test-hooks"))]
+        hooks::request(id);
         let name = id.to_string();
         let (prefix, suffix) = name.split_at(2);
         let file = self.objects.dir(prefix)?.file(suffix)?;

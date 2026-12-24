@@ -51,7 +51,7 @@ impl Receipt {
             return Err(InvalidInput);
         }
         let name = std::str::from_utf8(next()?).map_err(|_| InvalidInput)?;
-        files::basename(name)?;
+        engine::basename(name)?;
         let mut hex = |n| {
             graph::hex(next()?, n)
                 .map(str::to_owned)
