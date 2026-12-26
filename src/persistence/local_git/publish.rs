@@ -102,19 +102,21 @@ impl Receipt {
         parent: &engine::Guard,
         verify: impl FnOnce(&graph::Graph) -> std::result::Result<(), E>,
     ) -> std::result::Result<Resolution, E> {
+        Ok(match self.evidence().resolve(parent, verify)? {
+            Settlement::Confirmed => Resolution::Confirmed(self.target()),
+            Settlement::Unchanged => Resolution::Unchanged,
+            Settlement::Unresolved => Resolution::Unresolved,
+        })
+    }
+    pub(super) fn evidence(&self) -> engine::Evidence {
         let h = &self.target;
-        let evidence = engine::Evidence {
+        engine::Evidence {
             name: h.name.clone(),
             repository: h.repository.clone(),
             commit: h.commit,
             parent: self.parent,
             attempt: self.attempt.clone(),
-        };
-        Ok(match evidence.resolve(parent, verify)? {
-            Settlement::Confirmed => Resolution::Confirmed(self.target()),
-            Settlement::Unchanged => Resolution::Unchanged,
-            Settlement::Unresolved => Resolution::Unresolved,
-        })
+        }
     }
 }
 impl Plan<'_> {
@@ -141,7 +143,7 @@ impl Plan<'_> {
 // Storage receives encoded objects and public evidence only.
 pub(super) struct BytePlan {
     pub(super) receipt: Receipt,
-    plan: engine::BytePlan,
+    pub(super) plan: engine::BytePlan,
 }
 impl BytePlan {
     #[cfg(all(test, target_os = "linux", feature = "client-codec"))]
@@ -162,9 +164,9 @@ impl BytePlan {
         repository: String,
         binding: String,
         parent: Option<ObjectId>,
-        files: MemoryFiles,
+        files: impl Into<std::sync::Arc<MemoryFiles>>,
     ) -> Result<Self> {
-        let plan = engine::BytePlan::new(name, profile, repository, parent, files)?;
+        let plan = engine::BytePlan::shared(name, profile, repository, parent, files.into())?;
         let e = plan.evidence();
         let target = Head {
             name: e.name.clone(),

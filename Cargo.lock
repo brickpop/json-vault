@@ -562,9 +562,19 @@ name = "json-vault-local-git"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "getrandom",
+ "json-vault",
  "json-vault-git-engine",
  "json-vault-storage",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "json-vault-snapshot"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "json-vault",
 ]
 
 [[package]]

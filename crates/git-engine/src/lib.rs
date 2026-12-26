@@ -42,6 +42,7 @@ fn require(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(Damaged) }
 }
 
+#[derive(Default)]
 pub struct MemoryFiles {
     pub manifest: Vec<u8>,
     pub blobs: Vec<Vec<u8>>,
@@ -76,6 +77,16 @@ impl Parent {
     }
 }
 impl Guard {
+    pub fn select(&self, name: &str) -> Result<Option<(ObjectId, graph::Graph)>> {
+        basename(name)?;
+        self.0.check()?;
+        if self.0.absent(name)? {
+            Ok(None)
+        } else {
+            self.load(name).map(Some)
+        }
+    }
+
     pub fn load(&self, name: &str) -> Result<(ObjectId, graph::Graph)> {
         basename(name)?;
         let (objects, id) = self.0.dir(name)?.layout()?;

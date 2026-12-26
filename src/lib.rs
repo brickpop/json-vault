@@ -87,6 +87,8 @@ struct Table {
 type Key = (String, String);
 #[derive(Clone)]
 struct State {
+    #[cfg(all(target_os = "linux", feature = "client-codec"))]
+    origin: Arc<()>,
     #[cfg(any(
         test,
         feature = "client-codec",
@@ -170,7 +172,7 @@ impl Database {
 
 impl State {
     #[cfg(any(
-        all(test, feature = "client-codec"),
+        all(any(test, target_os = "linux"), feature = "client-codec"),
         all(
             feature = "local-git",
             any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -193,6 +195,8 @@ impl State {
             return Err(Error::LimitExceeded);
         }
         let mut state = State {
+            #[cfg(all(target_os = "linux", feature = "client-codec"))]
+            origin: Arc::new(()),
             #[cfg(any(
                 test,
                 feature = "client-codec",
@@ -334,4 +338,7 @@ pub use persistence::local_git;
     feature = "local-git"
 ))]
 #[path = "persistence/store/mod.rs"]
-mod store;
+mod proof;
+
+#[cfg(all(target_os = "linux", feature = "client-codec"))]
+pub mod store;

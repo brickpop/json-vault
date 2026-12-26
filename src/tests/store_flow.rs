@@ -4,6 +4,7 @@ mod common {
     include!("../../tests/common/mod.rs");
 }
 mod faults;
+#[path = "../../tests/store-consumer/tests/journey.rs"]
 mod journey;
 #[test]
 fn git() {

@@ -155,15 +155,35 @@ impl VerifiedBase {
         if pinned.revision != expected {
             return Err(Stale);
         }
-        if serialization::binding(&pinned) != self.manifest.binding {
+        self.encode_snapshot(&pinned, parent, approve)
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn encode_view(
+        &self,
+        view: &View,
+        parent: [u8; 32],
+        approve: impl Fn(&str, &str) -> bool,
+    ) -> Result<Option<Candidate>> {
+        if !Arc::ptr_eq(&view.0.origin, &self.saved.origin) {
             return Err(Binding);
         }
-        if assemble::equal(&pinned, &self.saved) {
+        self.encode_snapshot(&view.0, parent, approve)
+    }
+    fn encode_snapshot(
+        &self,
+        pinned: &Snapshot,
+        parent: [u8; 32],
+        approve: impl Fn(&str, &str) -> bool,
+    ) -> Result<Option<Candidate>> {
+        if serialization::binding(pinned) != self.manifest.binding {
+            return Err(Binding);
+        }
+        if assemble::equal(pinned, &self.saved) {
             return Ok(None);
         }
         assemble::encode(
             &self.keys,
-            &pinned,
+            pinned,
             Some(self),
             Parent::Evidence(parent),
             approve,
@@ -200,18 +220,18 @@ fn slot_digest(slot: &Slot) -> String {
     wire::digest(&serde_json::to_vec(slot).expect("fixed public slot"))
 }
 
-#[cfg(all(
-    feature = "local-git",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+#[cfg(any(
+    target_os = "linux",
+    all(feature = "local-git", any(target_os = "macos", target_os = "windows"))
 ))]
 impl Genesis {
     pub(crate) fn slot_digest(&self) -> String {
         slot_digest(&self.0.slot)
     }
 }
-#[cfg(all(
-    feature = "local-git",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+#[cfg(any(
+    target_os = "linux",
+    all(feature = "local-git", any(target_os = "macos", target_os = "windows"))
 ))]
 impl Candidate {
     pub(crate) fn into_files(self) -> MemoryFiles {
@@ -260,6 +280,10 @@ pub(crate) fn authenticate<'a>(
 }
 
 impl Authenticated<'_> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn into_view(self) -> View {
+        self.db.view()
+    }
     #[cfg(all(
         feature = "local-git",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -383,7 +407,7 @@ impl VerifiedBase {
     }
 }
 
-#[cfg(all(test, target_os = "linux", feature = "local-git"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn fingerprint(bytes: &[u8]) -> [u8; 32] {
     wire::fingerprint(bytes)
 }

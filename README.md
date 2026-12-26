@@ -108,8 +108,9 @@ Linux `just test` includes them.
 
 ### Experimental client codec
 
-Use synthetic data only. The private `client-codec` feature tests encrypted
-format 2 in memory. By itself it adds no public API. The Linux trial below combines it with `local-git`.
+Use synthetic data only. The `client-codec` feature enables encrypted
+format 2 and the shared storage client on Linux. The existing encrypted
+Git trial also requires the root `local-git` feature.
 Plaintext and encrypted readers are separate. Net Worth format 1 remains
 in its own repository.
 
@@ -132,14 +133,49 @@ and the 64 MiB password derivation cost do not bound peak memory.
 The codec clears owned secret buffers on drop. Documents, views and
 runtime copies may remain in memory.
 
-### Private storage tests on Linux
+### Save through either store on Linux
 
-Run `just test-store` for the encrypted Git and in-memory snapshot tests.
-Linux `just test` includes them. They interrupt synthetic workers around
-publication and check recovery while the supervisor remains alive.
-The snapshot fixture is test-only and loses its contents on process exit.
+Run `just test-store-consumer` on qualified Linux. The [standalone
+application](tests/store-consumer/Cargo.toml) uses ordinary dependencies.
+Enable `client-codec` on `json-vault` for `json_vault::store`. Choose one
+destination at setup and pass it to the [same caller](tests/store-consumer/tests/journey.rs).
 
-Git and the fixture use different parent identifiers. Changing stores in
+- For Git, enable `store` on `json-vault-local-git` and call
+  `GitStore::qualify(parent, "library.git")` with a private parent directory.
+- For memory, call `json_vault_snapshot::SnapshotStore::new()`. It keeps
+  one current snapshot and loses everything on process exit.
+
+Keep one store registration for the trial. A new constructor gives a fresh
+scope. Retire the registration before replacing a destination. An adapter
+must keep its registration and scope stable throughout each guarded call,
+exclude other writers and stop all publication before returning. The client
+rechecks both identifiers after approval and under exclusion. If either
+changes after possible dispatch, preserve the attempt and resolve it on
+the original registration without publishing again. The client checks
+the encrypted bytes. It cannot detect an adapter lying about its installation.
+
+1. Create a `Client` with the unlock password. Call `trusted_absence` for a
+   fresh destination or `open` with the accepted head, trusted schema and
+   limits. A fresh client can authenticate that head on the same store.
+2. Pin the view to save. Pass that view and its revision to `prepare` and
+   approve disclosure of every ID. A different revision gives `Stale`.
+   An older pin from this database can intentionally publish older data.
+   `NoChange` covers only that pin. Preserve newer edits separately.
+3. For `Change`, retain the receipt with the same base and view using
+   `retain_attempt`. Call `mark_dispatch_possible` before consuming the
+   plan with `publish`. Keep the retained attempt even if the reply is lost.
+4. After publication returns, call `resolve_and_verify`. The result describes
+   the observation. Constructing a `Confirmed` label cannot authorize a save.
+   Only the client can mark the retained attempt as confirmed, which allows
+   `promote_submitted_once`. `Unchanged` leaves the previous base
+   accepted. For `Unresolved`, keep the attempt and edits, block another
+   save and retry observation only. The trial keeps pending evidence in
+   memory. It provides no restart recovery for this interface.
+
+Linux `just test` runs the caller and `just test-store`. The latter also
+checks private interruption, substitution and contention cases.
+
+Git and the memory store use different parent identifiers. Changing stores in
 either direction requires an explicit verified import. Authenticate the
 source, approve ID disclosure and reseal the rows under a fresh vault ID
 at an empty destination. Reopen and compare the result, then recheck the

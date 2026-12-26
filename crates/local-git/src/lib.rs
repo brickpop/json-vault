@@ -63,3 +63,10 @@ mod unsupported {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "store"))]
+use json_vault::store as facade;
+#[cfg(all(target_os = "linux", feature = "store"))]
+mod write;
+#[cfg(all(target_os = "linux", feature = "store"))]
+pub use write::GitStore;

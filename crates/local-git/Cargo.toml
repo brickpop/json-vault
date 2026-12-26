@@ -14,3 +14,10 @@ json-vault-git-engine.workspace = true
 json-vault-git-engine = { workspace = true, features = ["test-hooks"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 sha2 = "0.10"
+
+[features]
+store = ["dep:json-vault", "dep:getrandom"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+json-vault = { path = "../..", features = ["client-codec"], optional = true }
+getrandom = { version = "0.4.4", optional = true }

@@ -1,10 +1,8 @@
 //! Bind the private store tests to the encrypted Git writer and its original receipts.
-use super::{
-    BytePlan, EncryptedReceipt, GitError, Graph, LocalGit, ObjectId, Profile, Resolution,
-    SwitchError, hex,
-};
-use crate::store::{
-    self, Condition, Current, Error, Evidence, Id, Identity, Image, Proof, PublishError, Store,
+use super::{BytePlan, EncryptedReceipt, GitError, LocalGit, ObjectId, Profile, SwitchError, hex};
+use crate::proof::{
+    self as store, Condition, Current, Error, Evidence, Id, Identity, Image, Proof, PublishError,
+    Store,
 };
 use json_vault_git_engine as engine;
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc};
@@ -77,12 +75,6 @@ fn selected(
         },
     })
 }
-fn copied(files: &engine::MemoryFiles) -> engine::MemoryFiles {
-    engine::MemoryFiles {
-        manifest: files.manifest.clone(),
-        blobs: files.blobs.clone(),
-    }
-}
 impl Git {
     pub(crate) fn parent_key(&self) -> store::Hash {
         hash(self.git.parent.current(NAME).unwrap()).unwrap()
@@ -104,11 +96,6 @@ impl Git {
             return Err(Error::Damaged);
         }
         Ok(r)
-    }
-
-    fn verify(&self, g: &Graph, verify: impl FnOnce(&Current) -> Result<()>) -> Result<()> {
-        let id = self.git.parent.current(NAME)?;
-        verify(&selected(id, &g.meta, copied(&g.files))?)
     }
 }
 impl Store for Git {
@@ -156,7 +143,7 @@ impl Store for Git {
             hex(id.vault),
             id.binding.clone(),
             prior.map(commit).transpose()?,
-            copied(&image.files),
+            image.files.clone(),
         )?;
         let r = EncryptedReceipt {
             inner: bytes.receipt.clone(),
@@ -204,7 +191,10 @@ impl Store for Git {
         });
         write
             .bytes
-            .publish(&self.git, |g| self.verify(g, verify))
+            .plan
+            .publish_selected(&self.git.parent, |id, g| {
+                verify(&selected(id, &g.meta, g.files)?)
+            })
             .map_err(|e| match e {
                 SwitchError::Rejected(e) => PublishError::Rejected(e),
                 SwitchError::Unknown => PublishError::Unknown,
@@ -218,10 +208,17 @@ impl Store for Git {
         let r = self.origin(record)?;
         let h = &record.target;
         let guard = self.git.parent.lock()?;
-        Ok(match r.inner.resolve(&guard, |g| self.verify(g, verify))? {
-            Resolution::Confirmed(_) => store::Resolution::Confirmed(h.clone()),
-            Resolution::Unchanged => store::Resolution::Unchanged,
-            Resolution::Unresolved => store::Resolution::Unresolved,
-        })
+        Ok(
+            match r
+                .inner
+                .evidence()
+                .resolve_selected(&guard, |id, meta, files| {
+                    verify(&selected(id, meta, files)?)
+                })? {
+                engine::Settlement::Confirmed => store::Resolution::Confirmed(h.clone()),
+                engine::Settlement::Unchanged => store::Resolution::Unchanged,
+                engine::Settlement::Unresolved => store::Resolution::Unresolved,
+            },
+        )
     }
 }

@@ -4,8 +4,8 @@ use super::{
     exact_keys,
     journey::{approve, change, expect, password, schema},
 };
-use crate::store::{
-    self, Error, PublishError, Publisher, Resolution, Store,
+use crate::proof::{
+    self as store, Error, PublishError, Publisher, Resolution, Store,
     control::{Image, Phase, candidate, counts, image, interrupt, substitute},
     create, open, resolve,
 };

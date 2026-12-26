@@ -10,6 +10,7 @@ help: default
 # Build the release library for the host and WebAssembly
 [group('project')]
 build:
+    if [ "{{os()}}" = linux ]; then cargo test --locked --manifest-path tests/store-consumer/Cargo.toml --release --test store --no-run; fi
     cargo build --locked -p json-vault-local-git --release
     cargo build --locked -p json-vault-local-git --release --target wasm32-unknown-unknown
     if [ "{{os()}}" = linux ]; then cargo build --locked -p json-vault --release --features local-git,client-codec; fi
@@ -23,6 +24,9 @@ build:
 [group('project')]
 check:
     cargo fmt --all --check
+    cargo fmt --manifest-path tests/store-consumer/Cargo.toml --check
+    if [ "{{os()}}" = linux ]; then cargo clippy --locked -p json-vault-local-git -p json-vault-snapshot --features store --all-targets -- -D warnings; fi
+    if [ "{{os()}}" = linux ]; then cargo clippy --locked --manifest-path tests/store-consumer/Cargo.toml --all-targets -- -D warnings; fi
     cargo fmt --manifest-path tests/desktop/Cargo.toml --check
     if [ "{{os()}}" = linux ]; then cargo clippy --locked --manifest-path tests/desktop/Cargo.toml --all-targets -- -D warnings; fi
     cargo clippy --locked -p json-vault-storage -p json-vault-local-git --all-targets -- -D warnings
@@ -43,11 +47,23 @@ test-native:
     just _suite tests::bounded_parts -p json-vault-storage --lib
     just _suite tests::rejects_bad_declarations -p json-vault --tests
     cargo test --locked -p json-vault --doc
+    if [ "{{os()}}" = linux ]; then cargo test --locked -p json-vault --features client-codec --doc store::; fi
     if [ "{{os()}}" = linux ]; then just _suite "tests::lock_excludes_other_descriptions_and_processes tests::wrong_tree_membership files::probe_rejects_replaced_file_before_writing hooks::unwind_restores_probes" -p json-vault-git-engine --lib; fi
     if [ "{{os()}}" = linux ]; then just _suite "persistence::local_git::tests::publication::depth_does_not_change_open_or_save_work persistence::local_git::tests::publication::recovery_never_confirms_a_failed_barrier" -p json-vault --features local-git --lib; fi
     if [ "{{os()}}" = linux ]; then just _git-tests all; fi
-    if [ "{{os()}}" = linux ]; then just test-store && just _git-tests all encrypted; fi
+    if [ "{{os()}}" = linux ]; then just test-store-consumer && just test-store && just _git-tests all encrypted; fi
     if [ "{{os()}}" = linux ]; then just test-locked; fi
+
+# Run the independent encrypted Git and memory snapshot consumer on Linux
+[linux]
+[group('test')]
+test-store-consumer:
+    #!/bin/sh
+    set -eu
+    host=$(rustc -vV | sed -n 's/^host: //p' | tr '[:lower:]-' '[:upper:]_')
+    test -n "$host"
+    export "CARGO_TARGET_${host}_RUNNER=timeout --foreground --signal=KILL 180s"
+    just _suite "store_git store_snapshot" --manifest-path tests/store-consumer/Cargo.toml --release --test store
 
 # Verify both private encrypted stores and supervised fault cases on Linux
 [linux]
@@ -60,11 +76,14 @@ test-store:
     export "CARGO_TARGET_${host}_RUNNER=timeout --foreground --signal=KILL 180s"
     flow=tests::store_flow
     faults=$flow::faults
-    internal=store::tests
+    internal=proof::tests
     cases="$internal::settlement_needs_exclusion $internal::competing_publishers $internal::pending_blocks_retry $internal::unsafe_storage_stays_readable"
     cases="$cases $internal::package_admission $internal::mixed_packages_fail_before_delivery"
     cases="$cases $internal::retired_generation_blocks_delayed_work $internal::conditional_switch"
-    just _suite "$cases $flow::git $flow::snapshot $flow::extra_author_fails_membership $faults::git_interruptions $faults::snapshot_interruptions $faults::snapshot_substitution store::tests::actual_write_must_match_submission store::tests::retained_evidence_is_independent persistence::local_git::tests::encrypted::depth::only_current_and_candidate_objects_are_read_or_synced persistence::local_git::tests::encrypted::exposure::observe_before_rename_and_inspect_remnants" -p json-vault --release --features local-git,client-codec --lib
+    cases="$cases store::controls::registration::git_registration store::controls::registration::snapshot_registration"
+    cases="$cases store::controls::retained_submission store::controls::physical_git_damage store::controls::exclusion_git store::controls::exclusion_snapshot"
+    cases="$cases store::controls::git_candidate_binding store::controls::actual_current_git store::controls::actual_current_snapshot store::controls::snapshot_candidate_binding store::tests::same_scope_cannot_redirect_an_attempt store::tests::failed_replacement_keeps_the_pinned_submission store::tests::pin_precedes_approval store::tests::independent_scope_target_and_operation store::tests::exact_target_does_not_replace_final_verification"
+    just _suite "$cases $flow::git $flow::snapshot $flow::extra_author_fails_membership $faults::git_interruptions $faults::snapshot_interruptions $faults::snapshot_substitution proof::tests::actual_write_must_match_submission proof::tests::retained_evidence_is_independent persistence::local_git::tests::encrypted::depth::only_current_and_candidate_objects_are_read_or_synced persistence::local_git::tests::encrypted::exposure::observe_before_rename_and_inspect_remnants" -p json-vault --release --features local-git,client-codec --lib
 
 # Run the standalone desktop consumer on synthetic Linux storage
 [linux]

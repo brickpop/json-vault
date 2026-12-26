@@ -2,13 +2,33 @@ use super::*;
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::Write;
 
+use std::sync::Arc;
+enum Data {
+    Blob(Arc<MemoryFiles>, usize),
+    Encoded(Vec<u8>),
+}
+impl std::ops::Deref for Data {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Blob(files, i) => {
+                if *i == files.blobs.len() {
+                    &files.manifest
+                } else {
+                    &files.blobs[*i]
+                }
+            }
+            Self::Encoded(bytes) => bytes,
+        }
+    }
+}
 struct Object {
     id: ObjectId,
     kind: Kind,
-    data: Vec<u8>,
+    data: Data,
 }
 impl Object {
-    fn new(kind: Kind, data: Vec<u8>) -> Result<Self> {
+    fn new(kind: Kind, data: Data) -> Result<Self> {
         let id = gix_object::compute_hash(SHA256, kind, &data).map_err(|_| Io)?;
         Ok(Self { id, kind, data })
     }
@@ -44,6 +64,7 @@ pub fn random() -> Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
+#[derive(Clone)]
 pub struct Evidence {
     pub name: String,
     pub repository: String,
@@ -62,6 +83,22 @@ impl Evidence {
         guard: &Guard,
         verify: impl FnOnce(&graph::Graph) -> std::result::Result<(), E>,
     ) -> std::result::Result<Settlement, E> {
+        self.settle(guard, |_, g| verify(g))
+    }
+    pub fn resolve_selected<E: From<GitError>>(
+        &self,
+        guard: &Guard,
+        verify: impl FnOnce(ObjectId, &graph::Commit, MemoryFiles) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Settlement, E> {
+        self.settle(guard, |id, g| {
+            verify(id, &g.meta, std::mem::take(&mut g.files))
+        })
+    }
+    fn settle<E: From<GitError>>(
+        &self,
+        guard: &Guard,
+        verify: impl FnOnce(ObjectId, &mut graph::Graph) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Settlement, E> {
         let parent = &guard.0;
         let name = &self.name;
         basename(name)?;
@@ -78,8 +115,8 @@ impl Evidence {
         if id != self.commit && Some(id) != self.parent {
             return Ok(Settlement::Unresolved);
         }
-        let graph = graph::load(objects, id)?;
-        verify(&graph)?;
+        let mut graph = graph::load(objects, id)?;
+        verify(id, &mut graph)?;
         require(graph.meta.repository == self.repository)?;
         let outcome = if id == self.commit {
             require(graph.meta.parent == self.parent && graph.meta.attempt == self.attempt)?;
@@ -137,6 +174,15 @@ impl BytePlan {
         parent: Option<ObjectId>,
         files: MemoryFiles,
     ) -> Result<Self> {
+        Self::shared(name, profile, repository, parent, Arc::new(files))
+    }
+    pub fn shared(
+        name: &str,
+        profile: graph::Profile,
+        repository: String,
+        parent: Option<ObjectId>,
+        files: Arc<MemoryFiles>,
+    ) -> Result<Self> {
         basename(name)?;
         graph::hex(repository.as_bytes(), 32).map_err(|_| InvalidInput)?;
         if files.manifest.len() > json_vault_storage::MANIFEST
@@ -152,19 +198,18 @@ impl BytePlan {
             })?;
         let mut objects = Vec::new();
         let mut tree = Vec::new();
-        let entries = files
-            .blobs
-            .into_iter()
-            .enumerate()
-            .map(|(i, data)| (format!("{i:03}"), data))
-            .chain(std::iter::once(("manifest".into(), files.manifest)));
-        for (slot, data) in entries {
-            let object = Object::new(Kind::Blob, data)?;
+        for i in 0..=files.blobs.len() {
+            let slot = if i == files.blobs.len() {
+                "manifest".into()
+            } else {
+                format!("{i:03}")
+            };
+            let object = Object::new(Kind::Blob, Data::Blob(files.clone(), i))?;
             tree.extend_from_slice(format!("100644 {slot}\0").as_bytes());
             tree.extend_from_slice(object.id.as_bytes());
             objects.push(object);
         }
-        let tree = Object::new(Kind::Tree, tree)?;
+        let tree = Object::new(Kind::Tree, Data::Encoded(tree))?;
         let meta = graph::Commit {
             tree: tree.id,
             profile,
@@ -172,7 +217,7 @@ impl BytePlan {
             repository,
             attempt: random()?,
         };
-        let commit = Object::new(Kind::Commit, meta.encode())?;
+        let commit = Object::new(Kind::Commit, Data::Encoded(meta.encode()))?;
         let evidence = Evidence {
             name: name.to_owned(),
             repository: meta.repository,
@@ -194,7 +239,25 @@ impl BytePlan {
                 .objects
                 .iter()
                 .zip(files.blobs.iter().chain([&files.manifest]))
-                .all(|(object, input)| object.kind == Kind::Blob && object.data == *input)
+                .all(|(object, input)| {
+                    object.kind == Kind::Blob && std::ptr::eq(&*object.data, input.as_slice())
+                })
+    }
+    #[cfg(feature = "test-hooks")]
+    pub fn alter_bound_blob(&mut self, manifest: bool) {
+        let index = if manifest { self.objects.len() - 3 } else { 0 };
+        let object = &mut self.objects[index];
+        assert_eq!(object.kind, Kind::Blob);
+        let mut bytes = object.data.to_vec();
+        bytes[0] ^= 1;
+        object.data = Data::Encoded(bytes);
+    }
+    #[cfg(feature = "test-hooks")]
+    pub fn bound_blobs(&self) -> impl Iterator<Item = &[u8]> {
+        self.objects
+            .iter()
+            .filter(|o| o.kind == Kind::Blob)
+            .map(|o| &*o.data)
     }
     pub fn evidence(&self) -> &Evidence {
         &self.evidence
@@ -204,8 +267,36 @@ impl BytePlan {
         git: &Parent,
         verify: impl FnOnce(&graph::Graph) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), SwitchError<E>> {
+        self.publish_selected(git, |_, g| verify(&g))
+    }
+    pub fn publish_selected<E: From<GitError>>(
+        self,
+        git: &Parent,
+        verify: impl FnOnce(ObjectId, graph::Graph) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), SwitchError<E>> {
+        self.install(&git.lock()?, Some(verify), |_| Ok(()))
+    }
+    /// The caller has authenticated current under this guard before staging.
+    pub fn publish_guarded<E: From<GitError>>(
+        self,
+        guard: &Guard,
+        verify: impl FnOnce(Option<(ObjectId, graph::Graph)>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), SwitchError<E>> {
+        self.install(
+            guard,
+            None::<fn(ObjectId, graph::Graph) -> std::result::Result<(), E>>,
+            verify,
+        )
+    }
+    fn install<E: From<GitError>>(
+        self,
+        guard: &Guard,
+        before: Option<impl FnOnce(ObjectId, graph::Graph) -> std::result::Result<(), E>>,
+        after: impl FnOnce(Option<(ObjectId, graph::Graph)>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), SwitchError<E>> {
         use SwitchError::{Rejected, Unknown};
-        let parent = git.0.lock()?;
+        let parent = &guard.0;
+        let reload = before.is_none();
         let target = self.evidence;
         let name = &target.name;
         let reference = format!("{}\n", target.commit);
@@ -214,11 +305,12 @@ impl BytePlan {
             let root = parent.dir(name)?;
             let (objects, id) = root.layout()?;
             let graph = graph::load(objects, id)?;
-            verify(&graph).map_err(Rejected)?;
-            if graph.meta.profile != self.profile
-                || id != base
-                || graph.meta.repository != target.repository
-            {
+            let matches =
+                graph.meta.profile == self.profile && graph.meta.repository == target.repository;
+            if let Some(verify) = before {
+                verify(id, graph).map_err(Rejected)?;
+            }
+            if !matches || id != base {
                 return Err(Conflict.into());
             }
             root
@@ -241,7 +333,7 @@ impl BytePlan {
         }
         let mut ids = Vec::new();
         for obj in &self.objects {
-            require(store.load(obj.id, obj.kind, obj.data.len())? == obj.data)?;
+            require(store.load(obj.id, obj.kind, obj.data.len())? == *obj.data)?;
             ids.push(obj.id);
         }
         root.flush(&ids)?;
@@ -250,7 +342,13 @@ impl BytePlan {
             let temp = random()?;
             let handle = tmp.put(&temp, reference.as_bytes())?;
             files::same(&handle, &tmp.file(&temp)?)?;
-            recheck(&parent, name, &root, base)?;
+            parent.check()?;
+            files::same(&root.0, &parent.dir(name)?.0)?;
+            let (objects, id) = root.layout()?;
+            require(id == base)?;
+            if reload {
+                after(Some((id, graph::load(objects, id)?))).map_err(Rejected)?;
+            }
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(false);
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
@@ -262,22 +360,23 @@ impl BytePlan {
             hooks::checkpoint(hooks::Step::After).map_err(|_| Unknown)?;
             root.flush_ref().map_err(|_| Unknown)?;
         } else {
-            recheck(&parent, &stage, &root, target.commit)?;
+            recheck(parent, &stage, &root, target.commit)?;
             if !parent.absent(name)? {
                 return Err(Exists.into());
             }
+            after(None).map_err(Rejected)?;
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(false);
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::checkpoint(hooks::Step::Before)?;
-            parent.install(&stage, &parent, name).map_err(|_| Unknown)?;
+            parent.install(&stage, parent, name).map_err(|_| Unknown)?;
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::switching(true);
             #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
             hooks::checkpoint(hooks::Step::After).map_err(|_| Unknown)?;
         }
         files::sync(&parent.0).map_err(|_| Unknown)?;
-        recheck(&parent, name, &root, target.commit).map_err(|_| Unknown)?;
+        recheck(parent, name, &root, target.commit).map_err(|_| Unknown)?;
         Ok(())
     }
 }
