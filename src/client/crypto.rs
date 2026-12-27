@@ -22,16 +22,7 @@ pub(super) fn random<const N: usize>() -> Result<String> {
     Ok(hex(bytes))
 }
 pub(super) fn decode<const N: usize>(s: &str) -> Result<[u8; N]> {
-    require(
-        s.len() == 2 * N
-            && s.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
-    )?;
-    let mut out = [0; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| Damaged)?;
-    }
-    Ok(out)
+    Ok(json_vault_storage::framing::decode(s)?)
 }
 pub(super) fn derive(password: Zeroizing<String>, salt: &str) -> Result<Secret> {
     #[cfg(test)]

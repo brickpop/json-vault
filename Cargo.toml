@@ -35,7 +35,7 @@ serde = "1"
 sha2 = "0.10"
 
 [features]
-client-codec = ["dep:json-vault-storage", "dep:serde", "dep:sha2", "dep:argon2", "dep:base64", "dep:chacha20poly1305", "dep:getrandom", "dep:zeroize", "dep:wasm-bindgen"]
+client-codec = ["json-vault-storage/framing", "dep:json-vault-storage", "dep:serde", "dep:sha2", "dep:argon2", "dep:base64", "dep:chacha20poly1305", "dep:getrandom", "dep:zeroize", "dep:wasm-bindgen"]
 local-git = ["dep:serde", "dep:sha2", "dep:json-vault-git-engine", "dep:json-vault-storage"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]

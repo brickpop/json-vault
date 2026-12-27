@@ -1,4 +1,7 @@
 //! Transport bounds and a read-only contract for untrusted snapshot bytes.
+#[cfg(feature = "framing")]
+pub mod framing;
+
 pub const MANIFEST: usize = 512 * 1024;
 pub const SLOTS: usize = 256;
 pub const DATA: usize = 64 * 1024 * 1024 + 200_000;

@@ -139,6 +139,45 @@ and the 64 MiB password derivation cost do not bound peak memory.
 The codec clears owned secret buffers on drop. Documents, views and
 runtime copies may remain in memory.
 
+### Try a conditional save in one process
+
+Run `just test-receiver` for the shared Rust and Node WASM protocol vectors.
+On Linux it also runs the [same caller](crates/receiver/tests/caller.rs)
+against Git and an opaque memory store. `just test` includes these checks.
+The Linux fixture enables the `experimental` feature of
+`json-vault-receiver`. Local editing has no receiver dependency.
+
+Use synthetic data only. Give one receiver exclusive ownership of an
+existing, independently verified encrypted format 2 vault. The fixture
+checks one fixed device grant and its service, installation and vault IDs.
+It has no network listener, grant rotation or durable record of attempts.
+Keep continuous ownership and exclude rollback. Only then can an unchanged
+predecessor prove that an interrupted switch never took effect. Never restart
+the receiver against a used installation or run two owners.
+
+1. Call `read(&grant, &binding)`. Verify the head and authenticate the
+   complete package on the client before using it. Keep the revision as
+   opaque bytes. Use the separate `successor` value as the next parent.
+2. Skip a clean save. For a change, freeze the expected revision, a fresh
+   attempt ID, the new manifest, ordered row changes and the complete
+   package fingerprint. Keep `save.evidence()?` before calling
+   `save(&grant, &save)`. Later local edits stay separate.
+3. After a lost reply, call `resolve(&grant, &evidence)` on the same
+   receiver. Resolution never publishes. It can close an unseen attempt,
+   so even a delayed copy cannot run. A recorded `Accepted` or `Refused`
+   belongs to that exact request. An accepted head may have since advanced.
+   Verify the result against the frozen submission before marking it saved.
+
+An error such as `Busy` or `Unknown` gives no terminal receipt. Keep the
+evidence and edits. Different evidence under the same ID gives `Mismatch`.
+The fixture keeps up to 1,024 attempts without eviction. At capacity it
+still resolves retained attempts but cannot close a new one.
+
+The receiver checks public framing, ordering, sizes and file hashes.
+It can see row IDs and ciphertext lengths. It has no vault password or
+decryption key and cannot verify secret tags or document validity.
+Keep the last verified client state if authentication fails.
+
 ### Save through either store on Linux
 
 Run `just test-store-consumer` on Linux. The [standalone
@@ -182,6 +221,8 @@ Linux `just test` runs the caller and `just test-store`. The latter also
 checks private interruption, substitution and contention cases.
 
 ### Keep editing while a store save settles
+
+Registered Session requires Linux and the `client-codec` feature.
 
 The [Session caller](tests/store-consumer/tests/session.rs) runs against
 both stores as `session_git` and `session_snapshot`. Start with an accepted

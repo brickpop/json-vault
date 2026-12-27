@@ -3,3 +3,11 @@ name = "json-vault-storage"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[features]
+framing = ["dep:base64", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+base64 = { version = "0.22.1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }

@@ -1,0 +1,9 @@
+[package]
+name = "json-vault-protocol"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+json-vault-storage.workspace = true
+sha2 = "0.10"

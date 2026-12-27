@@ -10,6 +10,9 @@ help: default
 # Build the release library for the host and WebAssembly
 [group('project')]
 build:
+    cargo build --locked -p json-vault-protocol --release
+    cargo build --locked -p json-vault-protocol --release --target wasm32-unknown-unknown
+    if [ "{{os()}}" = linux ]; then cargo build --locked -p json-vault-receiver --release --features experimental; fi
     if [ "{{os()}}" = linux ]; then cargo test --locked --manifest-path tests/store-consumer/Cargo.toml --release --test store --no-run; fi
     cargo build --locked -p json-vault-local-git --release
     cargo build --locked -p json-vault-local-git --release --target wasm32-unknown-unknown
@@ -24,6 +27,11 @@ build:
 [group('project')]
 check:
     cargo fmt --all --check
+    cargo clippy --locked -p json-vault-storage --features framing --all-targets -- -D warnings
+    cargo clippy --locked -p json-vault-protocol --all-targets -- -D warnings
+    cargo clippy --locked -p json-vault-protocol --all-targets --target wasm32-unknown-unknown -- -D warnings
+    if [ "{{os()}}" = linux ]; then cargo clippy --locked -p json-vault-receiver --features experimental --all-targets -- -D warnings; fi
+    if [ "{{os()}}" = linux ]; then cargo clippy --locked -p json-vault-receiver --features private-controls --tests -- -D warnings; fi
     cargo fmt --manifest-path tests/session-consumer/Cargo.toml --check
     cargo clippy --locked --manifest-path tests/session-consumer/Cargo.toml --all-targets -- -D warnings
     cargo fmt --manifest-path tests/store-consumer/Cargo.toml --check
@@ -46,6 +54,7 @@ check:
 # Run unit and caller tests on the host
 [group('test')]
 test-native:
+    just _receiver native
     just _session native
     just test-desktop
     just test-client-native
@@ -126,6 +135,7 @@ _suite names +args:
 # Run the same tests in Node’s WebAssembly engine
 [group('test')]
 test-wasm:
+    just _receiver wasm
     just _session wasm
     just test-client-wasm
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node scripts/run-tests.mjs" cargo test --locked -p json-vault --target wasm32-unknown-unknown --tests
@@ -134,31 +144,50 @@ test-wasm:
 [group('test')]
 test-session: (_session "native") (_session "wasm")
 
+# Verify portable protocol vectors and both embedded Linux backends
+[group('test')]
+test-receiver: (_receiver "native") (_receiver "wasm")
+
+_receiver platform:
+    just _portable {{platform}} vectors::protocol_vectors -p json-vault-protocol --test vectors
+    if [ "{{platform}}" = native ]; then just _suite "tests::bounded_request tests::unique_keys" -p json-vault-protocol --lib; fi
+    if [ "{{platform}}" = native ] && [ "{{os()}}" = linux ]; then just _receiver-linux; fi
+
+[linux]
+_receiver-linux:
+    just _suite "package::reconstructed_limits tests::interrupt_last_slot tests::unchanged_bytes_count_toward_limit tests::unchanged_rows_count_toward_limit tests::busy_keeps_edits_local tests::canonical_before_publish tests::wrong_candidate_never_switches tests::fences_delayed_save tests::fences_survive_quota" -p json-vault-receiver --release --features private-controls --lib
+    just _suite "git_round_trip opaque_round_trip" -p json-vault-receiver --release --features experimental --test caller
+
+[positional-arguments]
+_portable platform names +args:
+    #!/bin/sh
+    set -eu
+    platform=$1
+    shift
+    names=$1
+    shift
+    if [ "$platform" = wasm ]; then
+        runner=scripts/run-tests.mjs
+        if [ "$1" = --manifest-path ] || [ "$2" = json-vault-protocol ]; then runner=../../scripts/run-tests.mjs; fi
+        markers=$(printf '%s' "$names" | tr ' ' ',')
+        CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node $runner --session $markers" cargo test --locked --release --target wasm32-unknown-unknown "$@"
+    else
+        output=$(cargo test --locked --release "$@" -- --show-output --color never) || { printf '%s\n' "$output"; exit 1; }
+        for path in $names; do
+            name=${path#*::}
+            test "$(printf '%s\n' "$output" | grep -Fxc "completed $path")" = 1
+            test "$(printf '%s\n' "$output" | grep -Fxc "test $name ... ok")" = 1
+            echo "test $path ... ok"
+        done
+    fi
+
 _session platform:
     #!/bin/sh
     set -eu
-    suite() {
-        names=$1
-        shift
-        if [ "{{platform}}" = wasm ]; then
-            runner=scripts/run-tests.mjs
-            if [ "$1" = --manifest-path ]; then runner=../../scripts/run-tests.mjs; fi
-            markers=$(printf '%s' "$names" | tr ' ' ',')
-            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node $runner --session $markers" cargo test --locked --release --target wasm32-unknown-unknown "$@"
-        else
-            output=$(cargo test --locked --release "$@" -- --show-output --color never) || { printf '%s\n' "$output"; exit 1; }
-            for path in $names; do
-                name=${path#*::}
-                test "$(printf '%s\n' "$output" | grep -Fxc "completed $path")" = 1
-                test "$(printf '%s\n' "$output" | grep -Fxc "test $name ... ok")" = 1
-                echo "test $path ... ok"
-            done
-        fi
-    }
-    suite session::memory_session -p json-vault --test session
-    suite session::memory_session --manifest-path tests/session-consumer/Cargo.toml --test session
+    just _portable {{platform}} session::memory_session -p json-vault --test session
+    just _portable {{platform}} session::memory_session --manifest-path tests/session-consumer/Cargo.toml --test session
     p=json_vault::session::tests
-    suite "$p::recover_terminal $p::lost_handles $p::suffix_limits $p::filtered_batch" -p json-vault --lib
+    just _portable {{platform}} "$p::recover_terminal $p::lost_handles $p::suffix_limits $p::filtered_batch" -p json-vault --lib
 
 # Run both test suites
 [group('test')]

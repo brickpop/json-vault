@@ -28,7 +28,7 @@ pub(crate) fn decode_vault(value: &str) -> Result<[u8; 16]> {
 }
 use crypto::{Secret, fill};
 use std::sync::Arc;
-use wire::{Manifest, Slot};
+use wire::{Authenticate, Manifest, Slot};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
