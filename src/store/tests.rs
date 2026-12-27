@@ -375,3 +375,48 @@ fn same_scope_cannot_redirect_an_attempt() {
         ));
     }
 }
+
+#[test]
+fn session_requires_final_verification() {
+    use crate::{SaveState, Session, Settlement};
+    let store = Fixture::default();
+    let mut c = client();
+    let a = genesis(&c, &store);
+    let mut s = Session::open_store(
+        &store,
+        &mut c,
+        &a,
+        common::catalog().unwrap(),
+        Limits::default(),
+    )
+    .unwrap();
+    let mut row = common::rows()[0].1.clone();
+    row["stock"] = 7.into();
+    s.apply(
+        s.view().revision(),
+        vec![crate::Edit::replace("books", "b1", row)],
+    )
+    .unwrap();
+    let id = s
+        .prepare_store_save(s.view().revision(), |_, _| true)
+        .unwrap()
+        .unwrap();
+    let target = s.target(id.clone()).unwrap();
+    store.state.borrow_mut().fault = Fault::Skip;
+    let before = store.state.borrow().staged;
+    drop(s.publish_once(id.clone()));
+    client()
+        .open(
+            &store,
+            &target,
+            common::catalog().unwrap(),
+            Limits::default(),
+        )
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(s.resolve(id.clone()), Ok(Settlement::Unresolved));
+        assert_eq!(s.status().save, SaveState::Pending(id.clone()));
+        assert_eq!(s.confirmed_head(), a);
+    }
+    assert_eq!(store.state.borrow().staged, before + 1);
+}

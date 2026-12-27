@@ -10,7 +10,7 @@ fn same(a: &Table, b: &Table) -> bool {
                 .zip(b.rows.iter())
                 .all(|((id, r), (old, s))| id == old && r.document == s.document))
 }
-pub(super) fn equal(a: &State, b: &State) -> bool {
+pub(crate) fn equal(a: &State, b: &State) -> bool {
     a.tables
         .iter()
         .all(|(name, table)| same(table, &b.tables[name]))

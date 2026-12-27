@@ -68,7 +68,7 @@ test-store-consumer:
     host=$(rustc -vV | sed -n 's/^host: //p' | tr '[:lower:]-' '[:upper:]_')
     test -n "$host"
     export "CARGO_TARGET_${host}_RUNNER=timeout --foreground --signal=KILL 180s"
-    just _suite "store_git store_snapshot" --manifest-path tests/store-consumer/Cargo.toml --release --test store
+    just _suite "store_git store_snapshot session_git session_snapshot" --manifest-path tests/store-consumer/Cargo.toml --release --test store
 
 # Verify both private encrypted stores and supervised fault cases on Linux
 [linux]
@@ -86,6 +86,7 @@ test-store:
     cases="$cases $internal::package_admission $internal::mixed_packages_fail_before_delivery"
     cases="$cases $internal::retired_generation_blocks_delayed_work $internal::conditional_switch"
     cases="$cases store::controls::registration::git_registration store::controls::registration::snapshot_registration"
+    cases="$cases store::controls::session::original_owner_and_guard_exit store::controls::session::observed_base_survives_winner store::controls::session::drop_readiness store::controls::session::retry_and_save_again store::tests::session_requires_final_verification"
     cases="$cases store::controls::retained_submission store::controls::physical_git_damage store::controls::exclusion_git store::controls::exclusion_snapshot"
     cases="$cases store::controls::git_candidate_binding store::controls::actual_current_git store::controls::actual_current_snapshot store::controls::snapshot_candidate_binding store::tests::same_scope_cannot_redirect_an_attempt store::tests::failed_replacement_keeps_the_pinned_submission store::tests::pin_precedes_approval store::tests::independent_scope_target_and_operation store::tests::exact_target_does_not_replace_final_verification"
     just _suite "$cases $flow::git $flow::snapshot $flow::extra_author_fails_membership $faults::git_interruptions $faults::snapshot_interruptions $faults::snapshot_substitution proof::tests::actual_write_must_match_submission proof::tests::retained_evidence_is_independent persistence::local_git::tests::encrypted::barriers::exact_evidence_survives_every_recovery_barrier_failure persistence::local_git::tests::encrypted::barriers::refusal_or_unknown_at_each_publication_barrier persistence::local_git::tests::encrypted::exits::exit_immediately_before_and_after_each_switch persistence::local_git::tests::encrypted::depth::only_current_and_candidate_objects_are_read_or_synced persistence::local_git::tests::encrypted::exposure::observe_before_rename_and_inspect_remnants" -p json-vault --release --features local-git,client-codec --lib

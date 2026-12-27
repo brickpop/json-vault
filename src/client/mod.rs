@@ -1,6 +1,8 @@
 //! Private portable format 2 proof. The caller supplies independent identity,
 //! schema, parent evidence and per-export authorization of public row IDs.
 mod assemble;
+#[cfg(target_os = "linux")]
+pub(crate) use assemble::equal;
 #[cfg(test)]
 mod controls;
 mod crypto;

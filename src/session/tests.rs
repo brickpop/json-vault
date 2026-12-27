@@ -154,10 +154,10 @@ fn lost_handles() {
     s.publish_once(a.clone()).unwrap();
     s.controls.unavailable = true;
     assert_eq!(s.resolve(a.clone()), Ok(Settlement::Unresolved));
-    let winner = s.slot.clone();
-    s.slot.id = SaveId::new();
+    let winner = s.binding.slot.clone();
+    s.binding.slot.id = SaveId::new();
     assert_eq!(s.resolve(a.clone()), Ok(Settlement::Unresolved));
-    s.slot = winner;
+    s.binding.slot = winner;
     assert_eq!(s.resolve(a.clone()), Ok(Settlement::Confirmed));
     let saved = s.saved();
     assert_ne!(saved.revision(), held.revision());

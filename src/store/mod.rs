@@ -16,7 +16,7 @@ pub use publication::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ClientError {
     InvalidLimits,
     InvalidCredential,
@@ -141,7 +141,10 @@ pub struct VerifiedBase {
     opened: Option<(Head, Box<client::VerifiedBase>)>,
 }
 impl VerifiedBase {
-    fn prior(&self) -> Option<&Head> {
+    pub(crate) fn matches(&self, store: &impl Store) -> bool {
+        registered(store, &self.registration, self.scope)
+    }
+    pub(crate) fn prior(&self) -> Option<&Head> {
         self.opened.as_ref().map(|(h, _)| h)
     }
     fn expected(&self) -> ExpectedCurrent {
@@ -248,19 +251,39 @@ impl Client {
         let registration = store.registration().0.clone();
         guarded(store, &registration, head.scope, |guard| {
             let selected = guard.select()?;
-            let (db, base) = self
-                .authenticate(&selected, head, schema, limits)?
-                .into_open();
-            Ok((
-                db,
-                VerifiedBase {
-                    registration: registration.clone(),
-                    owner: self.pending.clone(),
-                    scope: head.scope,
-                    opened: Some((head.clone(), Box::new(base))),
-                },
-            ))
+            let verified = self.authenticate(&selected, head, schema, limits)?;
+            Ok(self.opened(verified, head, &registration))
         })
+    }
+
+    fn opened(
+        &self,
+        verified: client::Authenticated<'_>,
+        head: &Head,
+        registration: &Arc<()>,
+    ) -> (Database, VerifiedBase) {
+        let (db, base) = verified.into_open();
+        (
+            db,
+            VerifiedBase {
+                registration: registration.clone(),
+                owner: self.pending.clone(),
+                scope: head.scope,
+                opened: Some((head.clone(), Box::new(base))),
+            },
+        )
+    }
+
+    pub(crate) fn open_ready(
+        &self,
+        store: &impl Store,
+        head: &Head,
+        schema: DbSchema,
+        limits: Limits,
+    ) -> Result<(crate::Snapshot, VerifiedBase)> {
+        self.ready()?;
+        let (db, base) = self.open(store, head, schema, limits)?;
+        Ok((db.0.base.clone(), base))
     }
 
     fn authenticate<'a, C: Copy + Into<Position>>(
@@ -418,3 +441,13 @@ fn check_absence<C>(scope: Id, selection: &Selection<C>) -> Result<()> {
 mod controls;
 #[cfg(all(test, feature = "local-git"))]
 pub(crate) use controls::{with_git, with_snapshot};
+
+pub(crate) fn identical(a: &View, b: &View) -> Result<()> {
+    if serialization::binding(&a.0) != serialization::binding(&b.0)
+        || !a.0.tables.keys().eq(b.0.tables.keys())
+        || !client::equal(&a.0, &b.0)
+    {
+        return Err(Damaged);
+    }
+    Ok(())
+}

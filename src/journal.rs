@@ -4,7 +4,7 @@ use crate::{
     edit::Changes,
     validation::{MIB, charge},
 };
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "linux", feature = "client-codec")))]
 use crate::{Edit, Snapshot};
 use std::sync::Arc;
 
@@ -67,7 +67,7 @@ impl Batch {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "linux", feature = "client-codec")))]
 pub(crate) fn replay<'a>(
     base: &Snapshot,
     batches: impl Iterator<Item = &'a Batch>,

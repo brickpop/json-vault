@@ -640,3 +640,4 @@ fn retained_submission() {
     with_snapshot(retention);
 }
 mod registration;
+pub(super) mod session;

@@ -28,6 +28,10 @@ pub(super) fn approve(collection: &str, id: &str) -> bool {
 
 // Keep expectations independent of both input construction and the saved package.
 pub(super) fn expect(view: &View, moved: bool) {
+    expect_stock(view, moved, 0);
+}
+
+pub(super) fn expect_stock(view: &View, moved: bool, stock: i64) {
     let authors = view.collection("authors").unwrap();
     let ada = json!({"id":"a1","name":"Ada"});
     assert!(authors.get("a1").unwrap() == (!moved).then_some(ada));
@@ -36,7 +40,7 @@ pub(super) fn expect(view: &View, moved: bool) {
     let (owner, empty) = if moved { ("a2", "a1") } else { ("a1", "a2") };
     let expected = [
         json!({"id":"b1","authorId":owner,"title":"Tides","genre":"Thriller","stock":3,"edition":{"year":2024,"languages":["en","fr"]}}),
-        json!({"id":"b2","authorId":owner,"title":"Wind","genre":"Thriller","stock":0,"edition":{"year":2025,"languages":["en"]}}),
+        json!({"id":"b2","authorId":owner,"title":"Wind","genre":"Thriller","stock":stock,"edition":{"year":2025,"languages":["en"]}}),
     ];
     for (id, doc) in ["b1", "b2"].into_iter().zip(&expected) {
         assert!(books.get(id).unwrap().as_ref() == Some(doc));
@@ -54,7 +58,7 @@ pub(super) fn expect(view: &View, moved: bool) {
     );
 }
 
-fn linked(moved: bool) -> Vec<Edit> {
+pub(super) fn linked(moved: bool) -> Vec<Edit> {
     let [(_, mut one), (_, mut two), (_, ada), _] = rows();
     let author = if moved {
         one["authorId"] = json!("a2");
@@ -96,7 +100,7 @@ fn client() -> Client {
 }
 
 // Only the pinned submission and independently retained evidence survive reply loss.
-fn save_change<S: Store>(
+pub(super) fn save_change<S: Store>(
     client: &Client,
     store: &S,
     base: &VerifiedBase,

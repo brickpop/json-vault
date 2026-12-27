@@ -9,6 +9,12 @@ pub enum VerifiedResolution {
     Unresolved,
 }
 
+pub(crate) enum Observation {
+    Confirmed(crate::Snapshot, Box<VerifiedBase>),
+    Unchanged,
+    Unresolved,
+}
+
 #[derive(PartialEq)]
 enum Check {
     Unchecked,
@@ -39,14 +45,23 @@ impl<S: Store> Retained<S> {
         self.phase = Phase::Armed;
         Ok(())
     }
+    pub(crate) fn closed_before_dispatch(&self) -> bool {
+        self.phase == Phase::Closed
+    }
     fn close(&mut self) {
         self.phase = Phase::Closed;
         self.receipt.record.owner.store(false, Ordering::Release);
     }
     pub fn promote_submitted_once(&mut self) -> Result<Head> {
-        require(self.phase == Phase::Confirmed)?;
-        self.close();
+        self.consume_confirmation()?;
         Ok(self.receipt.target())
+    }
+    pub(crate) fn consume_confirmation(&mut self) -> Result<()> {
+        require(self.phase == Phase::Confirmed)?;
+        #[cfg(all(test, feature = "local-git"))]
+        controls::session::PROMOTIONS.set(controls::session::PROMOTIONS.get() + 1);
+        self.close();
+        Ok(())
     }
 }
 impl<S: Store> Drop for Retained<S> {
@@ -182,7 +197,23 @@ impl Client {
         schema: DbSchema,
         limits: Limits,
     ) -> Result<VerifiedResolution> {
-        use VerifiedResolution::*;
+        Ok(
+            match self.observe_verified(store, pending, schema, limits)? {
+                Observation::Confirmed(..) => VerifiedResolution::Confirmed,
+                Observation::Unchanged => VerifiedResolution::Unchanged,
+                Observation::Unresolved => VerifiedResolution::Unresolved,
+            },
+        )
+    }
+
+    pub(crate) fn observe_verified<S: Store>(
+        &self,
+        store: &S,
+        pending: &mut Retained<S>,
+        schema: DbSchema,
+        limits: Limits,
+    ) -> Result<Observation> {
+        use Observation::*;
         let r = &pending.receipt.record;
         require(Arc::ptr_eq(&self.pending, &r.owner))?;
         if pending.phase != Phase::Stopped
@@ -201,8 +232,12 @@ impl Client {
             if let Selection::Present(p) = &selected
                 && p.condition.into() == r.target.position
             {
-                self.authenticate(&selected, &r.target, schema, limits)?;
-                return Ok(Confirmed);
+                let verified = self.authenticate(&selected, &r.target, schema, limits)?;
+                let (db, base) = self.opened(verified, &r.target, &r.registration);
+                identical(&db.view(), &r.submitted)?;
+                #[cfg(all(test, feature = "local-git"))]
+                controls::session::VERIFIED.set(controls::session::VERIFIED.get() + 1);
+                return Ok(Confirmed(db.0.base.clone(), Box::new(base)));
             }
             if let Some(head) = &r.prior {
                 self.authenticate(&selected, head, schema, limits)?;
@@ -213,7 +248,7 @@ impl Client {
         });
         let outcome = result.unwrap_or(Unresolved);
         match outcome {
-            Confirmed => pending.phase = Phase::Confirmed,
+            Confirmed(..) => pending.phase = Phase::Confirmed,
             Unchanged => pending.close(),
             Unresolved => {}
         }

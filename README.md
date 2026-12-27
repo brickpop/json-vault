@@ -181,6 +181,41 @@ the encrypted bytes. It cannot detect an adapter lying about its installation.
 Linux `just test` runs the caller and `just test-store`. The latter also
 checks private interruption, substitution and contention cases.
 
+### Keep editing while a store save settles
+
+The [Session caller](tests/store-consumer/tests/session.rs) runs against
+both stores as `session_git` and `session_snapshot`. Start with an accepted
+head and a ready client. Keep one owner for this registration.
+
+Open with `Session::open_store(&store, &mut client, &head, schema, limits)`.
+The session borrows the client exclusively. Apply edits, then call
+`session.prepare_store_save(session.view().revision(), approve)`.
+For `Some(id)`, pin `session.target(id.clone())` before calling
+`session.publish_once(id.clone())`. Check `session.status().save`
+independently of the reply.
+
+Preparation asks for approval to disclose every submitted ID, including
+unchanged IDs. A clean view returns `None`. Denial preserves the draft and
+previous terminal lookup. The target identifies the proposed save.
+`confirmed_head()` identifies the last locally installed save. Another
+writer may already have advanced the store.
+
+Use the [save phases](#save-in-memory) even when an inverse edit makes
+the draft look clean. Only a prepared save can be cancelled. A registration
+mismatch before arming leaves it prepared. Once pending, retry only
+`resolve` with that ID, even after a successful publication reply.
+A proven refusal leaves the draft intact and repeats the original store
+error through `resolve`. A different current head can leave a dispatched
+save unresolved indefinitely.
+
+Confirmation installs the authenticated snapshot and replays later edits
+against it. In `Finishing`, resolution retries local work without reading
+or publishing again. Keep the session alive until completion. Dropping it
+loses the draft and evidence. Dropping a pending save or a confirmation
+awaiting promotion also leaves the original client blocked. A new client
+cannot recover the attempt. Draft protection remains `MemoryOnly` even
+when the destination is Git. This trial has no restart recovery.
+
 Git and the memory store use different parent identifiers. Changing stores in
 either direction requires an explicit verified import. Authenticate the
 source, approve ID disclosure and reseal the rows under a fresh vault ID

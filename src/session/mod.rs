@@ -1,9 +1,13 @@
-//! Single-owner editing with a volatile save destination.
+//! One editor, one outstanding save and volatile drafts.
+#[cfg(all(target_os = "linux", feature = "client-codec"))]
+mod registered;
 use crate::{
     Budget, Database, DbSchema, Document, Edit, Error, Limits, Outcome, Query, Revision, Snapshot,
     View, edit::Changes, journal::Batch,
 };
 use SessionError::*;
+#[cfg(all(target_os = "linux", feature = "client-codec"))]
+pub use registered::Registered;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -15,6 +19,8 @@ mod tests;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionError {
     Core(Error),
+    #[cfg(all(target_os = "linux", feature = "client-codec"))]
+    Store(crate::store::ClientError),
     Busy,
     Binding,
     Refused,
@@ -55,13 +61,13 @@ pub enum Terminal {
     Unchanged,
     Refused,
 }
-impl Terminal {
-    fn result(self) -> Result<Settlement, SessionError> {
-        match self {
-            Self::Confirmed => Ok(Settlement::Confirmed),
-            Self::Unchanged => Ok(Settlement::Unchanged),
-            Self::Refused => Err(Refused),
-        }
+type OutcomeOfSave = Result<Settlement, SessionError>;
+fn terminal(result: &OutcomeOfSave) -> Terminal {
+    match result {
+        Ok(Settlement::Confirmed) => Terminal::Confirmed,
+        Ok(Settlement::Unchanged) => Terminal::Unchanged,
+        Err(_) => Terminal::Refused,
+        Ok(Settlement::Unresolved) => unreachable!(),
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -80,9 +86,15 @@ pub struct Status {
 }
 
 /// A private in-memory destination. A confirmed save lasts only for this session.
-pub struct Session {
-    editor: Editor,
+pub struct Memory {
     slot: Slot,
+    prior: Slot,
+}
+
+/// Share pinned views with readers. Keep the owner alive through resolution.
+pub struct Session<B = Memory> {
+    editor: Editor,
+    binding: B,
     #[cfg(test)]
     controls: Controls,
 }
@@ -104,7 +116,6 @@ impl Slot {
     }
 }
 struct Attempt {
-    prior: Slot,
     target: Slot,
     prefix: usize,
     bytes: usize,
@@ -113,10 +124,10 @@ struct Attempt {
 enum Phase {
     Prepared,
     Pending,
-    Recorded(Terminal),
+    Recorded(OutcomeOfSave),
 }
 enum Save {
-    Idle(Option<(SaveId, Terminal)>),
+    Idle(Option<(SaveId, OutcomeOfSave)>),
     Active(Attempt),
 }
 impl Save {
@@ -151,21 +162,42 @@ impl Session {
     ) -> Result<Self, SessionError> {
         let db = Database::memory_with_limits(schema, rows, limits)?;
         let saved = db.0.base.clone();
-        Ok(Self {
+        let slot = Slot {
+            id: SaveId::new(),
+            rows: saved.clone(),
+        };
+        Ok(Self::start(
+            saved,
+            Memory {
+                prior: slot.clone(),
+                slot,
+            },
+        ))
+    }
+    pub fn prepare_save(&mut self, revision: Revision) -> Result<Option<SaveId>, SessionError> {
+        let Some(a) = self.freeze(revision)? else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        self.controls.check(Stop::BeforePrepare)?;
+        self.binding.prior = self.binding.slot.clone();
+        self.install(a)
+    }
+}
+impl<B> Session<B> {
+    fn start(saved: Snapshot, binding: B) -> Self {
+        Self {
             editor: Editor {
-                saved: saved.clone(),
                 live: saved.clone(),
+                saved,
                 log: Vec::new(),
                 bytes: 0,
                 save: Save::Idle(None),
             },
-            slot: Slot {
-                id: SaveId::new(),
-                rows: saved,
-            },
+            binding,
             #[cfg(test)]
             controls: Controls::default(),
-        })
+        }
     }
     pub fn view(&self) -> View {
         View(self.editor.live.clone())
@@ -182,7 +214,7 @@ impl Session {
                     match a.phase {
                         Phase::Prepared => SaveState::Prepared(id),
                         Phase::Pending => SaveState::Pending(id),
-                        Phase::Recorded(t) => SaveState::Finishing(id, t),
+                        Phase::Recorded(ref t) => SaveState::Finishing(id, terminal(t)),
                     },
                     None,
                 )
@@ -232,37 +264,55 @@ impl Session {
         }
         Ok(())
     }
-    pub fn prepare_save(&mut self, revision: Revision) -> Result<Option<SaveId>, SessionError> {
+    fn freeze(&self, revision: Revision) -> Result<Option<Attempt>, SessionError> {
         self.editor.save.idle()?;
         self.current(revision)?;
-        let e = &mut self.editor;
+        let e = &self.editor;
         if e.live.dirty.is_empty() {
             return Ok(None);
         }
-        let id = SaveId::new();
-        let attempt = Attempt {
-            prior: self.slot.clone(),
+        Ok(Some(Attempt {
             target: Slot {
-                id: id.clone(),
+                id: SaveId::new(),
                 rows: e.live.clone(),
             },
             prefix: e.log.len(),
             bytes: e.bytes,
             phase: Phase::Prepared,
-        };
-        #[cfg(test)]
-        self.controls.check(Stop::BeforePrepare)?;
-        e.save = Save::Active(attempt);
+        }))
+    }
+    fn install(&mut self, a: Attempt) -> Result<Option<SaveId>, SessionError> {
+        let id = a.target.id.clone();
+        self.editor.save = Save::Active(a);
         #[cfg(test)]
         self.controls.check(Stop::Prepared)?;
         Ok(Some(id))
     }
+}
+
+// Implemented only by the two bindings. No caller-supplied settlement.
+trait Destination {
+    fn publish(&mut self, a: &mut Attempt) -> Result<(), SessionError>;
+    fn observe(&mut self, a: &Attempt) -> Settlement;
+    fn stage(
+        &self,
+        editor: &Editor,
+        a: &Attempt,
+        log: &[Batch],
+        bytes: usize,
+    ) -> Result<(Snapshot, Snapshot), SessionError>;
+    fn promote(&mut self) -> Result<(), SessionError>;
+    fn retire(&mut self) {}
+}
+#[allow(private_bounds)]
+impl<B: Destination> Session<B> {
     pub fn cancel_save(&mut self, id: SaveId) -> Result<(), SessionError> {
         let a = self.editor.save.attempt(&id)?;
         if !matches!(a.phase, Phase::Prepared) {
             return Err(Busy);
         }
         self.editor.save = Save::Idle(None);
+        self.binding.retire();
         Ok(())
     }
     /// Consume the plan once. Resolve the ID even after a successful return.
@@ -272,30 +322,32 @@ impl Session {
             return Err(Busy);
         }
         #[cfg(test)]
-        if std::mem::take(&mut self.controls.refuse) {
-            a.phase = Phase::Recorded(Terminal::Refused);
-            self.controls.check(Stop::Recorded)?;
-            return self.finish().map(drop);
-        }
-        a.phase = Phase::Pending;
-        #[cfg(test)]
         {
+            if std::mem::take(&mut self.controls.refuse) {
+                a.phase = Phase::Recorded(Err(Refused));
+                self.controls.check(Stop::Recorded)?;
+                return self.finish().map(drop);
+            }
             self.controls.sent += 1;
             if std::mem::take(&mut self.controls.skip) {
+                a.phase = Phase::Pending;
                 return Ok(());
             }
         }
-        if self.slot.same(&a.prior) {
-            self.slot = a.target.clone()
+        let reply = self.binding.publish(a);
+        if matches!(a.phase, Phase::Recorded(_)) {
+            #[cfg(test)]
+            self.controls.check(Stop::Recorded)?;
+            return self.finish().map(drop);
         }
-        Ok(())
+        reply
     }
     /// Observe once per pending lookup. A recorded result retries only local work.
     pub fn resolve(&mut self, id: SaveId) -> Result<Settlement, SessionError> {
         if let Save::Idle(Some((last, t))) = &self.editor.save
             && last == &id
         {
-            return t.result();
+            return t.clone();
         }
         let a = self.editor.save.attempt(&id)?;
         match a.phase {
@@ -310,14 +362,11 @@ impl Session {
                 return Ok(Settlement::Unresolved);
             }
         }
-        // Publication is synchronous. Pending cannot have a future switch.
-        a.phase = if self.slot.same(&a.target) {
-            Phase::Recorded(Terminal::Confirmed)
-        } else if self.slot.same(&a.prior) {
-            Phase::Recorded(Terminal::Unchanged)
-        } else {
-            return Ok(Settlement::Unresolved);
-        };
+        let settlement = self.binding.observe(a);
+        if settlement == Settlement::Unresolved {
+            return Ok(settlement);
+        }
+        a.phase = Phase::Recorded(Ok(settlement));
         #[cfg(test)]
         self.controls.check(Stop::Recorded)?;
         self.finish()
@@ -326,24 +375,30 @@ impl Session {
         let Save::Active(a) = &self.editor.save else {
             unreachable!()
         };
-        let Phase::Recorded(t) = a.phase else {
+        let Phase::Recorded(ref t) = a.phase else {
             unreachable!()
         };
-        let save = Save::Idle(Some((a.target.id.clone(), t)));
-        if t == Terminal::Confirmed {
+        let result = t.clone();
+        let save = Save::Idle(Some((a.target.id.clone(), result.clone())));
+        if result == Ok(Settlement::Confirmed) {
             #[cfg(test)]
             if self.controls.failures > 0 {
                 self.controls.failures -= 1;
                 return Err(HandoverIncomplete);
             }
-            let next = self.editor.rebase(a, save)?;
-            drop(std::mem::replace(&mut self.editor, next));
+            let next = self.editor.rebase(a, save, &self.binding)?;
+            #[cfg(test)]
+            self.controls.check(Stop::Staged)?;
+            self.binding.promote()?;
+            let obsolete = std::mem::replace(&mut self.editor, next);
+            drop(obsolete);
         } else {
             self.editor.save = save
         }
+        self.binding.retire();
         #[cfg(test)]
         self.controls.check(Stop::Installed)?;
-        t.result()
+        result
     }
 }
 
@@ -365,7 +420,12 @@ impl Editor {
             revision: self.live.revision.clone(),
         })
     }
-    fn rebase(&self, a: &Attempt, save: Save) -> Result<Self, SessionError> {
+    fn rebase(
+        &self,
+        a: &Attempt,
+        save: Save,
+        binding: &impl Destination,
+    ) -> Result<Self, SessionError> {
         let suffix = self.log.get(a.prefix..).ok_or(HandoverIncomplete)?;
         let bytes = self.bytes.checked_sub(a.bytes).ok_or(HandoverIncomplete)?;
         let mut log = Vec::new();
@@ -382,20 +442,52 @@ impl Editor {
         if total != bytes {
             return Err(HandoverIncomplete);
         }
+        let (saved, live) = binding.stage(self, a, &log, bytes)?;
+        Ok(Self {
+            saved,
+            live,
+            log,
+            bytes,
+            save,
+        })
+    }
+}
+impl Destination for Memory {
+    fn publish(&mut self, a: &mut Attempt) -> Result<(), SessionError> {
+        a.phase = Phase::Pending;
+        if self.slot.same(&self.prior) {
+            self.slot = a.target.clone();
+        }
+        Ok(())
+    }
+    fn observe(&mut self, a: &Attempt) -> Settlement {
+        if self.slot.same(&a.target) {
+            Settlement::Confirmed
+        } else if self.slot.same(&self.prior) {
+            Settlement::Unchanged
+        } else {
+            Settlement::Unresolved
+        }
+    }
+    fn promote(&mut self) -> Result<(), SessionError> {
+        self.prior = self.slot.clone();
+        Ok(())
+    }
+    fn stage(
+        &self,
+        editor: &Editor,
+        a: &Attempt,
+        log: &[Batch],
+        _: usize,
+    ) -> Result<(Snapshot, Snapshot), SessionError> {
         let mut saved = (*a.target.rows).clone();
         saved.revision = Revision::fresh();
         if log.is_empty() {
             saved.dirty.clear();
             let saved = Arc::new(saved);
-            return Ok(Self {
-                live: saved.clone(),
-                saved,
-                log,
-                bytes,
-                save,
-            });
+            return Ok((saved.clone(), saved));
         }
-        let mut live = (*self.live).clone();
+        let mut live = (*editor.live).clone();
         // A row equal to the old base at both pins cannot differ between them.
         live.dirty.append(&mut saved.dirty);
         live.dirty.retain(|(name, id)| {
@@ -404,19 +496,14 @@ impl Editor {
             prior.map(|r| &r.document) != now.map(|r| &r.document)
         });
         live.revision = Revision::fresh();
-        Ok(Self {
-            saved: Arc::new(saved),
-            live: Arc::new(live),
-            log,
-            bytes,
-            save,
-        })
+        Ok((Arc::new(saved), Arc::new(live)))
     }
 }
 
 #[cfg(test)]
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Stop {
+pub(crate) enum Stop {
+    Staged,
     BeforePrepare,
     Prepared,
     Recorded,
@@ -444,5 +531,22 @@ impl Controls {
             return Err(HandoverIncomplete);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "client-codec",
+    feature = "local-git"
+))]
+impl<B> Session<B> {
+    pub(crate) fn stop_at(&mut self, point: Stop) {
+        self.controls.stop = Some(point)
+    }
+    pub(crate) fn with_bad_suffix(&mut self, f: impl FnOnce(&mut Self)) {
+        let ops = std::mem::take(&mut self.editor.log.last_mut().unwrap().ops);
+        f(self);
+        self.editor.log.last_mut().unwrap().ops = ops;
     }
 }
