@@ -8,6 +8,9 @@ or reference lookup. Results are owned copies. Use `apply` to publish an atomic
 batch against a view’s revision. Use `update_many` on a live query to edit its
 matches together. Both paths check the revision and publish once.
 
+For explicit saves while editing, use a [memory session](#save-in-memory).
+Its saved copy lasts only for the life of the session.
+
 ## Run the in-memory SDK
 
 Install stable Rust with Cargo, rustfmt, Clippy, a native linker, Node.js
@@ -23,7 +26,8 @@ and lint both targets, and `just build` for both release libraries.
 `just test-native` and `just test-wasm` run the same Rust tests on the host
 and in Node. The native recipe also runs the documentation examples and
 compile-time checks. `just test` runs both. The bare WASM harness reports failure
-through its exit status and does not print individual test names.
+through its exit status. The session runner also checks and prints the
+required test names on both targets.
 
 On Linux, `just check`, `just test-native` and `just build` also lint, test
 and build `local-git` alone and together with `client-codec`.
@@ -368,9 +372,62 @@ and 64 MiB of IDs, values and four framing bytes per entry.
 | Rust on WASM | Install stable Rust with rustup. Run `rustup target add wasm32-unknown-unknown` and `cargo new --lib catalog_web`. Put the same catalog in that crate. A WASM host will call the compiled library. |
 
 Each path prepares an independent caller project only.
-The in-memory API needs no Session, async runtime, browser storage,
+The direct `Database` API needs no session, async runtime, browser storage,
 Git repository, encryption setup or running server. The catalog example uses
 `serde_json::json!` to construct synthetic documents in Rust.
+
+## Save in memory
+
+Use one owner for edits and share immutable views with readers. With the
+default features, `Session::memory(schema, rows, limits)` validates the same
+inputs as `Database::memory_with_limits`. Both `view()` and `saved()` start
+with those rows. Protection stays `MemoryOnly` even after confirmation.
+Closing the session loses the save destination. There is no restart recovery.
+
+For example, given a batch of edits and a later batch that reverses them,
+
+```rust
+use json_vault::{Session, Settlement};
+
+let mut session = Session::memory(schema, rows, limits)?;
+session.apply(session.view().revision(), edits)?;
+let submitted = session.view();
+let id = session.prepare_save(submitted.revision())?.expect("changed rows");
+session.apply(submitted.revision(), inverse)?;
+assert!(!session.status().dirty);
+session.publish_once(id.clone())?;
+assert_eq!(session.resolve(id)?, Settlement::Confirmed);
+assert!(session.status().dirty);
+```
+
+Confirmation makes the submitted rows the new clean `saved()` snapshot.
+The inverse stays in `view()` as unsaved work. Held views keep their original
+revision and dirty keys. With no later edits the two new views share a clean
+revision. Use `session.update_many(query, callback)` with a query from the
+current live view. A stale or foreign query fails before any callback.
+
+If a return is lost, check `status().save` independently of `dirty`.
+
+- With `Prepared(id)`, publish once or call `cancel_save(id)`. With
+  `Pending(id)`, call `resolve(id)` and retry resolution on `Unresolved`.
+  Editing remains available in both phases.
+- With `Finishing(id, outcome)`, retry `resolve(id)` with the same ID after
+  `HandoverIncomplete`. This finishes local installation without publishing
+  again. Edits wait until installation completes.
+- After installation, `Idle` returns. Recover the completed ID from
+  `status().last`. You can repeat `resolve(id)`
+  until another save is prepared. `Unchanged` and `Refused` preserve edits.
+  Foreign or expired IDs return `Binding`. A conflicting operation returns `Busy`.
+
+Each effective batch adds one journal entry. Exceeding 1,024 entries or
+128 MiB of charged data rejects the entire edit with `Core(Error::LimitExceeded)`.
+A clean `prepare_save` returns `None` and keeps inverse entries. While idle,
+`session.discard(session.view().revision())` restores saved rows and clears the
+journal. Confirmation releases only the submitted entries.
+
+Run `just test-session` for the [caller](tests/session.rs) in the root and
+[standalone consumer](tests/session-consumer/Cargo.toml), plus private
+failure tests on native Rust and Node WASM. Both default suites include it.
 
 ## Build a library catalog
 
@@ -772,8 +829,7 @@ in-memory database. Reads from storage travel in the opposite direction.
    and [encrypted](#encrypted-linux-storage-trial) Linux trials verify the
    current snapshot before exposing a clean view. Both use synthetic data.
    The encrypted reader rejects plaintext.
-2. **Planned local recovery.** A Session will
-   coordinate working edits and explicit saves. Optional recovery will keep
+2. **Planned local recovery.** Optional recovery will keep
    a verified base and private journal of concrete edits. Rejected edits
    and no-ops add no entry. A protected edit can still be unsaved.
 3. **Remote storage and synchronization.** A native server SDK and the

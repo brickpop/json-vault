@@ -2,7 +2,6 @@
 use crate::{
     Budget, Database, DbSchema, Document, Edit, Error, Limits, Outcome, Revision, Snapshot, View,
     edit::{Changes, reserve},
-    validation::{MIB, charge},
 };
 use std::sync::{
     Arc, Mutex, RwLock,
@@ -11,15 +10,8 @@ use std::sync::{
 
 mod tests;
 
-const BATCHES: usize = 1024;
-const BYTES: usize = 128 * MIB;
-
-#[derive(Clone, PartialEq)]
-pub(super) enum Delta {
-    Put(String, Document),
-    Delete(String, String),
-}
-
+pub(super) use crate::journal::Delta;
+use crate::journal::{BATCHES, Batch, entry};
 #[derive(PartialEq)]
 struct Base {
     schema: DbSchema,
@@ -28,40 +20,11 @@ struct Base {
 }
 
 #[derive(Clone, PartialEq)]
-struct Batch {
-    sequence: u64,
-    ops: Vec<Delta>,
-}
-
-#[derive(Clone, PartialEq)]
 pub(super) struct Image {
     base: Arc<Base>,
     batches: Arc<Vec<Arc<Batch>>>,
     count: usize,
     total: usize,
-}
-
-fn entry(name: &str, id: &str, row: Option<&Arc<crate::Row>>) -> Delta {
-    match row {
-        Some(row) => Delta::Put(name.into(), row.document.clone()),
-        None => Delta::Delete(name.into(), id.into()),
-    }
-}
-
-// Validated changes have bounded names, IDs and complete document costs.
-// Both paths check the framing against freshly prepared rows.
-fn charged(mut total: usize, changes: &Changes) -> Result<usize, Error> {
-    charge(&mut total, 16, BYTES)?;
-    for ((name, id), row) in changes {
-        charge(&mut total, 9, BYTES)?;
-        charge(&mut total, name.len(), BYTES)?;
-        charge(
-            &mut total,
-            row.as_ref().map_or(id.len(), |r| r.cost.encoded),
-            BYTES,
-        )?;
-    }
-    Ok(total)
 }
 
 impl Image {
@@ -73,24 +36,15 @@ impl Image {
     }
 
     fn append(&self, changes: &Changes) -> Result<Self, Error> {
-        let mut count = self.count;
-        charge(&mut count, 1, BATCHES)?;
-        let total = charged(self.total, changes)?;
+        let batch = Batch::prepare(self.count, self.total, changes)?;
+        let count = self.count + 1;
+        let total = self.total + batch.bytes;
         let mut batches = Vec::new();
         batches
             .try_reserve_exact(count)
             .map_err(|_| Error::LimitExceeded)?;
         batches.extend(self.batches.iter().cloned());
-        let mut ops = Vec::new();
-        ops.try_reserve_exact(changes.len())
-            .map_err(|_| Error::LimitExceeded)?;
-        for ((name, id), row) in changes {
-            ops.push(entry(name, id, row.as_ref()));
-        }
-        batches.push(Arc::new(Batch {
-            sequence: count as u64,
-            ops,
-        }));
+        batches.push(Arc::new(batch));
         Ok(Self {
             base: self.base.clone(),
             batches: Arc::new(batches),
@@ -240,40 +194,8 @@ impl Draft {
             .collect();
         let db = Database::memory_with_limits(schema, rows, limits)?;
         let base = &db.0.base;
-        let mut state = base.clone();
-        let mut total = 0;
-        for (index, batch) in image.batches.iter().enumerate() {
-            if batch.sequence != index as u64 + 1 || batch.ops.is_empty() {
-                return Err(Error::Document);
-            }
-            let edits = batch.ops.iter().map(|op| {
-                Ok(match op {
-                    Delta::Put(name, doc) => Edit::put(name, doc.clone()),
-                    Delta::Delete(name, id) => Edit::delete(name, id),
-                })
-            });
-            let (changes, budget) = state.prepare(edits, None)?;
-            // The sorted map derives put IDs from the trusted primary key.
-            // Every operation must change exactly its corresponding entry.
-            if changes.len() != batch.ops.len() {
-                return Err(Error::Document);
-            }
-            for (op, ((name, id), row)) in batch.ops.iter().zip(&changes) {
-                let matches = match (op, row) {
-                    (Delta::Put(n, doc), Some(r)) => n == name && doc == &r.document,
-                    (Delta::Delete(n, key), None) => n == name && key == id,
-                    _ => false,
-                };
-                if !matches {
-                    return Err(Error::Document);
-                }
-            }
-            state = state.stage(base, &changes, budget)?;
-            total = charged(total, &changes)?;
-        }
-        if total != image.total {
-            return Err(Error::Document);
-        }
+        let state =
+            crate::journal::replay(base, image.batches.iter().map(Arc::as_ref), image.total)?;
         Ok(Self::new(base.clone(), state, image.clone()))
     }
 }

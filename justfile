@@ -24,6 +24,8 @@ build:
 [group('project')]
 check:
     cargo fmt --all --check
+    cargo fmt --manifest-path tests/session-consumer/Cargo.toml --check
+    cargo clippy --locked --manifest-path tests/session-consumer/Cargo.toml --all-targets -- -D warnings
     cargo fmt --manifest-path tests/store-consumer/Cargo.toml --check
     if [ "{{os()}}" = linux ]; then cargo clippy --locked -p json-vault-local-git -p json-vault-snapshot --features store --all-targets -- -D warnings; fi
     if [ "{{os()}}" = linux ]; then cargo clippy --locked --manifest-path tests/store-consumer/Cargo.toml --all-targets -- -D warnings; fi
@@ -42,6 +44,7 @@ check:
 # Run unit and caller tests on the host
 [group('test')]
 test-native:
+    just _session native
     if [ "{{os()}}" = linux ]; then just test-desktop; fi
     just test-client-native
     just _suite tests::bounded_parts -p json-vault-storage --lib
@@ -143,8 +146,39 @@ _suite names +args:
 # Run the same tests in Node’s WebAssembly engine
 [group('test')]
 test-wasm:
+    just _session wasm
     just test-client-wasm
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node scripts/run-tests.mjs" cargo test --locked -p json-vault --target wasm32-unknown-unknown --tests
+
+# Verify memory saves and the standalone caller on native and Node WASM
+[group('test')]
+test-session: (_session "native") (_session "wasm")
+
+_session platform:
+    #!/bin/sh
+    set -eu
+    suite() {
+        names=$1
+        shift
+        if [ "{{platform}}" = wasm ]; then
+            runner=scripts/run-tests.mjs
+            if [ "$1" = --manifest-path ]; then runner=../../scripts/run-tests.mjs; fi
+            markers=$(printf '%s' "$names" | tr ' ' ',')
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node $runner --session $markers" cargo test --locked --release --target wasm32-unknown-unknown "$@"
+        else
+            output=$(cargo test --locked --release "$@" -- --show-output --color never) || { printf '%s\n' "$output"; exit 1; }
+            for path in $names; do
+                name=${path#*::}
+                test "$(printf '%s\n' "$output" | grep -Fxc "completed $path")" = 1
+                test "$(printf '%s\n' "$output" | grep -Fxc "test $name ... ok")" = 1
+                echo "test $path ... ok"
+            done
+        fi
+    }
+    suite session::memory_session -p json-vault --test session
+    suite session::memory_session --manifest-path tests/session-consumer/Cargo.toml --test session
+    p=json_vault::session::tests
+    suite "$p::recover_terminal $p::lost_handles $p::suffix_limits $p::filtered_batch" -p json-vault --lib
 
 # Run both test suites
 [group('test')]

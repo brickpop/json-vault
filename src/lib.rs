@@ -13,6 +13,9 @@ mod client;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
+mod journal;
+mod session;
+pub use session::*;
 mod limits;
 #[cfg(any(
     test,

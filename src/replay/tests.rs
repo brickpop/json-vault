@@ -207,16 +207,18 @@ fn reject_invalid_prefixes_and_metadata() -> Result<(), Error> {
         let batch = last(&mut bad);
         match damage {
             0 => batch.sequence += 1,
-            1 => batch.ops.clear(),
-            2 => batch.ops[0] = Delta::Delete("m".into(), "9".into()),
-            3 => batch.ops[0] = Delta::Put("m".into(), doc("0", "y")),
-            4 => batch.ops.push(batch.ops[0].clone()),
-            5 => Arc::make_mut(&mut Arc::make_mut(&mut bad.batches)[0])
-                .ops
+            1 => Arc::make_mut(&mut batch.ops).clear(),
+            2 => Arc::make_mut(&mut batch.ops)[0] = Delta::Delete("m".into(), "9".into()),
+            3 => Arc::make_mut(&mut batch.ops)[0] = Delta::Put("m".into(), doc("0", "y")),
+            4 => {
+                let ops = Arc::make_mut(&mut batch.ops);
+                ops.push(ops[0].clone())
+            }
+            5 => Arc::make_mut(&mut Arc::make_mut(&mut Arc::make_mut(&mut bad.batches)[0]).ops)
                 .reverse(),
             6 => bad.count += 1,
             7 => bad.total += 1,
-            _ => batch.ops[0] = Delta::Put("m".into(), json!({"note":"x"})),
+            _ => Arc::make_mut(&mut batch.ops)[0] = Delta::Put("m".into(), json!({"note":"x"})),
         }
         let retained = bad.clone();
         assert!(rebuild(&bad).is_err());
@@ -254,7 +256,7 @@ fn multibyte_mixed_batch_and_dangling_tail() -> Result<(), Error> {
     );
     apply(&d, vec![Edit::put("é", json!({"key":"另","ref":"新"}))])?;
     let mut image = d.freeze();
-    let Delta::Put(_, doc) = &mut last(&mut image).ops[0] else {
+    let Delta::Put(_, doc) = &mut Arc::make_mut(&mut last(&mut image).ops)[0] else {
         unreachable!()
     };
     doc["ref"] = json!("旧");
@@ -340,7 +342,7 @@ fn exact_byte_ceiling() -> Result<(), Error> {
         0
     );
     assert_same(&d, &at_limit, &full);
-    last(&mut full).ops[0] = Delta::Put("m".into(), doc("0", &over));
+    Arc::make_mut(&mut last(&mut full).ops)[0] = Delta::Put("m".into(), doc("0", &over));
     full.total += 1;
     assert!(matches!(rebuild(&full), Err(Error::LimitExceeded)));
     Ok(())
@@ -413,7 +415,7 @@ fn invalid_intermediate_link_cannot_be_repaired_by_later_batch() -> Result<(), E
     }
     let mut image = d.freeze();
     let first = Arc::make_mut(&mut Arc::make_mut(&mut image.batches)[0]);
-    let Delta::Put(_, doc) = &mut first.ops[0] else {
+    let Delta::Put(_, doc) = &mut Arc::make_mut(&mut first.ops)[0] else {
         unreachable!()
     };
     doc["ref"] = json!("b");
