@@ -111,7 +111,8 @@ fn open<'a>(g: &'a LocalGit, v: [u8; 16], head: &EncryptedHead) -> (Database, En
         .unwrap()
 }
 fn resolve(g: &LocalGit, v: [u8; 16], r: &EncryptedReceipt) -> std::result::Result<R, E> {
-    g.resolve_encrypted(
+    let before = hooks::publications();
+    let result = g.resolve_encrypted(
         NAME,
         v,
         password(),
@@ -119,7 +120,9 @@ fn resolve(g: &LocalGit, v: [u8; 16], r: &EncryptedReceipt) -> std::result::Resu
         Limits::default(),
         r,
         Publisher::Stopped,
-    )
+    );
+    assert_eq!(hooks::publications(), before);
+    result
 }
 mod exits;
 mod inspection;

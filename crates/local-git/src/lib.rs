@@ -24,7 +24,7 @@ impl std::fmt::Debug for LocalGit {
 }
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl LocalGit {
-    /// Probe the writable private parent. Subsequent reads never write.
+    /// Pin the private parent without writing or acquiring a writer lock.
     pub fn qualify(parent: &Path, name: &str, profile: Profile) -> Result<Self, ReadError> {
         engine::basename(name).map_err(engine::read_error)?;
         Ok(Self {

@@ -30,7 +30,9 @@ check:
     if [ "{{os()}}" = linux ]; then cargo clippy --locked -p json-vault-local-git -p json-vault-snapshot --features store --all-targets -- -D warnings; fi
     if [ "{{os()}}" = linux ]; then cargo clippy --locked --manifest-path tests/store-consumer/Cargo.toml --all-targets -- -D warnings; fi
     cargo fmt --manifest-path tests/desktop/Cargo.toml --check
-    if [ "{{os()}}" = linux ]; then cargo clippy --locked --manifest-path tests/desktop/Cargo.toml --all-targets -- -D warnings; fi
+    cargo fmt --manifest-path tests/desktop/reader/Cargo.toml --check
+    cargo clippy --locked --manifest-path tests/desktop/Cargo.toml --all-targets -- -D warnings
+    cargo clippy --locked --manifest-path tests/desktop/reader/Cargo.toml --all-targets -- -D warnings
     cargo clippy --locked -p json-vault-storage -p json-vault-local-git --all-targets -- -D warnings
     cargo clippy --locked -p json-vault-local-git --target wasm32-unknown-unknown --all-targets -- -D warnings
     if [ "{{os()}}" = linux ]; then cargo clippy --locked -p json-vault-git-engine --all-targets -- -D warnings; fi
@@ -45,14 +47,14 @@ check:
 [group('test')]
 test-native:
     just _session native
-    if [ "{{os()}}" = linux ]; then just test-desktop; fi
+    just test-desktop
     just test-client-native
     just _suite tests::bounded_parts -p json-vault-storage --lib
     just _suite tests::rejects_bad_declarations -p json-vault --tests
     cargo test --locked -p json-vault --doc
     if [ "{{os()}}" = linux ]; then cargo test --locked -p json-vault --features client-codec --doc store::; fi
-    if [ "{{os()}}" = linux ]; then just _suite "tests::lock_excludes_other_descriptions_and_processes tests::wrong_tree_membership files::probe_rejects_replaced_file_before_writing hooks::unwind_restores_probes" -p json-vault-git-engine --lib; fi
-    if [ "{{os()}}" = linux ]; then just _suite "persistence::local_git::tests::publication::depth_does_not_change_open_or_save_work persistence::local_git::tests::publication::recovery_never_confirms_a_failed_barrier" -p json-vault --features local-git --lib; fi
+    if [ "{{os()}}" = linux ]; then just _suite "tests::lock_excludes_other_descriptions_and_processes tests::wrong_tree_membership tests::private_creation_and_acl_mask tests::reserved_names tests::preserves_occupied_leaves files::release_while_a_child_still_holds_the_description hooks::unwind_restores_probes" -p json-vault-git-engine --lib; fi
+    if [ "{{os()}}" = linux ]; then just _suite "persistence::local_git::tests::publication::switch_excludes_writers_and_resolution_until_release persistence::local_git::tests::publication::worker_exit_on_each_side_of_each_switch persistence::local_git::tests::publication::every_publication_barrier_preserves_a_complete_snapshot persistence::local_git::tests::publication::linux_names_round_trip persistence::local_git::tests::publication::depth_does_not_change_open_or_save_work persistence::local_git::tests::publication::recovery_never_confirms_a_failed_barrier" -p json-vault --features local-git --lib; fi
     if [ "{{os()}}" = linux ]; then just _git-tests all; fi
     if [ "{{os()}}" = linux ]; then just test-store-consumer && just test-store && just _git-tests all encrypted; fi
     if [ "{{os()}}" = linux ]; then just test-locked; fi
@@ -86,48 +88,25 @@ test-store:
     cases="$cases store::controls::registration::git_registration store::controls::registration::snapshot_registration"
     cases="$cases store::controls::retained_submission store::controls::physical_git_damage store::controls::exclusion_git store::controls::exclusion_snapshot"
     cases="$cases store::controls::git_candidate_binding store::controls::actual_current_git store::controls::actual_current_snapshot store::controls::snapshot_candidate_binding store::tests::same_scope_cannot_redirect_an_attempt store::tests::failed_replacement_keeps_the_pinned_submission store::tests::pin_precedes_approval store::tests::independent_scope_target_and_operation store::tests::exact_target_does_not_replace_final_verification"
-    just _suite "$cases $flow::git $flow::snapshot $flow::extra_author_fails_membership $faults::git_interruptions $faults::snapshot_interruptions $faults::snapshot_substitution proof::tests::actual_write_must_match_submission proof::tests::retained_evidence_is_independent persistence::local_git::tests::encrypted::depth::only_current_and_candidate_objects_are_read_or_synced persistence::local_git::tests::encrypted::exposure::observe_before_rename_and_inspect_remnants" -p json-vault --release --features local-git,client-codec --lib
+    just _suite "$cases $flow::git $flow::snapshot $flow::extra_author_fails_membership $faults::git_interruptions $faults::snapshot_interruptions $faults::snapshot_substitution proof::tests::actual_write_must_match_submission proof::tests::retained_evidence_is_independent persistence::local_git::tests::encrypted::barriers::exact_evidence_survives_every_recovery_barrier_failure persistence::local_git::tests::encrypted::barriers::refusal_or_unknown_at_each_publication_barrier persistence::local_git::tests::encrypted::exits::exit_immediately_before_and_after_each_switch persistence::local_git::tests::encrypted::depth::only_current_and_candidate_objects_are_read_or_synced persistence::local_git::tests::encrypted::exposure::observe_before_rename_and_inspect_remnants" -p json-vault --release --features local-git,client-codec --lib
 
-# Run the standalone desktop consumer on synthetic Linux storage
-[linux]
+# Run the standalone writer and reader on synthetic desktop storage
 [group('test')]
-test-desktop: (_desktop "round_trip")
-
-[positional-arguments]
-_desktop mode:
-    #!/bin/sh
-    set -eu
-    umask 077
-    scratch=$(mktemp -d /tmp/json-vault.XXXXXXXXXX)
-    trap 'rm -r -- "$scratch"' EXIT
-    mkdir -m 700 "$scratch/parent"
-    mode=$1
-    set -- "$scratch/parent"
-    metadata() { stat -c '%d %i %a %u %g %s %h %y %z' "$scratch/parent"; }
-    if [ "$mode" = unsupported ]; then
-        before=$(metadata)
-        set -- --unsupported "$@"
-    fi
-    cargo run --release --locked --manifest-path tests/desktop/Cargo.toml -- "$@" > "$scratch/output"
-    if [ "$mode" = unsupported ]; then
-        after=$(metadata)
-        [ "$before" = "$after" ] || { echo "Refusal changed parent metadata" >&2; exit 1; }
-        rmdir "$scratch/parent"
-    fi
-    printf 'desktop_%s\n' "$mode" | cmp - "$scratch/output"
-    cat "$scratch/output"
+test-desktop:
+    {{if os() == "windows" { "python" } else { "python3" } }} -B scripts/test-desktop.py
 
 # Type-check both desktop imports and the plaintext feature for an installed target
 [group('project')]
 check-desktop target:
     cargo check --locked -p json-vault --features local-git --target {{quote(target)}}
     cargo check --locked --manifest-path tests/desktop/Cargo.toml --target {{quote(target)}}
+    cargo check --locked --manifest-path tests/desktop/reader/Cargo.toml --target {{quote(target)}}
 
-# Verify opaque snapshot reads for both profiles on qualified Linux
+# Verify opaque snapshot reads for both profiles on Linux
 [linux]
 [group('test')]
 test-locked:
-    just _suite "tests::poll tests::identical_replacement_before_and_after_second_pin" -p json-vault-local-git --lib
+    just _suite "tests::poll tests::no_writer_operations tests::ref_change_before_and_after_second_pin tests::identical_replacement_before_and_after_second_pin" -p json-vault-local-git --lib
     just _suite "read_locked_plain read_locked_encrypted" -p json-vault-local-git --test locked
 
 [positional-arguments]
@@ -209,8 +188,13 @@ _git-tests scope profile="plain":
     fi
     if [ "{{scope}}" = smoke ]; then set -- "$@" --exact "$name"; fi
     required=$name
-    if [ "{{profile}}" = encrypted ] && [ "{{scope}}" = all ]; then
-        required="$required inspect_restore_encrypted"
+    if [ "{{scope}}" = all ]; then
+        if [ "{{profile}}" = encrypted ]; then
+            required="$required inspect_restore_encrypted encrypted_publishers_from_one_head"
+            required="$required supervisor::only_authorize_allows_dispatch verify_competing_head_before_reporting_conflict"
+        else
+            required="$required competing_editor_keeps_its_draft only_a_reaped_publisher_can_be_declared_stopped"
+        fi
     fi
     list=$("$@" --list)
     for case_name in $required; do printf '%s\n' "$list" | grep -Fx "$case_name: test"; done

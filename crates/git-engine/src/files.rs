@@ -9,10 +9,36 @@ use std::{
 pub(super) const HEAD: &[u8] = b"ref: refs/heads/vault\n";
 pub const CONFIG: &[u8] =
     b"[core]\nrepositoryformatversion = 1\nbare = true\n[extensions]\nobjectformat = sha256\n";
+#[cfg(any(windows, test))]
+fn reserved_device(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
 pub fn basename(name: &str) -> Result<()> {
+    #[cfg(windows)]
+    if name.contains(['\\', ':']) || name.ends_with([' ', '.']) || reserved_device(name) {
+        return Err(InvalidInput);
+    }
     if matches!(name, "" | "." | "..")
         || name.len() > 128
         || name.contains(['/', '\0'])
+        || name.eq_ignore_ascii_case(".vault-lock")
         || name
             .as_bytes()
             .get(..13)
@@ -23,7 +49,7 @@ pub fn basename(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Dir(pub(super) File);
+pub(super) struct Dir(pub(super) File, pub(super) std::path::PathBuf);
 
 impl Dir {
     fn exact(&self, name: &str, len: usize) -> Result<Vec<u8>> {
@@ -54,51 +80,9 @@ impl Dir {
     }
 }
 pub(super) fn qualify(path: &Path) -> Result<Dir> {
-    let parent = platform::open_parent(path)?;
-    probe(&parent).map_err(|_| UnsupportedStorage)?;
-    Ok(parent)
+    platform::open_parent(path)
 }
 
-fn probe(parent: &Dir) -> Result<()> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|_| Io)?;
-    let name = format!(".vault-stage-{:032x}", u128::from_be_bytes(bytes));
-    let stage = parent.mkdir(&name)?;
-    let lock = stage.lock()?;
-    require(matches!(stage.lock(), Err(Busy)))?;
-    drop(lock);
-    drop(stage.lock()?);
-    let first = stage.mkdir("first")?;
-    let second = stage.mkdir("second")?;
-    for (dir, data) in [(&first, b'a'), (&second, b'b')] {
-        let f = dir.create("ref")?;
-        write_probe(dir, &f, data)?;
-    }
-    first.replace("ref", &second, "ref")?;
-    require(second.exact("ref", 1)? == b"a")?;
-    for dir in [&first, &second] {
-        barrier(&dir.0)?;
-    }
-    require(stage.install("second", &stage, "first") == Err(Exists))?;
-    stage.install("second", &stage, "moved")?;
-    same(&first.0, &stage.dir("first")?.0)?;
-    same(&second.0, &stage.dir("moved")?.0)?;
-    barrier(&stage.0)?;
-    same(&stage.0, &parent.dir(&name)?.0)?;
-    second.remove("ref", false)?;
-    for dir in ["first", "moved"] {
-        stage.remove(dir, true)?;
-    }
-    parent.remove(&name, true)?;
-    barrier(&parent.0)
-}
-
-fn write_probe(dir: &Dir, mut file: &File, data: u8) -> Result<()> {
-    same(file, &dir.file("ref")?)?;
-    file.write_all(&[data]).map_err(|_| Io)?;
-    barrier(file)?;
-    same(file, &dir.file("ref")?)
-}
 impl Dir {
     pub(super) fn put(&self, name: &str, bytes: &[u8]) -> Result<File> {
         let mut f = self.create(name)?;
@@ -173,15 +157,10 @@ fn release_while_a_child_still_holds_the_description() {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
 #[test]
-fn probe_rejects_replaced_file_before_writing() {
-    let scratch = crate::tests::Scratch::new();
-    let parent = qualify(&scratch.0).unwrap();
-    let original = parent.create("ref").unwrap();
-    parent.install("ref", &parent, "old").unwrap();
-    let replacement = parent.create("ref").unwrap();
-    assert_eq!(write_probe(&parent, &original, b'a'), Err(Damaged));
-    assert_eq!(original.metadata().unwrap().len(), 0);
-    assert_eq!(replacement.metadata().unwrap().len(), 0);
+fn windows_devices() {
+    for name in ["NUL.git", "COM1", "lpt2.log", "AUX"] {
+        assert!(reserved_device(name));
+    }
+    assert!(!reserved_device("null.git"));
 }

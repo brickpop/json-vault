@@ -555,6 +555,7 @@ dependencies = [
  "json-vault-storage",
  "rustix",
  "sha2 0.10.9",
+ "windows-sys",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-//! Blocking local Git trial for synthetic data on qualified Linux overlayfs.
+//! Blocking local Git operations for a stable, private desktop directory.
 //! Hashes check consistency. Compare an independently retained head before using data.
 #[cfg(feature = "client-codec")]
 mod encrypted;
@@ -51,7 +51,7 @@ pub struct LocalGit {
 }
 
 impl LocalGit {
-    /// Probe a stable absolute directory using a disposable private sibling.
+    /// Pin a stable absolute directory without creating any files.
     pub fn qualify(parent: &Path) -> Result<Self> {
         Ok(Self {
             parent: engine::Parent::qualify(parent)?,

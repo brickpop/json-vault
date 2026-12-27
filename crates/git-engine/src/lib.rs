@@ -5,8 +5,6 @@ pub mod graph;
 #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
 pub mod hooks;
 mod loose;
-#[cfg_attr(target_os = "linux", path = "linux.rs")]
-#[cfg_attr(not(target_os = "linux"), path = "unsupported.rs")]
 mod platform;
 mod read;
 pub use read::error as read_error;
@@ -59,9 +57,11 @@ impl Parent {
     pub fn load(&self, name: &str) -> Result<(ObjectId, graph::Graph)> {
         basename(name)?;
         self.0.check()?;
-        let (objects, id) = self.0.dir(name)?.layout()?;
+        let root = self.0.dir(name)?;
+        let (objects, id) = root.layout()?;
         #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
         hooks::pinned();
+        root.check()?;
         Ok((id, graph::load(objects, id)?))
     }
     #[cfg(feature = "test-hooks")]

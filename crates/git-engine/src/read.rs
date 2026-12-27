@@ -35,8 +35,6 @@ impl Parent {
         let (objects, id) = root.layout().map_err(error)?;
         #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
         hooks::pinned();
-        let mut store = loose::Store::new(objects);
-        let meta = graph::load_commit(&mut store, id).map_err(error)?;
         let pin = Pin {
             parent: &self.0,
             name,
@@ -45,6 +43,9 @@ impl Parent {
             profile,
             vault,
         };
+        pin.reopen().map_err(error)?;
+        let mut store = loose::Store::new(objects);
+        let meta = graph::load_commit(&mut store, id).map_err(error)?;
         pin.check(&meta)?;
         Ok(pin)
     }
@@ -82,6 +83,7 @@ impl Selection for Pin<'_> {
         if id != self.id {
             return Err(ReadError::Conflict);
         }
+        self.reopen().map_err(error)?;
         let graph = graph::load(objects, id).map_err(error)?;
         self.check(&graph.meta)?;
         let snapshot = Snapshot::from_parts(

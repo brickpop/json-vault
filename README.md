@@ -31,39 +31,41 @@ required test names on both targets.
 
 On Linux, `just check`, `just test-native` and `just build` also lint, test
 and build `local-git` alone and together with `client-codec`.
-The Linux tests require GNU `timeout` from coreutils, overlayfs,
-openat2, directory sync, advisory locks and a writable private scratch
+The Linux tests require GNU `timeout` from coreutils, POSIX ACL support,
+directory sync, advisory locks and a writable private scratch
 directory under the system temporary directory. They fail on unsupported hosts.
 Default builds on both targets use only the in-memory SDK dependencies.
 The root `local-git` feature exposes the same client API on Linux, macOS
-and Windows. Both the client and the read adapter refuse qualification
-with `UnsupportedStorage` on macOS and Windows before accessing the parent.
-APFS and NTFS remain disabled. Other targets, including WASM, omit the
-Git engine and the root storage API.
+and Windows. Other targets, including WASM, omit the Git engine and the
+root storage API.
 
-Run `just test-desktop` on qualified Linux for the standalone Rust caller
-in `tests/desktop`. It uses both imports against disposable synthetic data.
-Linux `just test` includes it. With the relevant Rust targets installed,
+Run `just test-desktop` with Python 3 (`python` on Windows, `python3`
+elsewhere). Keep the private local scratch directory stable through cleanup.
+The standalone Rust
+caller saves both profiles, exits and reopens them in fresh processes.
+Failed runs can leave a private `desktop-` directory under the temporary root.
+A separate reader checks ordered bytes without the client or codec.
+`just test` includes this gate. With the relevant Rust targets installed,
 use `just check-desktop aarch64-apple-darwin` and
-`just check-desktop x86_64-pc-windows-msvc` to check the plaintext client
-and the combined caller. Cross-checks establish compilation only.
+`just check-desktop x86_64-pc-windows-msvc` to check compilation.
+Native macOS and Windows operation remains unverified. In particular,
+a host that refuses directory sync cannot confirm a save.
 
 The workspace uses the root package by default. Linux tests also compile
 the shared Git engine with test probes. Ordinary builds omit the probes.
 
 ### Read snapshots without unlocking
 
-For synthetic data on qualified Linux, add only `json-vault-local-git`
+For synthetic desktop data, add only `json-vault-local-git`
 as a path dependency from `crates/local-git`. It re-exports the shared
 storage contract. Neither the adapter nor its private Git engine needs a
-database schema, codec or password. Other platforms return
+database schema, codec or password. Non-desktop targets return
 `ReadError::UnsupportedStorage` at qualification.
 
 Configure one private parent and one repository basename with
 `LocalGit::qualify(parent, name, profile)`. Choose `Profile::Plain1` or
-`Profile::Encrypted2` from trusted configuration. Qualification writes
-disposable probes and needs a writable parent. Subsequent reads are
-blocking and read-only. Keep the destination and vault ID together.
+`Profile::Encrypted2` from trusted configuration. Qualification and reads are
+blocking and read-only. They never acquire or provision a writer lock. Keep the destination and vault ID together.
 Get the ID from a confirmed plaintext `Head::vault_id()` or encrypted
 `EncryptedHead::vault_id()`. Provision the mapping separately for copies.
 
@@ -139,7 +141,7 @@ runtime copies may remain in memory.
 
 ### Save through either store on Linux
 
-Run `just test-store-consumer` on qualified Linux. The [standalone
+Run `just test-store-consumer` on Linux. The [standalone
 application](tests/store-consumer/Cargo.toml) uses ordinary dependencies.
 Enable `client-codec` on `json-vault` for `json_vault::store`. Choose one
 destination at setup and pass it to the [same caller](tests/store-consumer/tests/journey.rs).
@@ -187,13 +189,13 @@ source and outstanding edits before adoption. Keep the original and any
 drafts. The trial provides no transfer command. Existing Git repositories
 need no migration.
 
-### Plaintext Linux storage trial
+### Plaintext desktop storage trial
 
 Use disposable **synthetic plaintext only**. History and abandoned objects
 can retain deleted records indefinitely. Disk use can grow without bound.
 There is no encryption, rollback protection or production durability guarantee.
 
-On Linux ARM64 with local overlayfs and a SHA-256 capable Git on
+On Linux with a SHA-256 capable Git on
 `PATH`, run `just smoke`. A supervisor creates a private directory,
 then separate processes create a repository, save an edit and reopen it.
 The test checks the generated files with Git. The adapter never runs Git.
@@ -202,8 +204,20 @@ Child tests listed as ignored run explicitly under their supervisors.
 
 Enable `local-git` to use `json_vault::local_git`. Run these blocking calls
 off the UI thread. Give `LocalGit::qualify` an absolute path to a stable,
-trusted directory (0700). It pins the parent and probes storage using fresh
-scratch space. Only cooperating, forward-only writers may change this
+trusted private directory. Qualification opens the parent without writing.
+Use owner-only directories (0700) and files (0600) on Unix. Linux accepts
+masked ACL entries that grant no effective outside access. On Windows,
+supply a private parent. New entries use a protected process-user ACL.
+Writers lock the parent on Unix. On Windows they exclusively create or
+reuse a permanent sibling `.vault-lock` on first write. Never remove it.
+
+The saved snapshot uses `refs/heads/vault`. Saving needs no edit journal.
+Unsaved edits remain in memory. A competing writer can return `Busy`,
+and publishing from a stale head fails with `Conflict`. Reopen to inspect
+the winner. If an outcome is unknown, keep the same receipt and retry
+only resolution. A readable snapshot alone cannot confirm a failed sync.
+
+Only cooperating, forward-only writers may change this
 namespace. Never move or replace paths, run Git maintenance or use remote
 storage. Only the trial's bare SHA-256 layout is supported. A failed operation
 can leave private `.vault-stage-` siblings or files under `jv-tmp`.
@@ -212,8 +226,9 @@ Prepare one plan using the appropriate path.
 
 - **New repository.** Create a database in memory and call
    `git.prepare_plain_create("library.git", &db.view())`. Use a UTF-8
-   basename of 1–128 bytes. The prefix `.vault-stage-` is reserved
-   regardless of ASCII case.
+   basename of 1–128 bytes. The name `.vault-lock` and prefix `.vault-stage-` are reserved
+   regardless of ASCII case. Avoid Windows device names, trailing dots or
+   spaces, colons and backslashes for cross-platform use.
 - **Existing repository.** Call `git.open_plain("library.git", schema, limits)`. This
    verifies the current snapshot without reading history and returns a clean
    database and opaque head. Compare that head with independent evidence
@@ -251,10 +266,10 @@ Timeouts and lock acquisition cannot prove termination.
   missing evidence, keep the receipt and later edits for inspection. A later
   head may follow a successful attempt. Never retry blindly.
 
-### Encrypted Linux storage trial
+### Encrypted desktop storage trial
 
-Enable both `local-git` and `client-codec` on the same qualified Linux
-storage. Run `just smoke-encrypted` for the supervised process journey in
+Enable both `local-git` and `client-codec` on the same private desktop
+storage. On Linux run `just smoke-encrypted` for the supervised process journey in
 [tests/encrypted_git.rs](tests/encrypted_git.rs). The default Linux tests
 include that journey, publication faults and recovery. Use **disposable
 synthetic data only**. Never put passwords in arguments, environment,
@@ -825,8 +840,8 @@ in-memory database. Reads from storage travel in the opposite direction.
                         Local Git      Other
 ```
 
-1. **Local Git trials.** The [plaintext](#plaintext-linux-storage-trial)
-   and [encrypted](#encrypted-linux-storage-trial) Linux trials verify the
+1. **Local Git trials.** The [plaintext](#plaintext-desktop-storage-trial)
+   and [encrypted](#encrypted-desktop-storage-trial) desktop trials verify the
    current snapshot before exposing a clean view. Both use synthetic data.
    The encrypted reader rejects plaintext.
 2. **Planned local recovery.** Optional recovery will keep

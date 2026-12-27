@@ -10,6 +10,9 @@ struct State {
     file_syncs: Vec<u64>,
     fail: usize,
     writes: usize,
+    entries: usize,
+    mutations: usize,
+    publications: usize,
     checkpoint: Option<Box<dyn Fn(Step) -> bool>>,
     observer: Option<fn(&str, &[u8])>,
     pin: Option<Action>,
@@ -47,6 +50,25 @@ pub fn inject(n: usize) {
         s.file_syncs.clear();
         s.fail = n;
     })
+}
+pub(crate) fn enumerate() {
+    with(|s| s.entries += 1)
+}
+pub fn entries() -> usize {
+    with(|s| std::mem::take(&mut s.entries))
+}
+pub(crate) fn mutation() {
+    with(|s| s.mutations += 1)
+}
+pub fn mutations() -> usize {
+    with(|s| s.mutations)
+}
+pub(crate) fn publishing() {
+    with(|s| s.publications += 1)
+}
+/// Same-thread BytePlan::install entries after lock acquisition.
+pub fn publications() -> usize {
+    with(|s| s.publications)
 }
 pub fn writes() -> usize {
     with(|s| s.writes)

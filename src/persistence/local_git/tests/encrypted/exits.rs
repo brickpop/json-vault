@@ -153,7 +153,9 @@ fn exit_immediately_before_and_after_each_switch() {
             let prior = save.then(|| {
                 let p = create(&g);
                 let pair = (p.vault_id(), p.receipt());
+                let before = hooks::publications();
                 assert_eq!(p.publish().unwrap(), pair.1.target());
+                assert_eq!(hooks::publications(), before + 1);
                 pair
             });
             let mut op = [0; 16];
@@ -202,6 +204,7 @@ fn exit_immediately_before_and_after_each_switch() {
             .unwrap();
             socket.write_all(&frame(2, op, &r)).unwrap();
             expect(&mut socket, &frame(3, op, &r));
+            let before = hooks::publications();
             assert_eq!(
                 g.resolve_encrypted(
                     NAME,
@@ -214,6 +217,7 @@ fn exit_immediately_before_and_after_each_switch() {
                 ),
                 Ok(R::Unresolved)
             );
+            assert_eq!(hooks::publications(), before);
             socket.remaining().expect("authorization deadline");
             let pending = (op, r);
             socket.write_all(&frame(4, pending.0, &pending.1)).unwrap();
@@ -225,6 +229,24 @@ fn exit_immediately_before_and_after_each_switch() {
                     break;
                 }
                 std::thread::sleep(left.min(Duration::from_millis(5)));
+            }
+            if save || after {
+                let fresh = LocalGit::qualify(&s.0).unwrap();
+                let head = if after {
+                    pending.1.target()
+                } else {
+                    prior.as_ref().unwrap().1.target()
+                };
+                let (saved, _) = open(&fresh, v, &head);
+                let items = saved.collection("items").unwrap();
+                assert_eq!(items.get("a").unwrap(), Some(serde_json::json!({"id":"a"})));
+                assert_eq!(
+                    items.get("b").unwrap(),
+                    (save && after).then(|| serde_json::json!({"id":"b"}))
+                );
+                assert!(saved.view().dirty_keys().is_empty());
+            } else {
+                assert!(!s.0.join(NAME).try_exists().unwrap());
             }
             let expected = if after {
                 R::Confirmed(pending.1.target())

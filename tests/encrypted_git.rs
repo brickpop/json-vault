@@ -390,3 +390,60 @@ fn verify_competing_head_before_reporting_conflict() {
     check(&db, DRAFT, true);
     assert_eq!(db.view().revision(), old.revision());
 }
+
+#[test]
+fn encrypted_publishers_from_one_head() {
+    let mut s = Supervisor::new();
+    s.run(Create, Fault::None);
+    let (vault, a) = s.current();
+    let git = LocalGit::qualify(&s.root).unwrap();
+    let (db, base) = git
+        .open_encrypted(
+            REPO,
+            vault,
+            &a.target(),
+            PASSWORD.into(),
+            catalog(),
+            Limits::default(),
+        )
+        .unwrap();
+    change(&db, WAVES);
+    let revision = db.view().revision();
+    let stale = base
+        .prepare_save(revision.clone(), approve)
+        .unwrap()
+        .unwrap();
+    let retained = stale.receipt();
+    retained
+        .check_origin(REPO, vault, &catalog(), Some(&a.target()))
+        .unwrap();
+
+    // A worker prepared from A must report Busy while the supervisor holds
+    // exclusion. Its replacement also prepares from A, then publishes B.
+    s.run(EditBook, Fault::Contention);
+    assert_eq!(s.current(), (vault, a));
+    s.run(EditBook, Fault::None);
+    let (_, b) = s.current();
+    assert_ne!(retained.target(), b.target());
+    let before = inspect::inventory(&s.root);
+    assert!(matches!(
+        stale.publish(),
+        Err(PublishError::Rejected(Error::Storage(GitError::Conflict)))
+    ));
+    assert!(before == inspect::inventory(&s.root));
+    assert_eq!(db.view().revision(), revision);
+    check(&db, WAVES, true);
+    let fresh = LocalGit::qualify(&s.root).unwrap();
+    let (saved, _) = fresh
+        .open_encrypted(
+            REPO,
+            vault,
+            &b.target(),
+            PASSWORD.into(),
+            catalog(),
+            Limits::default(),
+        )
+        .unwrap();
+    check(&saved, TIDES, true);
+    assert!(saved.view().dirty_keys().is_empty());
+}

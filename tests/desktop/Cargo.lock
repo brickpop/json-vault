@@ -246,9 +246,11 @@ dependencies = [
 name = "desktop-caller"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "json-vault",
  "json-vault-local-git",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -559,6 +561,7 @@ dependencies = [
  "gix-object",
  "json-vault-storage",
  "rustix",
+ "windows-sys",
 ]
 
 [[package]]

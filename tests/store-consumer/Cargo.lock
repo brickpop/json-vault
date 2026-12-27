@@ -549,6 +549,7 @@ dependencies = [
  "gix-object",
  "json-vault-storage",
  "rustix",
+ "windows-sys",
 ]
 
 [[package]]

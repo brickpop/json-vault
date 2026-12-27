@@ -22,8 +22,12 @@ fn plan<'a>(git: &'a LocalGit, base: Option<&Head>, view: &View) -> Plan<'a> {
     .unwrap()
 }
 fn resolve(git: &LocalGit, r: &Receipt) -> Resolution {
-    git.resolve_plain(NAME, schema(), Limits::default(), r, Publisher::Stopped)
-        .unwrap()
+    let before = hooks::publications();
+    let result = git
+        .resolve_plain(NAME, schema(), Limits::default(), r, Publisher::Stopped)
+        .unwrap();
+    assert_eq!(hooks::publications(), before);
+    result
 }
 
 #[test]
@@ -180,6 +184,26 @@ fn recovery_never_confirms_a_failed_barrier() {
 }
 
 #[test]
+fn linux_names_round_trip() {
+    let s = Scratch::new();
+    let git = LocalGit::qualify(&s.0).unwrap();
+    for name in ["NUL.git", "library."] {
+        let plan = git.prepare_plain_create(name, &db("a").view()).unwrap();
+        let receipt = plan.receipt();
+        assert_eq!(Receipt::from_bytes(&receipt.to_bytes()).unwrap(), receipt);
+        let head = plan.publish().unwrap();
+        let fresh = LocalGit::qualify(&s.0).unwrap();
+        assert_eq!(
+            fresh
+                .open_plain(name, schema(), Limits::default())
+                .unwrap()
+                .1,
+            head
+        );
+    }
+}
+
+#[test]
 fn depth_does_not_change_open_or_save_work() {
     let _scope = hooks::scope();
     let s = Scratch::new();
@@ -189,7 +213,18 @@ fn depth_does_not_change_open_or_save_work() {
     let genesis = path(&root, &head.commit.to_string());
     let inode = |p: PathBuf| fs::metadata(p).unwrap().ino();
     let mut baseline = None;
+    let mut save_entries = None;
     for depth in 1..=64 {
+        if depth == 2 {
+            let current = path(&root, &head.commit.to_string());
+            let bucket = current.parent().unwrap();
+            for n in 0..64 {
+                fs::write(bucket.join(format!("{n:062x}")), b"unrelated").unwrap();
+                fs::create_dir(s.0.join(format!(".vault-stage-{n:032x}"))).unwrap();
+                fs::write(root.join("jv-tmp").join(format!("{n:032x}")), b"old").unwrap();
+            }
+        }
+        hooks::entries();
         if depth == 64 {
             fs::remove_file(&genesis).unwrap();
         }
@@ -197,6 +232,7 @@ fn depth_does_not_change_open_or_save_work() {
         inject(0);
         let (db, current) = open(&git).unwrap();
         assert_eq!(current, head);
+        assert_eq!(hooks::entries(), 8);
         let reads = requests();
         assert_eq!(reads.len(), 4);
         assert_eq!(reads[0], head.commit);
@@ -204,6 +240,8 @@ fn depth_does_not_change_open_or_save_work() {
         let p = git.prepare_plain_save(&current, &db.view()).unwrap();
         let old_ref = inode(root.join("refs/heads/vault"));
         let next = p.publish().unwrap();
+        let entries = hooks::entries();
+        assert_eq!(entries, *save_entries.get_or_insert(entries));
         let work = requests();
         assert_eq!(&work[..4], reads);
         assert_eq!(&work[4..7], [reads[3], reads[2], reads[1]]);
@@ -324,6 +362,7 @@ fn interrupted(git: &LocalGit, s: &Scratch, save: bool, after: bool) -> Receipt 
         if retained.is_none() && s.0.join("ready").exists() {
             let bytes = fs::read(s.0.join("ready")).unwrap();
             let receipt = Receipt::from_bytes(&bytes).unwrap();
+            let before = hooks::publications();
             assert_eq!(
                 git.resolve_plain(
                     NAME,
@@ -334,6 +373,7 @@ fn interrupted(git: &LocalGit, s: &Scratch, save: bool, after: bool) -> Receipt 
                 ),
                 Ok(Resolution::Unresolved)
             );
+            assert_eq!(hooks::publications(), before);
             retained = Some(receipt);
             child.stdin.take().unwrap().write_all(&[1]).unwrap();
         }
@@ -348,7 +388,12 @@ fn worker_exit_on_each_side_of_each_switch() {
         for after in [false, true] {
             let s = Scratch::new();
             let git = LocalGit::qualify(&s.0).unwrap();
-            let base = save.then(|| create(&git));
+            let base = save.then(|| {
+                let before = hooks::publications();
+                let a = create(&git);
+                assert_eq!(hooks::publications(), before + 1);
+                a
+            });
             let receipt = interrupted(&git, &s, save, after);
             let fresh = LocalGit::qualify(&s.0).unwrap();
             let expected = if after {

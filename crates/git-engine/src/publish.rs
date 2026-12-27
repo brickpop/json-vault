@@ -134,8 +134,9 @@ impl Evidence {
 
 fn recheck(parent: &Dir, name: &str, root: &Dir, id: ObjectId) -> Result<()> {
     parent.check()?;
-    files::same(&root.0, &parent.dir(name)?.0)?;
-    require(root.layout()?.1 == id)
+    let named = parent.dir(name)?;
+    files::same(&root.0, &named.0)?;
+    require(named.layout()?.1 == id)
 }
 
 fn initialize(root: &Dir, reference: &[u8]) -> Result<()> {
@@ -294,6 +295,8 @@ impl BytePlan {
         before: Option<impl FnOnce(ObjectId, graph::Graph) -> std::result::Result<(), E>>,
         after: impl FnOnce(Option<(ObjectId, graph::Graph)>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), SwitchError<E>> {
+        #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
+        hooks::publishing();
         use SwitchError::{Rejected, Unknown};
         let parent = &guard.0;
         let reload = before.is_none();

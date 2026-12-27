@@ -357,3 +357,93 @@ fn saves_preserve_the_storage_profile() {
         assert_eq!(before, inventory(&s.0));
     }
 }
+
+#[test]
+fn private_creation_and_acl_mask() {
+    use rustix::fs::{XattrFlags, fgetxattr_query, fsetxattr};
+    use std::os::unix::fs::MetadataExt;
+    // A named user and owning group have full permissions before masking.
+    let acl = |owner: u16, mask: u16| {
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        for (tag, mode, id) in [
+            (1u16, owner, u32::MAX),
+            (2, 7, 12345),
+            (4, 7, u32::MAX),
+            (16, mask, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(mode.to_le_bytes());
+            bytes.extend(id.to_le_bytes());
+        }
+        bytes
+    };
+    let s = Scratch::new();
+    let parent = fs::File::open(&s.0).unwrap();
+    let access = "system.posix_acl_access";
+    let set = |file: &fs::File, key: &str, mask| {
+        fsetxattr(
+            file,
+            key,
+            &acl(
+                if file.metadata().unwrap().is_dir() {
+                    7
+                } else {
+                    6
+                },
+                mask,
+            ),
+            XattrFlags::empty(),
+        )
+        .unwrap()
+    };
+    set(&parent, access, 0);
+    set(&parent, "system.posix_acl_default", 7);
+    let git = Parent::qualify(&s.0).unwrap();
+    let guard = git.lock().unwrap();
+    let dir = guard.0.mkdir("private").unwrap();
+    let file = dir.create("data").unwrap();
+    for (f, mode) in [(&dir.0, 0o700), (&file, 0o600)] {
+        assert_eq!(f.metadata().unwrap().mode() & 0o7777, mode);
+        assert!(fgetxattr_query(f, access).unwrap() > 0);
+    }
+    dir.file("data").unwrap();
+    set(&file, access, 4);
+    assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o640);
+    assert!(matches!(dir.file("data"), Err(UnsupportedStorage)));
+    set(&parent, access, 4);
+    assert!(matches!(Parent::qualify(&s.0), Err(UnsupportedStorage)));
+    assert!(git.0.check().is_err());
+}
+
+#[test]
+fn preserves_occupied_leaves() {
+    let s = Scratch::new();
+    let git = Parent::qualify(&s.0).unwrap();
+    let guard = git.lock().unwrap();
+    let d = &guard.0;
+    let source = d.mkdir("source").unwrap();
+    let dest = d.mkdir("existing").unwrap();
+    assert_eq!(d.install("source", d, "existing"), Err(Exists));
+    files::same(&dest.0, &d.dir("existing").unwrap().0).unwrap();
+    files::same(&source.0, &d.dir("source").unwrap().0).unwrap();
+    symlink("missing", s.0.join("dangling")).unwrap();
+    put(s.0.join("object"), b"preserve");
+    put(s.0.join("new"), b"candidate");
+    for name in ["dangling", "object"] {
+        assert_eq!(d.install("new", d, name), Err(Exists));
+    }
+    assert_eq!(
+        fs::read_link(s.0.join("dangling")).unwrap(),
+        Path::new("missing")
+    );
+    assert_eq!(fs::read(s.0.join("object")).unwrap(), b"preserve");
+    assert_eq!(fs::read(s.0.join("new")).unwrap(), b"candidate");
+}
+
+#[test]
+fn reserved_names() {
+    for name in [".Vault-lock", ".VAULT-STAGE-x", "a/b", ".."] {
+        assert_eq!(basename(name), Err(InvalidInput));
+    }
+}
