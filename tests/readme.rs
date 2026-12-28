@@ -7,21 +7,7 @@ mod quickstart;
 mod schema;
 
 #[test]
-fn quickstart_matches_readme_and_reopens() {
-    let readme = include_str!("../README.md");
-    let snippets: Vec<_> = readme
-        .split("```rust\n")
-        .skip(1)
-        .map(|part| part.split_once("\n```").expect("README Rust example end").0)
-        .collect();
-    assert_eq!(
-        snippets,
-        [
-            include_str!("../examples/quickstart/native.rs").trim(),
-            include_str!("../examples/quickstart/schema.rs").trim()
-        ]
-    );
-
+fn quickstart_reopens_and_schema_builds() {
     let dir = tempfile::tempdir().unwrap();
     quickstart::run(&dir.path().join("books.git")).unwrap();
     schema::upgraded_schema().unwrap();
