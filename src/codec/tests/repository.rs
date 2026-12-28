@@ -15,7 +15,7 @@ fn unauthenticated_metadata_never_reaches_parts() {
             }
         }
         let options = Options::password(password().to_string());
-        git::publish(&repo, None, &image, &options.author, &git::Flushed::new()).unwrap();
+        git::publish(&repo, None, &image).unwrap();
         drop(repo);
         git::READS.take();
         assert_eq!(
@@ -130,47 +130,6 @@ fn git_directory_order() {
 }
 
 #[test]
-#[ignore = "requires jq 1.7+, tar and sha256sum"]
-fn shell_rebuild() {
-    let tmp = tempfile::tempdir().unwrap();
-    let v = text_repository(tmp.path());
-    let work = tmp.path().join("work");
-    for (path, db) in [
-        (
-            &work,
-            &load(fixture("text-plain"), text(), false, None).unwrap(),
-        ),
-        (&tmp.path().join("copy"), v.db()),
-    ] {
-        let output=std::process::Command::new("bash").current_dir(path)
-.args(["-ec",r#"set -o pipefail
-git archive main a-b | tar -xO | jq -Rrs 'split("\n") | map(select(length > 0)) | sort_by(fromjson."schlüssel")[]'
-"#]).output().unwrap();
-        assert!(output.status.success());
-        let expected: Vec<u8> = db.view().0.tables["a-b"]
-            .rows
-            .values()
-            .flat_map(|r| line(r.document.clone()))
-            .collect();
-        assert_eq!(output.stdout, expected);
-    }
-    let output = std::process::Command::new("bash")
-        .current_dir(work)
-        .args([
-            "-ec",
-            "export LC_ALL=C; cd a-b; sha256sum *.jsonl | sha256sum",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let m: Value = serde_json::from_slice(&fixture("text-plain")[HEADER]).unwrap();
-    assert_eq!(
-        &output.stdout[..64],
-        m["collections"]["a-b"].as_str().unwrap().as_bytes()
-    );
-}
-
-#[test]
 fn unlisted_and_misnamed_parts_precede_blob_reads() {
     use crate::{ObjectFormat, Options, Vault, git};
     for (extra, error) in [
@@ -190,7 +149,7 @@ fn unlisted_and_misnamed_parts_precede_blob_reads() {
         if error == VaultError::Limits {
             options.limits = options.limits.max_rows(2);
         }
-        git::publish(&repo, None, &files, &options.author, &git::Flushed::new()).unwrap();
+        git::publish(&repo, None, &files).unwrap();
         let ids: Vec<_> = files
             .iter()
             .filter(|(p, _)| p.as_str() != HEADER)

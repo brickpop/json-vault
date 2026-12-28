@@ -25,40 +25,14 @@ pub enum ObjectFormat {
     Sha1,
 }
 
-/// Both fields must be nonblank and at most 8,192 bytes each.
-/// Angle brackets, line breaks and NUL are invalid.
-pub struct Author {
-    pub name: String,
-    pub email: String,
-}
-impl Author {
-    fn validate(&self) -> Result<(), VaultError> {
-        if [&self.name, &self.email].iter().any(|s| {
-            s.trim().is_empty() || s.contains(['<', '>', '\n', '\r', '\0']) || s.len() > 8192
-        }) {
-            return Err(Io(io::ErrorKind::InvalidInput));
-        }
-        Ok(())
-    }
-}
-impl Default for Author {
-    fn default() -> Self {
-        Self {
-            name: "JSON Vault".into(),
-            email: "vault@localhost".into(),
-        }
-    }
-}
 pub struct Options {
     pub access: Access,
-    pub author: Author,
     pub limits: crate::Limits,
 }
 impl Options {
     pub fn plain() -> Self {
         Self {
             access: Access::Plain,
-            author: Author::default(),
             limits: crate::Limits::default(),
         }
     }
@@ -118,7 +92,7 @@ pub enum VaultError {
     Unsupported,
     /// Vault content failed verification.
     Damaged,
-    /// System or storage failure. An invalid author gives InvalidInput on create or open.
+    /// System or storage failure.
     /// After this error from save, reopen. The save may have landed.
     Io(io::ErrorKind),
 }
@@ -233,7 +207,6 @@ fn open_repo(path: &Path) -> Result<(git::Repository, CommitId), VaultError> {
 struct Saved {
     head: CommitId,
     digests: codec::Digests,
-    flushed: git::Flushed,
     upgrade: bool,
 }
 /// One local bare repository. Keep its directory private. All Git operations
@@ -242,7 +215,6 @@ struct Saved {
 pub struct Vault {
     path: PathBuf,
     db: Database,
-    author: Author,
     keys: Option<Keys>,
     saved: RwLock<Saved>,
     operation: Mutex<()>,
@@ -270,6 +242,8 @@ fn destination(path: &Path) -> Result<PathBuf, VaultError> {
 }
 impl Vault {
     /// Create an empty vault at an unused path under an existing directory.
+    /// On Linux and macOS the new root must belong to this user and have mode
+    /// 0700. Creation refuses symlinks and special files in the vault.
     /// SHA-256 is the default. Choose plain or password access explicitly.
     pub fn create(
         path: &Path,
@@ -278,7 +252,6 @@ impl Vault {
         format: ObjectFormat,
     ) -> Result<Self, VaultError> {
         let pass = password(options.access);
-        options.author.validate()?;
         let path = destination(path)?;
         let parent = path.parent().ok_or(Exists)?;
 
@@ -295,9 +268,11 @@ impl Vault {
             staging.permissions(std::fs::Permissions::from_mode(0o700));
         }
         let tmp = staging.prefix(".vault-").tempdir_in(parent)?;
+        #[cfg(test)]
+        faults::hit("staging")?;
+        git::Root::owned(tmp.path())?.protect()?;
         let repo = git::init(tmp.path(), format, MAX_OBJECT)?;
-        let (head, flushed) =
-            git::publish(&repo, None, &files, &options.author, &git::Flushed::new())?;
+        let head = git::publish(&repo, None, &files)?;
         drop(repo);
         git::flush_tree(tmp.path())?;
         #[cfg(test)]
@@ -311,25 +286,26 @@ impl Vault {
         Ok(Self {
             path,
             db,
-            author: options.author,
             keys,
             saved: RwLock::new(Saved {
                 head,
                 digests,
-                flushed,
                 upgrade: false,
             }),
             operation: Mutex::new(()),
         })
     }
-    /// Verify the selected commit and apply upgrades in memory. On Linux and
-    /// macOS, try to restrict access to the verified vault. A failed permission
-    /// change is ignored.
+    /// Verify the selected commit and apply upgrades in memory. The vault root
+    /// and its contents must be free of symlinks and special files.
+    /// On Linux and macOS the root must belong to this user. After verification,
+    /// open sets the root mode to 0700 or fails. Inner permissions stay unchanged.
     pub fn open(path: &Path, schema: DbSchema, options: Options) -> Result<Self, VaultError> {
         let pass = password(options.access);
-        options.author.validate()?;
         options.limits.validate()?;
         let path = destination(path)?;
+        git::inspect(&path)?;
+        let root = git::Root::owned(&path)?;
+        git::check_tree(&path)?;
         let (repo, head) = open_repo(&path)?;
         let mut tree = git::snapshot(&repo, head)?;
         let manifest = tree.file(&repo, codec::HEADER, codec::MANIFEST)?;
@@ -340,6 +316,8 @@ impl Vault {
             layout.collections.contains_key(name)
         })?;
         layout.paths(tree.paths().filter(|s| s.as_str() != codec::HEADER))?;
+        #[cfg(test)]
+        faults::hit("rows")?;
         let files = tree.files(
             &repo,
             codec::HEADER,
@@ -347,17 +325,14 @@ impl Vault {
         )?;
         let (db, digests) = layout.open(schema, options.limits, files)?;
         let keys = layout.keys;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        git::permissions::repair(&path)?;
+        root.protect()?;
         Ok(Self {
             path,
             db,
-            author: options.author,
             keys,
             saved: RwLock::new(Saved {
                 head,
                 digests,
-                flushed: git::Flushed::new(),
                 upgrade,
             }),
             operation: Mutex::new(()),
@@ -388,13 +363,6 @@ impl Vault {
     /// A clean save returns the current head. Reopen after an I/O error.
     pub fn save(&self) -> Result<CommitId, VaultError> {
         let _op = crate::edit::reserve(&self.operation)?;
-        let result = self.save_locked();
-        if matches!(result, Err(Io(_))) {
-            self.saved.write().unwrap().flushed.clear();
-        }
-        result
-    }
-    fn save_locked(&self) -> Result<CommitId, VaultError> {
         let _lock = git::lock(&self.path)?;
         let view = self.db.view();
         let (repo, head) = open_repo(&self.path)?;
@@ -419,21 +387,19 @@ impl Vault {
             codec::encode(self.keys.as_ref(), &view, Some(parent), |name, max| {
                 tree.file(&repo, name, max)
             })?;
-        let (head, flushed) =
-            git::publish(&repo, Some(&tree), &files, &self.author, &saved.flushed)?;
+        let head = git::publish(&repo, Some(&tree), &files)?;
         drop(saved);
         let mut saved = self.saved.write().unwrap();
         self.db.accept(view.0);
         *saved = Saved {
             head,
             digests,
-            flushed,
             upgrade: false,
         };
         drop(saved);
         #[cfg(test)]
         faults::hit("flush")?;
-        git::private_directory(&self.path.join("refs/heads"))?;
+        git::directory(&self.path.join("refs/heads"))?;
         Ok(head)
     }
 }

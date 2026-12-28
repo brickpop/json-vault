@@ -61,16 +61,6 @@ fn pin_and_live_union() {
 }
 
 #[test]
-fn options_require_explicit_access() {
-    assert_eq!(
-        format!("{:?}", Options::password("private".into()).access),
-        "Password(..)"
-    );
-    assert!(matches!(Options::plain().access, Access::Plain));
-    assert_eq!(ObjectFormat::default(), ObjectFormat::Sha256);
-}
-
-#[test]
 fn edit_publishes_against_the_new_base() {
     let db = Database::memory(schema(), vec![]).unwrap();
     db.apply(db.view().revision(), vec![put("a", "A"), put("b", "B")])

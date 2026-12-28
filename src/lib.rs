@@ -24,7 +24,7 @@ mod vault;
 #[cfg(not(target_arch = "wasm32"))]
 pub use git::CommitId;
 #[cfg(not(target_arch = "wasm32"))]
-pub use vault::{Access, Author, Change, ObjectFormat, Options, Vault, VaultError};
+pub use vault::{Access, Change, ObjectFormat, Options, Vault, VaultError};
 
 pub use edit::{Edit, Outcome, Revision};
 pub use limits::Limits;

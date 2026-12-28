@@ -8,6 +8,8 @@ use std::{
 };
 type Hook = Box<dyn FnOnce() -> Result<(), VaultError>>;
 thread_local! {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) static EUID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
     static SYNCS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static FAIL_SYNC:std::cell::RefCell<Option<PathBuf>>=const{std::cell::RefCell::new(None)};
@@ -303,72 +305,54 @@ fn abandoned_lock_survives_without_publication() {
 }
 
 #[test]
-fn reused_flush_failure() {
-    use crate::{Model, Type};
-    let schema = || {
-        DbSchema::new(1)
-            .add_model(
-                Model::closed("items")
-                    .primary_key("id", Type::Text)
-                    .required("v", Type::Text),
-            )
-            .add_model(Model::closed("other").primary_key("id", Type::Text))
-            .build()
-            .unwrap()
-    };
+fn abandoned_loose_object_must_be_flushed() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("v");
-    let v = Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
-    v.db.apply(
-        v.db.view().revision(),
-        vec![Edit::put("other", serde_json::json!({"id":"packed"}))],
-    )
-    .unwrap();
-    let h = v.save().unwrap();
-    drop(v);
-    let v = Vault::open(&p, schema(), Options::plain()).unwrap();
+    let v = create(&p);
     edit(&v, "next");
-    let output = Command::new("git")
-        .current_dir(&p)
-        .args(["rev-parse", "HEAD:other/88.jsonl"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let id = std::str::from_utf8(&output.stdout).unwrap().trim();
-    let loose = v.path.join("objects").join(&id[..2]).join(&id[2..]);
-    assert!(loose.is_file());
-    FAIL_SYNC.set(Some(loose.clone()));
+    let (repo, head) = open_repo(&p).unwrap();
+    let id = repo
+        .write_blob(b"{\"id\":\"a\",\"v\":\"next\"}\n")
+        .unwrap()
+        .detach();
+    FAIL_SYNC.set(Some(git::loose(&repo, id)));
+    drop(repo);
     assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
-    assert_eq!(open_repo(&p).unwrap().1, h);
-    assert!(v.saved.read().unwrap().flushed.is_empty());
-    assert_eq!(v.changes().len(), 1);
     assert!(FAIL_SYNC.take().is_none());
-    check(&v, "next");
+    assert_eq!(open_repo(&p).unwrap().1, head);
+    assert_eq!(v.changes().len(), 1);
     drop(v);
-    assert!(
-        Command::new("git")
-            .current_dir(&p)
-            .args(["gc", "--prune=now"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(!loose.exists());
-    for point in ["pack", "index", "pack-dir"] {
-        let v = Vault::open(&p, schema(), Options::plain()).unwrap();
-        edit(&v, "next");
-        at(point, || Err(Io(io::ErrorKind::StorageFull)));
-        assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
-        assert_eq!(open_repo(&p).unwrap().1, h);
-        assert_eq!(v.changes().len(), 1);
-    }
-    let v = Vault::open(&p, schema(), Options::plain()).unwrap();
+    let v = open(&p);
     edit(&v, "next");
     v.save().unwrap();
-    check(
-        &Vault::open(&p, schema(), Options::plain()).unwrap(),
-        "next",
-    );
+    check(&open(&p), "next");
+}
+
+#[test]
+fn untouched_part_needs_no_flush_after_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("v");
+    let v = create(&p);
+    v.db.apply(v.db.view().revision(), vec![put("b", "keep")])
+        .unwrap();
+    let head = v.save().unwrap();
+    drop(v);
+    let v = open(&p);
+    let (repo, _) = open_repo(&p).unwrap();
+    let mut tree = git::snapshot(&repo, head).unwrap();
+    tree.list(&repo, 1, |_| true).unwrap();
+    let loose = git::loose(&repo, tree.id("items/3e.jsonl").unwrap());
+    assert!(loose.is_file());
+    FAIL_SYNC.set(Some(loose.clone()));
+    edit(&v, "next");
+    v.save().unwrap();
+    assert_eq!(FAIL_SYNC.take(), Some(loose.clone()));
+    check(&open(&p), "next");
+    let head = v.head();
+    std::fs::remove_file(loose).unwrap();
+    edit(&v, "later");
+    assert_eq!(v.save(), Err(Damaged));
+    assert_eq!(open_repo(&p).unwrap().1, head);
 }
 
 #[test]
@@ -412,45 +396,31 @@ fn mismatched_old_encrypted_digest() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn open_continues_after_chmod_failure() {
-    use std::{fs, os::unix::fs::PermissionsExt};
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("v");
-    let v = create(&p);
-    edit(&v, "A");
-    v.save().unwrap();
-    let lock = p.join("vault.lock");
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
-    at("chmod", || Err(Io(io::ErrorKind::PermissionDenied)));
-    check(&open(&p), "A");
-    assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o755);
-    assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn permissions_before_publication() {
+fn root_chmod_failure_stops_open_and_create() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("v");
-    let v = create(&p);
-    let root = v.path.clone();
-    edit(&v, "A");
-    at("prepared", move || {
-        assert_eq!(
-            root.join("refs/heads/main.lock")
-                .metadata()?
-                .permissions()
-                .mode()
-                & 0o7777,
-            0o600
-        );
-        Err(Io(io::ErrorKind::StorageFull))
+    let deny = || Err(Io(io::ErrorKind::PermissionDenied));
+    let parent = tmp.path().to_owned();
+    at("staging", move || {
+        let staging = parent.read_dir()?.next().unwrap()?.path();
+        std::fs::set_permissions(staging, std::fs::Permissions::from_mode(0o755))?;
+        at("chmod", || Err(Io(io::ErrorKind::PermissionDenied)));
+        Ok(())
     });
-    assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
-    assert_eq!(open(&p).head(), v.head());
-    assert_eq!(v.changes().len(), 1);
+    assert_eq!(
+        Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256).err(),
+        Some(Io(io::ErrorKind::PermissionDenied))
+    );
+    assert!(!p.exists());
+    drop(create(&p));
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    at("chmod", deny);
+    assert_eq!(
+        Vault::open(&p, schema(), Options::plain()).err(),
+        Some(Io(io::ErrorKind::PermissionDenied))
+    );
+    assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o755);
 }
 
 #[test]
@@ -503,9 +473,47 @@ fn encrypted_save_cost() {
         vec![put("c0", 0, "b".repeat(352))],
     );
     let (_, warm) = run("second edit", &v, vec![put("c0", 0, "c".repeat(352))]);
-    assert_eq!(full, cold);
-    assert!(cold > 2000 && reads < 32);
-    assert_eq!(warm, 5);
+    assert!(full > 2000);
+    assert!(cold < 20 && reads < 32);
+    assert_eq!(warm, cold);
     drop(v);
     Vault::open(&path, schema, opts()).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn foreign_owner_precedes_rows_and_upgrades() {
+    use std::{
+        os::unix::fs::MetadataExt,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("v");
+    let v = create(&path);
+    edit(&v, "A");
+    v.save().unwrap();
+    drop(v);
+    let meta = path.metadata().unwrap();
+    assert_eq!(meta.mode() & 0o7777, 0o700);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let next = DbSchema::from(&schema())
+        .version(2)
+        .change_rows("items", move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    at("rows", || Ok(()));
+    EUID.set(Some(meta.uid() ^ 1));
+    let result = Vault::open(&path, next.clone(), Options::plain());
+    EUID.set(None);
+    assert_eq!(result.err(), Some(Io(io::ErrorKind::PermissionDenied)));
+    assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(HOOK.with_borrow(Option::is_some));
+    Vault::open(&path, next, Options::plain()).unwrap();
+    assert!(HOOK.with_borrow(Option::is_none));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

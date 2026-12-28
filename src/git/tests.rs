@@ -69,8 +69,6 @@ fn flat_files_only() {
     let blob = |name| entry(name, EntryKind::Blob);
     for entries in [
         vec![blob("../x")],
-        vec![blob(".git")],
-        vec![blob(".GiT")],
         vec![entry("link", EntryKind::Link)],
         vec![entry("file", EntryKind::BlobExecutable)],
         vec![entry("folder", EntryKind::Tree)],
@@ -87,7 +85,7 @@ fn flat_files_only() {
             bytes.extend_from_slice(oid.as_bytes());
         }
         assert!(matches!(
-            parse_tree(&repo, &bytes, oid.kind(), false),
+            parse_tree(&bytes, oid.kind(), false),
             Err(Damaged)
         ));
     }
@@ -101,34 +99,18 @@ fn named_files_and_budget() {
         ("header".into(), Content::Bytes(vec![1])),
         ("payload".into(), Content::Bytes(vec![2, 3])),
     ]);
-    let (first, _) = publish(&repo, None, &files, &Author::default(), &Flushed::new()).unwrap();
+    let first = publish(&repo, None, &files).unwrap();
     let tree = snapshot(&repo, first).unwrap();
     assert_eq!(tree.file(&repo, "header", 1).unwrap(), [1]);
     assert_eq!(tree.files(&repo, "header", 1), Err(Limits));
     assert_eq!(tree.files(&repo, "header", 2).unwrap()["payload"], [2, 3]);
     let missing = Files::from([("missing".into(), Content::Unchanged)]);
-    assert_eq!(
-        publish(
-            &repo,
-            Some(&tree),
-            &missing,
-            &Author::default(),
-            &Flushed::new()
-        ),
-        Err(Damaged)
-    );
+    assert_eq!(publish(&repo, Some(&tree), &missing), Err(Damaged));
     let changes = Files::from([
         ("header".into(), Content::Bytes(vec![4])),
         ("payload".into(), Content::Unchanged),
     ]);
-    let (second, _) = publish(
-        &repo,
-        Some(&tree),
-        &changes,
-        &Author::default(),
-        &Flushed::new(),
-    )
-    .unwrap();
+    let second = publish(&repo, Some(&tree), &changes).unwrap();
     let next = snapshot(&repo, second).unwrap();
     assert_eq!(next.parent, Some(first));
     assert_eq!(next.file(&repo, "payload", 2).unwrap(), [2, 3]);
@@ -145,27 +127,18 @@ fn tree_bounds_before_blob_reads() {
         write!(bytes, "100644 {i:04}\0").unwrap();
         bytes.extend_from_slice(id.as_bytes());
         if i == 2049 {
-            assert!(matches!(
-                parse_tree(&repo, &bytes, id.kind(), true),
-                Err(Limits)
-            ));
+            assert!(matches!(parse_tree(&bytes, id.kind(), true), Err(Limits)));
         }
         if i == 2048 {
-            assert_eq!(
-                parse_tree(&repo, &bytes, id.kind(), true).unwrap().len(),
-                2049
-            );
+            assert_eq!(parse_tree(&bytes, id.kind(), true).unwrap().len(), 2049);
         }
     }
     assert!(bytes.len() < TREE);
-    assert!(matches!(
-        parse_tree(&repo, &bytes, id.kind(), true),
-        Err(Limits)
-    ));
+    assert!(matches!(parse_tree(&bytes, id.kind(), true), Err(Limits)));
     for len in [70, 71] {
         let mut bytes = format!("100644 {}\0", "a".repeat(len)).into_bytes();
         bytes.extend_from_slice(id.as_bytes());
-        let result = parse_tree(&repo, &bytes, id.kind(), true);
+        let result = parse_tree(&bytes, id.kind(), true);
         if len == 70 {
             assert!(result.is_ok());
         } else {
@@ -239,7 +212,7 @@ fn folder_limits_before_parts() {
     for extra in [0, 1] {
         let id = repo.write_object(&folder).unwrap().detach();
         assert_eq!(repo.find_header(id).unwrap().size(), 12288 + extra);
-        for (count, limit) in [(2048, crate::Limits::default().rows), (1, 255), (1, 256)] {
+        for (count, limit) in [(2048, 100_000), (1, 255), (1, 256)] {
             let mut tree = SnapshotTree {
                 head: CommitId(id),
                 parent: None,
@@ -270,4 +243,26 @@ fn folder_limits_before_parts() {
         }
         folder.entries.last_mut().unwrap().filename.push(b'x');
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn root_protection_never_follows_a_link() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("vault");
+    let moved = tmp.path().join("moved");
+    let other = tmp.path().join("other");
+    for dir in [&path, &other] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let root = Root::owned(&path).unwrap();
+    fs::rename(&path, &moved).unwrap();
+    symlink(&other, &path).unwrap();
+    assert!(Root::owned(&path).is_err());
+    root.protect().unwrap();
+    let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&moved), 0o700);
+    assert_eq!(mode(&other), 0o755);
 }

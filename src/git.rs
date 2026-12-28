@@ -1,9 +1,10 @@
 //! Bare repositories only. All references and objects are handled by gix.
 use crate::{
-    Author, ObjectFormat, VaultError,
+    ObjectFormat, VaultError,
     files::{Content, Files},
 };
 use VaultError::*;
+pub(crate) use gix::Repository;
 use gix::{
     ObjectId,
     objs::{
@@ -13,15 +14,12 @@ use gix::{
     refs::transaction::{PreviousValue, RefEdit},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt,
     fs::{self, File},
     io,
     path::Path,
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) mod permissions;
-pub(crate) use gix::Repository;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommitId(pub(crate) ObjectId);
@@ -46,6 +44,7 @@ fn options(max: usize) -> gix::open::Options {
             "core.useReplaceRefs=false",
             "core.logAllRefUpdates=false",
             "core.bare=true",
+            "core.sharedRepository=0600",
             "init.defaultBranch=main",
             &format!("gitoxide.objects.allocLimit={}", max),
         ])
@@ -58,13 +57,72 @@ fn check(path: &Path) -> Result<Option<fs::Metadata>> {
         Err(e) => Err(e.into()),
     }
 }
-fn inspect(path: &Path) -> Result<()> {
-    check(path)?;
-    if !path.is_dir() {
-        return Err(NotFound);
+pub struct Root {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    dir: File,
+}
+
+impl Root {
+    pub fn owned(path: &Path) -> Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use rustix::fs::{Mode, OFlags, open};
+            use std::os::unix::fs::MetadataExt;
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            let dir = File::from(open(path, flags, Mode::empty()).map_err(io::Error::from)?);
+            let uid = rustix::process::geteuid().as_raw();
+            #[cfg(test)]
+            let uid = crate::vault::faults::EUID.get().unwrap_or(uid);
+            if dir.metadata()?.uid() != uid {
+                return Err(Io(io::ErrorKind::PermissionDenied));
+            }
+            Ok(Self { dir })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = path;
+            Ok(Self {})
+        }
     }
-    for entry in path.read_dir()? {
-        check(&entry?.path())?;
+
+    pub fn protect(self) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if self.dir.metadata()?.mode() & 0o7777 != 0o700 {
+                #[cfg(test)]
+                crate::vault::faults::hit("chmod")?;
+                self.dir
+                    .set_permissions(fs::Permissions::from_mode(0o700))?;
+                if self.dir.metadata()?.mode() & 0o7777 != 0o700 {
+                    return Err(Io(io::ErrorKind::PermissionDenied));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Open takes no writer lock. Another save may retire a temporary entry.
+pub fn check_tree(path: &Path) -> Result<()> {
+    let mut pending = vec![path.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let entries = match dir.read_dir() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        for entry in entries {
+            let child = entry?.path();
+            if check(&child)?.is_some_and(|m| m.is_dir()) {
+                pending.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+pub fn inspect(path: &Path) -> Result<()> {
+    if !check(path)?.is_some_and(|m| m.is_dir()) {
+        return Err(NotFound);
     }
     for name in [
         "commondir",
@@ -75,23 +133,6 @@ fn inspect(path: &Path) -> Result<()> {
     ] {
         if check(&path.join(name))?.is_some() {
             return Err(Unsupported);
-        }
-    }
-    for dir in [
-        "refs",
-        "refs/heads",
-        "objects",
-        "objects/info",
-        "objects/pack",
-        "logs",
-        "logs/refs",
-        "logs/refs/heads",
-    ] {
-        let dir = path.join(dir);
-        if check(&dir)?.is_some() {
-            for entry in dir.read_dir()? {
-                check(&entry?.path())?;
-            }
         }
     }
     if check(&path.join("objects/info/alternates"))?.is_some() {
@@ -131,20 +172,27 @@ fn inspect(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn lock(path: &Path) -> Result<File> {
-    inspect(path)?;
-    let lock = File::options()
+fn lock_file(path: &Path, new: bool) -> Result<File> {
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options
         .create(true)
-        .truncate(false)
+        .create_new(new)
         .read(true)
         .write(true)
-        .open(path.join("vault.lock"))?;
+        .open(path.join("vault.lock"))?)
+}
+pub fn lock(path: &Path) -> Result<File> {
+    inspect(path)?;
+    let lock = lock_file(path, false)?;
     lock.try_lock().map_err(|e| match e {
         fs::TryLockError::WouldBlock => Busy,
         fs::TryLockError::Error(e) => e.into(),
     })?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    permissions::restrict(&lock)?;
     Ok(lock)
 }
 pub fn init(path: &Path, format: ObjectFormat, max: usize) -> Result<Repository> {
@@ -163,7 +211,7 @@ pub fn init(path: &Path, format: ObjectFormat, max: usize) -> Result<Repository>
     )
     .map_err(io_error)?
     .to_thread_local();
-    File::create_new(path.join("vault.lock"))?.sync_all()?;
+    lock_file(path, true)?.sync_all()?;
     Ok(repo)
 }
 fn io_error(e: gix::Error) -> VaultError {
@@ -172,7 +220,6 @@ fn io_error(e: gix::Error) -> VaultError {
         .unwrap_or(io::ErrorKind::Other))
 }
 pub fn open(path: &Path, max: usize) -> Result<(Repository, CommitId)> {
-    inspect(path)?;
     let repo = options(max).open(path).map_err(|_| Unsupported)?;
     let head = repo
         .find_reference(MAIN)
@@ -194,9 +241,6 @@ thread_local! {pub(crate) static READS:std::cell::RefCell<Vec<ObjectId>>=const{s
 fn read(repo: &Repository, id: ObjectId, kind: Kind, max: usize) -> Result<Vec<u8>> {
     #[cfg(test)]
     READS.with_borrow_mut(|r| r.push(id));
-    let path = loose(repo, id);
-    check(path.parent().unwrap())?;
-    check(&path)?;
     let header = repo.find_header(id).map_err(|_| Damaged)?;
     if header.size() > max as u64 {
         return Err(Limits);
@@ -225,24 +269,12 @@ pub fn snapshot(repo: &Repository, head: CommitId) -> Result<SnapshotTree> {
     let tree = read(repo, commit.tree(), Kind::Tree, TREE)?;
     Ok(SnapshotTree {
         head,
-        entries: parse_tree(repo, &tree, head.0.kind(), true)?,
+        entries: parse_tree(&tree, head.0.kind(), true)?,
         parent: commit.parents().next().map(CommitId),
     })
 }
 
-fn flat_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || matches!(name, "." | "..")
-        || name.eq_ignore_ascii_case(".git")
-        || name.contains(['/', '\\', '\0'])
-    {
-        return Err(Damaged);
-    }
-    Ok(())
-}
-
 fn parse_tree(
-    repo: &Repository,
     bytes: &[u8],
     hash: gix::hash::Kind,
     root: bool,
@@ -257,7 +289,9 @@ fn parse_tree(
             return Err(Limits);
         }
         let name = std::str::from_utf8(entry.filename).map_err(|_| Damaged)?;
-        flat_name(name)?;
+        if name.contains('/') {
+            return Err(Damaged);
+        }
         let id = entry.oid.to_owned();
         // A trailing slash gives Git's comparison order for directories.
         let key = if root && entry.mode == EntryKind::Tree.into() {
@@ -274,12 +308,6 @@ fn parse_tree(
         {
             return Err(Damaged);
         }
-    }
-    // Refuse oversized trees before doing filesystem work for their entries.
-    for &id in entries.values() {
-        let file = loose(repo, id);
-        check(file.parent().unwrap())?;
-        check(&file)?;
     }
     Ok(entries)
 }
@@ -308,7 +336,7 @@ impl SnapshotTree {
                 return Err(Damaged);
             }
             let raw = read(repo, id, Kind::Tree, 12288)?;
-            let children = parse_tree(repo, &raw, id.kind(), false)?;
+            let children = parse_tree(&raw, id.kind(), false)?;
             if children.is_empty() {
                 return Err(Damaged);
             }
@@ -345,18 +373,6 @@ pub fn directory(path: &Path) -> Result<()> {
     let _ = path;
     Ok(())
 }
-// Try to restrict only internal directories. The caller owns the parent.
-pub fn private_directory(path: &Path) -> Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let dir = File::open(path)?;
-        permissions::restrict(&dir)?;
-        dir.sync_all()?;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    directory(path)
-}
 fn sync_file(path: &Path) -> Result<()> {
     #[cfg(test)]
     crate::vault::faults::before_sync(path)?;
@@ -365,143 +381,61 @@ fn sync_file(path: &Path) -> Result<()> {
         .read(true)
         .write(!path.metadata()?.permissions().readonly())
         .open(path)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    permissions::restrict(&file)?;
     file.sync_all()?;
     Ok(())
 }
 pub fn flush_tree(path: &Path) -> Result<()> {
     for e in path.read_dir()? {
         let e = e?;
-        if e.file_type()?.is_dir() {
-            flush_tree(&e.path())?
+        let path = e.path();
+        let m = check(&path)?.ok_or(Damaged)?;
+        if m.is_dir() {
+            flush_tree(&path)?
         } else {
-            sync_file(&e.path())?
+            sync_file(&path)?
         }
     }
-    private_directory(path)
+    directory(path)
 }
 
-pub type Flushed = BTreeSet<ObjectId>;
-struct Publication<'a> {
-    previous: &'a Flushed,
-    repo: &'a Repository,
-    packed: BTreeSet<ObjectId>,
-    // This candidate set becomes reusable only after every barrier and the ref switch.
-    flushed: Flushed,
+fn store(repo: &Repository, kind: Kind, bytes: &[u8]) -> Result<ObjectId> {
+    use gix::objs::Write;
+    let id = gix::objs::compute_hash(repo.object_hash(), kind, bytes).map_err(|_| Damaged)?;
+    if !repo.has_object(id) {
+        repo.objects.write_buf(kind, bytes).map_err(io_error)?;
+    }
+    // A previous interrupted save may have left this loose object unflushed.
+    let path = loose(repo, id);
+    if path.try_exists()? {
+        sync_file(&path)?;
+        directory(path.parent().unwrap())?;
+    }
+    Ok(id)
 }
-impl Publication<'_> {
-    fn flush(&mut self, id: ObjectId, created: bool) -> Result<ObjectId> {
-        if self.flushed.insert(id) && (created || !self.previous.contains(&id)) {
-            let path = loose(self.repo, id);
-            if check(&path)?.is_some() {
-                sync_file(&path)?;
-                private_directory(path.parent().unwrap())?;
-            } else {
-                self.packed.insert(id);
-            }
-        }
-        Ok(id)
-    }
-    /// Look up packed-only IDs without inflating the unchanged blobs.
-    fn flush_packs(&self) -> Result<()> {
-        if self.packed.is_empty() {
-            return Ok(());
-        }
-        let dir = self.repo.git_dir().join("objects/pack");
-        if check(&dir)?.is_none() {
-            return Err(Damaged);
-        }
-        let mut pending = self.packed.clone();
-        for entry in dir.read_dir()? {
-            let index = entry?.path();
-            if index.extension().is_none_or(|ext| ext != "idx") {
-                continue;
-            }
-            let pack = index.with_extension("pack");
-            if check(&pack)?.is_none() {
-                continue;
-            }
-            let file = gix::odb::pack::index::File::at(&index, self.repo.object_hash())
-                .map_err(|_| Damaged)?;
-            // An ID can occur in multiple packs. Cover every matching pair
-            // independently of the order in which gix finds them.
-            let mut used = false;
-            for id in &self.packed {
-                if file.lookup(id).is_some() {
-                    pending.remove(id);
-                    used = true;
-                }
-            }
-            if !used {
-                continue;
-            }
-            #[cfg(test)]
-            crate::vault::faults::hit("pack")?;
-            sync_file(&pack)?;
-            #[cfg(test)]
-            crate::vault::faults::hit("index")?;
-            sync_file(&index)?;
-        }
-        if !pending.is_empty() {
-            return Err(Damaged);
-        }
-        #[cfg(test)]
-        crate::vault::faults::hit("pack-dir")?;
-        directory(&dir)
-    }
-    fn store(&mut self, kind: Kind, bytes: &[u8]) -> Result<ObjectId> {
-        let repo = self.repo;
-        use gix::objs::Write;
-        let id = gix::objs::compute_hash(repo.object_hash(), kind, bytes).map_err(|_| Damaged)?;
-        let path = loose(repo, id);
-        let folder = path.parent().unwrap();
-        check(folder)?;
-        check(&path)?;
-        let created = !repo.has_object(id);
-        if created {
-            repo.objects.write_buf(kind, bytes).map_err(io_error)?;
-        }
-        self.flush(id, created)
-    }
-    fn object(&mut self, value: impl gix::objs::WriteTo) -> Result<ObjectId> {
-        let mut data = vec![];
-        value.write_to(&mut data)?;
-        self.store(value.kind(), &data)
-    }
+fn object(repo: &Repository, value: impl gix::objs::WriteTo) -> Result<ObjectId> {
+    let mut bytes = Vec::new();
+    value.write_to(&mut bytes)?;
+    store(repo, value.kind(), &bytes)
 }
-pub fn publish(
-    repo: &Repository,
-    prior: Option<&SnapshotTree>,
-    files: &Files,
-    author: &Author,
-    previous: &Flushed,
-) -> Result<(CommitId, Flushed)> {
-    let mut publication = Publication {
-        previous,
-        repo,
-        packed: BTreeSet::new(),
-        flushed: BTreeSet::new(),
-    };
+pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -> Result<CommitId> {
     let mut entries = vec![];
     let mut folders = BTreeMap::<&str, Vec<Entry>>::new();
     for (path, data) in files {
         let (target, name) = match path.split_once('/') {
-            Some((dir, name)) => {
-                flat_name(dir)?;
-                (folders.entry(dir).or_default(), name)
-            }
+            Some((dir, name)) => (folders.entry(dir).or_default(), name),
             None => (&mut entries, path.as_str()),
         };
-        flat_name(name)?;
+        if name.contains('/') {
+            return Err(Damaged);
+        }
         let oid = match data {
-            Content::Bytes(bytes) => publication.store(Kind::Blob, bytes)?,
+            Content::Bytes(bytes) => store(repo, Kind::Blob, bytes)?,
             Content::Unchanged => {
                 let id = prior.ok_or(Damaged)?.id(path)?;
                 if !repo.has_object(id) {
                     return Err(Damaged);
                 }
-                publication.flush(id, false)?
+                id
             }
         };
         target.push(Entry {
@@ -511,7 +445,7 @@ pub fn publish(
         });
     }
     for (name, children) in folders {
-        let oid = publication.object(Tree { entries: children })?;
+        let oid = object(repo, Tree { entries: children })?;
         entries.push(Entry {
             mode: EntryKind::Tree.into(),
             filename: name.into(),
@@ -521,10 +455,10 @@ pub fn publish(
     entries.sort();
     #[cfg(test)]
     crate::vault::faults::hit("objects")?;
-    let tree = publication.object(Tree { entries })?;
+    let tree = object(repo, Tree { entries })?;
     let signature = gix::actor::Signature {
-        name: author.name.as_str().into(),
-        email: author.email.as_str().into(),
+        name: "JSON Vault".into(),
+        email: "vault@json-vault.invalid".into(),
         #[cfg(not(test))]
         time: gix::date::Time::now_utc(),
         #[cfg(test)]
@@ -533,19 +467,21 @@ pub fn publish(
             offset: 0,
         },
     };
-    let commit = publication.object(gix::objs::Commit {
-        tree,
-        parents: prior.into_iter().map(|tree| tree.head.0).collect(),
-        author: signature.clone(),
-        committer: signature,
-        encoding: None,
-        extra_headers: vec![],
-        message: "Save\n".into(),
-    })?;
-    publication.flush_packs()?;
+    let commit = object(
+        repo,
+        gix::objs::Commit {
+            tree,
+            parents: prior.into_iter().map(|tree| tree.head.0).collect(),
+            author: signature.clone(),
+            committer: signature,
+            encoding: None,
+            extra_headers: vec![],
+            message: "Save\n".into(),
+        },
+    )?;
     directory(&repo.git_dir().join("objects"))?;
     // Finish all object and directory flushes before reading the graph back.
-    // Includes objects that gix skipped because their IDs already existed.
+    // Reused parts were verified at open or at the last save.
     let mut verified = snapshot(repo, CommitId(commit))?;
     verified.list(repo, files.len(), |_| true)?;
     if verified.parent != prior.map(|tree| tree.head) || verified.entries.len() != files.len() {
@@ -572,7 +508,7 @@ pub fn publish(
     let edit = RefEdit::update(MAIN.try_into().unwrap(), commit, expected, "Save");
     use gix::lock::acquire::Fail;
     let stale = repo.git_dir().join(LOCK);
-    if check(&stale)?.is_some() {
+    if stale.try_exists()? {
         fs::remove_file(stale)?;
     }
     let tx = repo
@@ -594,14 +530,12 @@ pub fn publish(
     let prepared = File::options()
         .write(true)
         .open(repo.git_dir().join(LOCK))?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    permissions::restrict(&prepared)?;
     prepared.sync_all()?;
     drop(prepared);
     #[cfg(test)]
     crate::vault::faults::hit("prepared")?;
     tx.commit(None).map_err(io_error)?;
-    Ok((CommitId(commit), publication.flushed))
+    Ok(CommitId(commit))
 }
 
 #[cfg(test)]

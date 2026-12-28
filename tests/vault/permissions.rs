@@ -13,29 +13,6 @@ fn mode(path: &Path) -> u32 {
 fn set(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
-fn walk(path: &Path, f: &impl Fn(&Path)) {
-    f(path);
-    if path.is_dir() {
-        for e in path.read_dir().unwrap() {
-            walk(&e.unwrap().path(), f)
-        }
-    }
-}
-fn check(root: &Path) {
-    walk(root, &|path| {
-        let relative = path.strip_prefix(root).unwrap();
-        let m = mode(path);
-        assert_eq!(m & !0o700, 0, "{relative:?} {m:o}");
-        if path.is_dir() {
-            assert_eq!(m, 0o700, "{relative:?}");
-        } else if relative.starts_with("objects") && path.file_name().unwrap().len() == 62 {
-            assert_eq!(m, 0o400, "{relative:?}");
-        }
-    });
-    for name in ["refs/heads/main", "vault.lock"] {
-        assert_eq!(mode(&root.join(name)), 0o600);
-    }
-}
 fn create(path: &Path) -> Vault {
     Vault::create(path, schema(), Options::plain(), ObjectFormat::Sha256).unwrap()
 }
@@ -48,34 +25,37 @@ fn create_clone_and_save() {
     let source = tmp.path().join("v");
     set(tmp.path(), 0o755);
     let v = create(&source);
-    check(&source);
+    let check = || {
+        assert_eq!(mode(&source), 0o700);
+        assert_eq!(mode(&source.join("vault.lock")), 0o600);
+        assert_eq!(mode(&source.join("refs/heads/main")), 0o600);
+        let id = v.head().to_string();
+        assert_eq!(
+            mode(&source.join("objects").join(&id[..2]).join(&id[2..])),
+            0o400
+        );
+    };
+    check();
     put(&v, "A");
     v.save().unwrap();
-    check(&source);
+    check();
     drop(v);
     git(
         tmp.path(),
         &["clone", "--bare", "--no-hardlinks", "v", "copy"],
     );
     let copy = tmp.path().join("copy");
-    walk(&copy, &|p| {
-        set(
-            p,
-            if p.is_dir() {
-                0o755
-            } else if p.starts_with(copy.join("objects")) {
-                0o444
-            } else {
-                0o644
-            },
-        )
-    });
+    set(&copy, 0o755);
+    let config = copy.join("config");
+    set(&config, 0o644);
     let v = open(&copy);
     assert_eq!(get(&v), "A");
-    walk(&copy, &|p| assert_eq!(mode(p) & 0o077, 0, "{p:?}"));
+    assert_eq!(mode(&copy), 0o700);
+    assert_eq!(mode(&config), 0o644);
     put(&v, "B");
     v.save().unwrap();
-    check(&copy);
+    assert_eq!(mode(&copy.join("vault.lock")), 0o600);
+    assert_eq!(mode(&config), 0o644);
     assert_eq!(get(&open(&copy)), "B");
     assert_eq!(mode(tmp.path()), 0o755);
 }
@@ -93,11 +73,11 @@ fn shared_objects_keep_source_permissions() {
         .unwrap();
     v.save().unwrap();
     drop(v);
-    // Save will reuse this object, exercising both the walk and the flush.
     let output = git(&source, &["rev-parse", "HEAD:empty/6b.jsonl"]);
     let id = std::str::from_utf8(&output).unwrap().trim();
     let object = format!("objects/{}/{}", &id[..2], &id[2..]);
     let original = source.join(&object);
+    assert_eq!(mode(&original), 0o400);
     set(&original, 0o444);
     git(tmp.path(), &["clone", "--bare", "v", "copy"]);
     let copy = tmp.path().join("copy");
@@ -115,7 +95,7 @@ fn shared_objects_keep_source_permissions() {
 }
 
 #[test]
-fn verify_before_repair_and_refuse_nested_links_and_sockets() {
+fn refuse_nested_links_and_sockets() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let root = tmp.path().join("v");
     drop(create(&root));
@@ -144,4 +124,35 @@ fn verify_before_repair_and_refuse_nested_links_and_sockets() {
     // Unix socket addresses have a much smaller limit than filesystem paths.
     let _socket = UnixListener::bind(&child).unwrap();
     refuse();
+}
+
+#[test]
+fn plain_folder_precedes_tree_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    symlink("missing", tmp.path().join("link")).unwrap();
+    assert!(matches!(
+        Vault::open(tmp.path(), schema(), Options::plain()),
+        Err(VaultError::NotFound)
+    ));
+}
+
+#[test]
+fn wrong_password_preserves_root_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("v");
+    drop(
+        Vault::create(
+            &path,
+            schema(),
+            Options::password("right".into()),
+            ObjectFormat::Sha256,
+        )
+        .unwrap(),
+    );
+    set(&path, 0o755);
+    assert!(matches!(
+        Vault::open(&path, schema(), Options::password("wrong".into())),
+        Err(VaultError::Password)
+    ));
+    assert_eq!(mode(&path), 0o755);
 }

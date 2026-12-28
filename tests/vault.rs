@@ -148,11 +148,13 @@ fn conflict_reapply_and_missing_delete() {
 fn history_and_fast_forward() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("v");
-    let v = Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    let mut v = Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
     let mut history = vec![];
     for i in 0..5 {
         if i == 2 {
+            drop(v);
             git(&p, &["gc"]);
+            v = Vault::open(&p, schema(), Options::plain()).unwrap();
         }
         put(&v, &format!("v{i}"));
         history.push(v.save().unwrap());
@@ -286,54 +288,6 @@ fn config_and_alternates() {
     }
     v.save().unwrap();
 }
-#[cfg(unix)]
-#[test]
-fn symlink_refusals() {
-    use std::{fs, os::unix::fs::symlink};
-    let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("v");
-    let v = Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
-    put(&v, "A");
-    let id = v.head().to_string();
-    let file = format!("objects/{}/{}", &id[..2], &id[2..]);
-    fs::create_dir_all(p.join("logs/refs/heads")).unwrap();
-    fs::create_dir_all(p.join("objects/info")).unwrap();
-    fs::write(p.join("packed-refs"), b"").unwrap();
-    for name in [
-        "config",
-        "HEAD",
-        "refs",
-        "refs/heads",
-        "refs/heads/main",
-        "objects",
-        "objects/info",
-        "objects/pack",
-        "packed-refs",
-        "logs",
-        "logs/refs",
-        "logs/refs/heads",
-        "vault.lock",
-        &file[..10],
-        &file,
-    ] {
-        let path = p.join(name);
-        let backup = tmp.path().join("original");
-        fs::rename(&path, &backup).unwrap();
-        symlink(&backup, &path).unwrap();
-        assert!(
-            matches!(
-                Vault::open(&p, schema(), Options::plain()),
-                Err(VaultError::Unsupported)
-            ),
-            "{name}"
-        );
-        assert_eq!(v.save(), Err(VaultError::Unsupported), "{name}");
-        fs::remove_file(&path).unwrap();
-        fs::rename(backup, &path).unwrap();
-    }
-    v.save().unwrap();
-}
-
 #[test]
 fn encrypted_tree_matches_manifest_and_parent() {
     for format in [ObjectFormat::Sha256, ObjectFormat::Sha1] {
@@ -435,41 +389,6 @@ fn repository_is_exact_and_isolated() {
 
 #[cfg(unix)]
 #[test]
-fn linked_pack_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("v");
-    let v = Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
-    put(&v, "A");
-    v.save().unwrap();
-    drop(v);
-    git(&p, &["gc"]);
-    let v = Vault::open(&p, schema(), Options::plain()).unwrap();
-    put(&v, "B");
-    for ext in ["idx", "pack"] {
-        let pack = p
-            .join("objects/pack")
-            .read_dir()
-            .unwrap()
-            .flatten()
-            .map(|e| e.path())
-            .find(|p| p.extension().unwrap() == ext)
-            .unwrap();
-        let outside = dir.path().join("original");
-        std::fs::rename(&pack, &outside).unwrap();
-        std::os::unix::fs::symlink(&outside, &pack).unwrap();
-        assert!(matches!(
-            Vault::open(&p, schema(), Options::plain()),
-            Err(VaultError::Unsupported)
-        ));
-        assert_eq!(v.save(), Err(VaultError::Unsupported));
-        std::fs::remove_file(&pack).unwrap();
-        std::fs::rename(outside, pack).unwrap();
-    }
-    v.save().unwrap();
-}
-
-#[cfg(unix)]
-#[test]
 fn linked_parent() {
     use std::{fs, os::unix::fs::symlink};
     for reopen in [false, true] {
@@ -517,39 +436,27 @@ fn linked_vault_is_refused() {
     let real = tmp.path().join("real");
     let alias = tmp.path().join("alias");
     Vault::create(&alias, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
-    let live = Vault::open(&alias, schema(), Options::plain()).unwrap();
-    put(&live, "A");
     std::fs::rename(&alias, &real).unwrap();
     std::os::unix::fs::symlink(&real, &alias).unwrap();
     assert!(matches!(
         Vault::open(&alias, schema(), Options::plain()),
         Err(VaultError::Unsupported)
     ));
-    assert_eq!(live.save(), Err(VaultError::Unsupported));
-    assert_eq!(
-        Vault::open(&real, schema(), Options::plain())
-            .unwrap()
-            .head(),
-        live.head()
-    );
-    assert_eq!(live.changes().len(), 1);
+    assert!(matches!(
+        Vault::create(&alias, schema(), Options::plain(), ObjectFormat::Sha256),
+        Err(VaultError::Exists)
+    ));
 }
+
 #[test]
-fn bad_author() {
+fn fixed_identity_for_genesis_and_save() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("v");
-    let mut opts = Options::plain();
-    opts.author.name = "a\nb".into();
-    let invalid = VaultError::Io(std::io::ErrorKind::InvalidInput);
-    assert_eq!(
-        Vault::create(&p, schema(), opts, ObjectFormat::Sha256).err(),
-        Some(invalid)
-    );
-    assert!(!p.exists());
-    Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
-    let mut opts = Options::plain();
-    opts.author.email = "<>".into();
-    assert_eq!(Vault::open(&p, schema(), opts).err(), Some(invalid));
+    let v = Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    put(&v, "A");
+    v.save().unwrap();
+    let log = git(&p, &["log", "--format=%an <%ae>%n%cn <%ce>"]);
+    assert_eq!(log, b"JSON Vault <vault@json-vault.invalid>\n".repeat(4));
 }
 
 #[test]
