@@ -203,52 +203,6 @@ fn deep_callback_output_is_disposed_on_both_error_paths() {
     assert_eq!(retry.changed, 3);
 }
 
-#[test]
-fn filtered_candidate_counts_untouched_values() {
-    let model = Model::closed("items")
-        .primary_key("id", Type::Text)
-        .index("id")
-        .required("v", Type::array(Type::Integer));
-    let rows = (0..32)
-        .map(|i| ("items", json!({"id":i.to_string(),"v":vec![0;62497]})))
-        .collect();
-    let db = Database::memory(DbSchema::new(1).add_model(model).build().unwrap(), rows).unwrap();
-    let version = db.view().revision();
-    let live = db.collection("items").unwrap();
-    let append = || {
-        live.find().where_eq("id", "0").update_many(|doc| {
-            doc["v"].as_array_mut().unwrap().push(json!(1));
-            Ok(())
-        })
-    };
-    assert!(matches!(append(), Err(Error::LimitExceeded)));
-    assert_eq!(db.view().revision(), version);
-    assert!(db.view().dirty_keys().is_empty());
-    assert_eq!(
-        live.get("0").unwrap().unwrap()["v"]
-            .as_array()
-            .unwrap()
-            .len(),
-        62497
-    );
-    // Free one value on a different row. The same append now fits exactly.
-    live.find()
-        .where_eq("id", "1")
-        .update_many(|doc| {
-            doc["v"].as_array_mut().unwrap().pop();
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(append().unwrap().changed, 1);
-    assert_eq!(
-        live.get("0").unwrap().unwrap()["v"]
-            .as_array()
-            .unwrap()
-            .len(),
-        62498
-    );
-}
-
 #[cfg(all(not(target_arch = "wasm32"), panic = "unwind"))]
 #[test]
 fn caught_panic_preserves_snapshot_and_writer_access() {

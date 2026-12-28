@@ -9,17 +9,17 @@ const MIB: usize = 1 << 20;
 #[test]
 fn only_the_final_setting_of_each_limit_is_validated() -> Result<(), Error> {
     type Setter = fn(Limits, usize) -> Limits;
-    let setters: [(Setter, usize); 3] = [
-        (Limits::max_rows, 100_000),
-        (Limits::max_matches, 10_000),
-        (Limits::max_selection_bytes, 8 * MIB),
+    let setters: [(Setter, usize, usize); 3] = [
+        (Limits::max_rows, 100_000, 1_000_000),
+        (Limits::max_matches, 10_000, 1_000_000),
+        (Limits::max_selection_bytes, 8 * MIB, 64 * MIB),
     ];
-    for (set, default) in setters {
+    for (set, default, ceiling) in setters {
         let load = |limits| Database::memory_with_limits(catalog()?, vec![], limits);
-        for value in [1, default * 2] {
+        for value in [1, default * 2, ceiling] {
             load(set(Limits::default(), value))?;
         }
-        for value in [0, default * 2 + 1, usize::MAX] {
+        for value in [0, ceiling + 1, usize::MAX] {
             assert!(matches!(
                 load(set(Limits::default(), value)),
                 Err(Error::InvalidLimits)

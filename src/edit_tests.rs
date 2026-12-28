@@ -1,6 +1,41 @@
 use super::*;
 use serde_json::json;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn one_batch_can_replace_a_full_default_database() {
+    let schema = DbSchema::new(1)
+        .add_model(Model::closed("items").primary_key("id", Type::Text))
+        .build()
+        .unwrap();
+    let rows = (0..100_000)
+        .map(|n| ("items", json!({"id":format!("a{n:05}")})))
+        .collect();
+    let db = Database::memory(schema, rows).unwrap();
+    let edits = (0..100_000)
+        .map(|n| Edit::delete("items", &format!("a{n:05}")))
+        .chain((0..100_000).map(|n| Edit::put("items", json!({"id":format!("b{n:05}")}))))
+        .collect();
+    assert_eq!(
+        db.apply(db.view().revision(), edits).unwrap().changed,
+        200_000
+    );
+    assert!(
+        db.collection("items")
+            .unwrap()
+            .get("a00000")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.collection("items")
+            .unwrap()
+            .get("b99999")
+            .unwrap()
+            .is_some()
+    );
+}
+
 fn links() -> Database {
     let model = Model::closed("nodes")
         .primary_key("id", Type::Text)
@@ -65,25 +100,6 @@ fn contention_and_stale_precede_input() {
         db.apply(db.view().revision(), vec![deep()]),
         Err(Error::Document)
     ));
-}
-
-#[test]
-fn count_limit_includes_missing_deletes() {
-    let db = links();
-    let v = db.view().revision();
-    let missing = || {
-        (0..100_000)
-            .map(|i| Edit::delete("nodes", &i.to_string()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(db.apply(v.clone(), missing()).unwrap().changed, 0);
-    let mut over = missing();
-    over.push(deep());
-    assert!(matches!(
-        db.apply(v.clone(), over),
-        Err(Error::LimitExceeded)
-    ));
-    assert_eq!(db.view().revision(), v);
 }
 
 #[test]
@@ -161,65 +177,23 @@ fn one_row_work_with_and_without_a_held_view() {
 }
 
 #[test]
-fn final_value_limit_counts_untouched_rows() {
-    let model = Model::closed("items")
-        .primary_key("id", Type::Text)
-        .required("v", Type::array(Type::Integer));
-    let row = |i: usize, n: usize| json!({"id":i.to_string(),"v":vec![0;n]});
-    let db = Database::memory(
-        DbSchema::new(1).add_model(model).build().unwrap(),
-        (0..32).map(|i| ("items", row(i, 62497))).collect(),
-    )
-    .unwrap();
-    let v = db.view().revision();
-    let edit = |i, n| Edit::put("items", row(i, n));
-    assert!(matches!(
-        db.apply(v.clone(), vec![edit(0, 62498)]),
-        Err(Error::LimitExceeded)
-    ));
-    assert_eq!(db.view().revision(), v);
-    assert_eq!(
-        db.apply(v, vec![edit(0, 62498), edit(1, 62496)])
-            .unwrap()
-            .changed,
-        2
-    );
-}
-
-#[test]
-fn unchanged_puts_and_missing_deletes_pay_the_input_budget() {
+fn unchanged_puts_and_missing_deletes_do_not_change_revision() {
     let model = Model::closed("x")
         .primary_key("isbn", Type::Text)
         .required("v", Type::Text);
     let db = Database::memory(DbSchema::new(1).add_model(model).build().unwrap(), vec![]).unwrap();
-    // One MiB per operation including collection and target. Leave two
-    // bytes in the last operation for a missing one-byte ID in x.
-    let batch = || {
-        (0..64)
-            .map(|i| {
-                let id = format!("{i:02}");
-                let mut row = json!({"isbn":id,"v":""});
-                let len = validation::MIB
-                    - 1
-                    - id.len()
-                    - row.to_string().len()
-                    - if i == 63 { 2 } else { 0 };
-                row["v"] = Document::String("x".repeat(len));
-                Edit::put("x", row)
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut exact = batch();
-    exact.push(Edit::delete("x", "a"));
-    let saved = db.apply(db.view().revision(), exact).unwrap();
-    assert_eq!(saved.changed, 64);
-    let mut over = batch();
-    over.push(Edit::delete("x", "ab"));
-    assert!(matches!(
-        db.apply(saved.revision.clone(), over),
-        Err(Error::LimitExceeded)
-    ));
-    assert_eq!(db.view().revision(), saved.revision);
+    let row = json!({"isbn":"a","v":"value"});
+    db.apply(db.view().revision(), vec![Edit::put("x", row.clone())])
+        .unwrap();
+    let saved = db.view().revision();
+    let unchanged = db
+        .apply(
+            saved.clone(),
+            vec![Edit::put("x", row), Edit::delete("x", "missing")],
+        )
+        .unwrap();
+    assert_eq!(unchanged.changed, 0);
+    assert_eq!(unchanged.revision, saved);
 }
 
 #[test]
@@ -285,31 +259,6 @@ fn nodes_with_limits(count: usize, max_rows: usize) -> Database {
         .map(|i| ("nodes", json!({"id":i.to_string()})))
         .collect();
     Database::memory_with_limits(schema, rows, Limits::default().max_rows(max_rows)).unwrap()
-}
-
-#[test]
-fn raised_row_limit_keeps_the_operation_cap() {
-    let db = nodes_with_limits(100_001, 200_000);
-    let revision = db.view().revision();
-    // At most 18 bytes per operation including the collection name.
-    let missing = |n| {
-        (0..n)
-            .map(|i| Edit::delete("nodes", &format!("missing{i}")))
-            .collect()
-    };
-    assert_eq!(
-        db.apply(revision.clone(), missing(100_000))
-            .unwrap()
-            .changed,
-        0
-    );
-    assert_eq!(db.view().revision(), revision);
-    assert!(matches!(
-        db.apply(revision.clone(), missing(100_001)),
-        Err(Error::LimitExceeded)
-    ));
-    assert_eq!(db.view().revision(), revision);
-    assert!(db.view().dirty_keys().is_empty());
 }
 
 #[test]

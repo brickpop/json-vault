@@ -11,7 +11,7 @@ use std::sync::{
 mod tests;
 
 pub(super) use crate::journal::Delta;
-use crate::journal::{BATCHES, Batch, entry};
+use crate::journal::{Batch, entry};
 #[derive(PartialEq)]
 struct Base {
     schema: DbSchema,
@@ -179,9 +179,6 @@ impl Draft {
     ) -> Result<Self, Error> {
         if schema != image.base.schema || committed != image.base.committed {
             return Err(Error::Schema);
-        }
-        if image.batches.len() > BATCHES {
-            return Err(Error::LimitExceeded);
         }
         if image.batches.len() != image.count {
             return Err(Error::Document);

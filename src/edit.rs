@@ -1,7 +1,7 @@
 use crate::{
     Database, Document, Error, Key, Row, State, check_id,
     schema::NAME,
-    validation::{self, Budget, MIB, charge},
+    validation::{self, Budget, charge},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -186,12 +186,8 @@ impl State {
         edits: impl ExactSizeIterator<Item = Result<Edit, Error>>,
         output_limit: Option<usize>,
     ) -> Result<(Changes, Budget), Error> {
-        if edits.len() > 100_000 {
-            return Err(Error::LimitExceeded);
-        }
         let mut seen = BTreeSet::new();
         let mut changes = Changes::new();
-        let mut input = 0;
         let mut budget = self.budget;
         let mut output = 0;
         for edit in edits {
@@ -209,7 +205,6 @@ impl State {
                     .ok_or(Error::Document)?,
             };
             check_id(id)?;
-            charge(&mut input, name.len() + id.len(), 64 * MIB)?;
             let old = table.rows.get(id);
             if edit.target.is_some()
                 && let Some(doc) = &edit.document
@@ -231,7 +226,6 @@ impl State {
             if let Some(limit) = output_limit {
                 charge(&mut output, cost.encoded, limit)?;
             }
-            charge(&mut input, cost.encoded, 64 * MIB)?;
             let key = (name.to_owned(), id.to_owned());
             if !seen.insert(key.clone()) {
                 return Err(Error::Duplicate);

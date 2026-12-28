@@ -105,17 +105,4 @@ fn raising_rows_preserves_document_and_candidate_checks() {
         ),
         Err(Error::LimitExceeded)
     ));
-    // Each row has 62,500 values, except for one additional integer on the last row.
-    let docs = (0..32)
-        .map(|i| {
-            let mut row = json!({"id":i.to_string()});
-            row["samples"] = Document::Array(vec![json!(0); 62_497 + usize::from(i == 31)]);
-            row
-        })
-        .collect();
-    let model = items().required("samples", Type::array(Type::Integer));
-    assert!(matches!(
-        load(model, docs, raised()),
-        Err(Error::LimitExceeded)
-    ));
 }

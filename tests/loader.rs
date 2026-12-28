@@ -166,13 +166,13 @@ fn references_and_indexes_share_one_declaration_limit() {
 }
 
 #[test]
-fn snapshot_value_limit_counts_across_rows() {
+fn snapshot_values_pass_old_limit() {
     fn load(extra: usize) -> Result<Database, Error> {
         let model = Model::closed("series")
             .primary_key("id", Type::Text)
             .required("samples", Type::array(Type::Integer));
         let schema = checked(DbSchema::new(1).add_model(model).build());
-        // 32 × 62,500 = 2,000,000. Each row counts its root, ID and array.
+        // The old two-million-value boundary is now below the database budget.
         let mut rows = Vec::with_capacity(32);
         for i in 0..32 {
             let count = 62_500 - 3 + if i == 31 { extra } else { 0 };
@@ -184,5 +184,5 @@ fn snapshot_value_limit_counts_across_rows() {
     }
 
     drop(checked(load(0)));
-    assert!(matches!(load(1), Err(Error::LimitExceeded)));
+    drop(checked(load(1)));
 }

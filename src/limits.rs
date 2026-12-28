@@ -40,9 +40,9 @@ impl Limits {
     }
 
     pub(super) fn validate(self) -> Result<(), Error> {
-        if !(1..=200_000).contains(&self.rows)
-            || !(1..=20_000).contains(&self.matches)
-            || !(1..=16 * MIB).contains(&self.selection_bytes)
+        if !(1..=1_000_000).contains(&self.rows)
+            || !(1..=1_000_000).contains(&self.matches)
+            || !(1..=64 * MIB).contains(&self.selection_bytes)
         {
             return Err(Error::InvalidLimits);
         }

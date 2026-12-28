@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Model, Type, validation::MIB};
+use crate::{Model, Type};
 use serde_json::json;
 
 fn start() -> Session {
@@ -193,121 +193,21 @@ fn lost_handles() {
 }
 
 #[test]
-fn suffix_limits() {
-    for (count, size) in [
-        (1024, 1),
-        (
-            128,
-            MIB - 26 - json!({"id":"0","note":""}).to_string().len(),
-        ),
-    ] {
-        let mut s = start();
-        let x = "x".repeat(size);
-        let y = "y".repeat(size);
-        change(&mut s, &x).unwrap();
-        let b = s.view();
-        let charge = s.editor.bytes;
-        let id = prepare(&mut s);
-        let prefix = s.editor.log[0].ops.clone();
-        for n in 1..count {
-            change(&mut s, if n % 2 == 1 { &y } else { &x }).unwrap();
-        }
-        let c = s.view();
-        let suffix = s.editor.log[1].ops.clone();
-        assert_eq!(s.editor.bytes, charge * count);
-        if count == 128 {
-            assert_eq!(s.editor.bytes, 128 * MIB)
-        }
-        assert!(matches!(
-            change(&mut s, &x),
-            Err(Core(Error::LimitExceeded))
-        ));
-        assert_eq!(s.view().revision(), c.revision());
-        s.publish_once(id.clone()).unwrap();
-        assert_eq!(s.resolve(id), Ok(Settlement::Confirmed));
-        assert_eq!(
-            (s.editor.log.len(), s.editor.bytes),
-            (count - 1, charge * (count - 1))
-        );
-        assert!(Arc::ptr_eq(&suffix, &s.editor.log[0].ops));
-        assert_eq!(Arc::strong_count(&prefix), 1);
-        replay(&s);
-        let z = "z".repeat(size);
-        change(&mut s, &z).unwrap();
-        assert_eq!(s.editor.bytes, charge * count);
-        assert_eq!(s.editor.log.last().unwrap().sequence, count as u64);
-        assert!(matches!(
-            change(&mut s, &y),
-            Err(Core(Error::LimitExceeded))
-        ));
-        replay(&s);
-        let next = prepare(&mut s);
-        s.publish_once(next.clone()).unwrap();
-        assert_eq!(s.resolve(next), Ok(Settlement::Confirmed));
-        assert!(s.editor.log.is_empty());
-        assert_eq!(s.editor.bytes, 0);
-        read(&b, &x);
-        read(&c, &y);
-        read(&s.saved(), &z);
-        assert_eq!((s.controls.sent, s.controls.observed), (2, 2));
-        let base = s.saved();
-        for _ in 0..count / 2 {
-            change(&mut s, &x).unwrap();
-            change(&mut s, &z).unwrap();
-        }
-        let held = s.view();
-        assert!(!s.status().dirty);
-        assert_eq!(s.prepare_save(held.revision()), Ok(None));
-        let query = || {
-            held.collection("m")
-                .unwrap()
-                .find()
-                .where_eq("note", z.as_str())
-        };
-        let edit = |doc: &mut Document| {
-            doc["note"] = x.as_str().into();
-            Ok(())
-        };
-        assert!(matches!(
-            s.update_many(query(), edit),
-            Err(Core(Error::LimitExceeded))
-        ));
-        assert_eq!(s.status().save, SaveState::Idle);
-        assert_eq!(s.view().revision(), held.revision());
-        assert_eq!(s.saved().revision(), base.revision());
-        read(&s.view(), &z);
-        read(&s.saved(), &z);
-        assert!(
-            s.view()
-                .collection("m")
-                .unwrap()
-                .find()
-                .where_eq("note", x.as_str())
-                .collect()
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            (s.editor.log.len(), s.editor.bytes),
-            (count, count * charge)
-        );
-        s.discard(held.revision()).unwrap();
-        assert_eq!((s.editor.log.len(), s.editor.bytes), (0, 0));
-        assert_ne!(s.view().revision(), held.revision());
-        let fresh = s
-            .view()
-            .collection("m")
-            .unwrap()
-            .find()
-            .where_eq("note", z.as_str());
-        assert_eq!(s.update_many(fresh, edit).unwrap().changed, 1);
-        assert_eq!(s.editor.log[0].sequence, 1);
-        assert_eq!(s.editor.bytes, charge);
-        read(&held, &z);
-        read(&base, &z);
-        read(&s.view(), &x);
-        replay(&s);
+fn suffix_after_many_edits() {
+    let mut s = start();
+    change(&mut s, "x").unwrap();
+    let before = s.view();
+    let id = prepare(&mut s);
+    for n in 1..1025 {
+        change(&mut s, if n % 2 == 1 { "y" } else { "x" }).unwrap();
     }
+    assert_eq!(s.editor.log.len(), 1025);
+    s.publish_once(id.clone()).unwrap();
+    assert_eq!(s.resolve(id), Ok(Settlement::Confirmed));
+    assert_eq!(s.editor.log.len(), 1024);
+    replay(&s);
+    read(&before, "x");
+    read(&s.view(), "x");
     passed::check(|| {});
 }
 

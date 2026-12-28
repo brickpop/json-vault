@@ -6,30 +6,6 @@ pub const MANIFEST: usize = 512 * 1024;
 pub const SLOTS: usize = 256;
 pub const DATA: usize = 64 * 1024 * 1024 + 200_000;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn bounded_parts() {
-        let make =
-            |n, m, c| Snapshot::from_parts([0; 16], Profile::Plain1, vec![1; n], vec![2; m], c);
-        let s = make(1024, MANIFEST, vec![vec![]; SLOTS]).unwrap();
-        assert_eq!(s.collections().len(), SLOTS);
-        assert_eq!(s.revision_id().len(), 1024);
-        assert!(format!("{s:?}") == "Snapshot(..)");
-        assert_eq!(make(0, 0, vec![]).unwrap_err(), ReadError::InvalidInput);
-        for result in [
-            make(1025, 0, vec![]),
-            make(1, MANIFEST + 1, vec![]),
-            make(1, 0, vec![vec![]; SLOTS + 1]),
-            make(1, 0, vec![vec![0; DATA], vec![0]]),
-        ] {
-            assert_eq!(result.unwrap_err(), ReadError::LimitExceeded);
-        }
-        make(1, 0, vec![vec![0; DATA]]).unwrap();
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
     Plain1,
@@ -109,5 +85,29 @@ impl Snapshot {
     }
     pub fn collections(&self) -> impl ExactSizeIterator<Item = &[u8]> + '_ {
         self.collections.iter().map(Vec::as_slice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_parts() {
+        let make =
+            |n, m, c| Snapshot::from_parts([0; 16], Profile::Plain1, vec![1; n], vec![2; m], c);
+        let s = make(1024, MANIFEST, vec![vec![]; SLOTS]).unwrap();
+        assert_eq!(s.collections().len(), SLOTS);
+        assert_eq!(s.revision_id().len(), 1024);
+        assert!(format!("{s:?}") == "Snapshot(..)");
+        assert_eq!(make(0, 0, vec![]).unwrap_err(), ReadError::InvalidInput);
+        for result in [
+            make(1025, 0, vec![]),
+            make(1, MANIFEST + 1, vec![]),
+            make(1, 0, vec![vec![]; SLOTS + 1]),
+            make(1, 0, vec![vec![0; DATA], vec![0]]),
+        ] {
+            assert_eq!(result.unwrap_err(), ReadError::LimitExceeded);
+        }
+        make(1, 0, vec![vec![0; DATA]]).unwrap();
     }
 }

@@ -17,6 +17,203 @@ fn schema(field: Type) -> Result<DbSchema, Error> {
 }
 
 #[test]
+fn scalar_types_validate_load_and_edit() {
+    let cases = [
+        (Type::Boolean, json!(true), json!(false), json!("true")),
+        (
+            Type::Date,
+            json!("2024-02-29"),
+            json!("2000-01-01"),
+            json!("2023-02-29"),
+        ),
+        (Type::Decimal, json!("-12.50"), json!("0"), json!("1e3")),
+    ];
+    for (field, first, second, bad) in cases {
+        let schema = schema(field).unwrap();
+        let row = |v| json!({"id":"a","v":v});
+        assert!(matches!(
+            Database::memory(schema.clone(), vec![("items", row(bad.clone()))]),
+            Err(Error::Document)
+        ));
+        let db = Database::memory(schema, vec![("items", row(first))]).unwrap();
+        assert!(matches!(
+            db.apply(
+                db.view().revision(),
+                vec![Edit::replace("items", "a", row(bad))]
+            ),
+            Err(Error::Document)
+        ));
+        db.apply(
+            db.view().revision(),
+            vec![Edit::replace("items", "a", row(second.clone()))],
+        )
+        .unwrap();
+        assert_eq!(
+            db.collection("items").unwrap().get("a").unwrap(),
+            Some(row(second))
+        );
+    }
+    for bad in [
+        "2024-00-01",
+        "2024-04-31",
+        "1900-02-29",
+        "0000-01-01",
+        "2024-1-01",
+        "2024-01-01Z",
+    ] {
+        assert!(matches!(
+            Database::memory(
+                schema(Type::Date).unwrap(),
+                vec![("items", json!({"id":"a","v":bad}))]
+            ),
+            Err(Error::Document)
+        ));
+    }
+    for bad in [
+        "", "-", "+1", ".5", "1.", "1.2.3", " 1", "007", "-0", "-0.00",
+    ] {
+        assert!(matches!(
+            Database::memory(
+                schema(Type::Decimal).unwrap(),
+                vec![("items", json!({"id":"a","v":bad}))]
+            ),
+            Err(Error::Document)
+        ));
+    }
+    for (field, value) in [(Type::Date, "2000-02-29"), (Type::Decimal, "-0.5")] {
+        Database::memory(
+            schema(field).unwrap(),
+            vec![("items", json!({"id":"a","v":value}))],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn date_and_decimal_indexes_use_exact_strings() {
+    for (field, value, other) in [
+        (Type::Date, "2024-02-29", "2024-03-01"),
+        (Type::Decimal, "-12.50", "-12.5"),
+    ] {
+        let schema = DbSchema::new(1)
+            .add_model(
+                Model::closed("items")
+                    .primary_key("id", Type::Text)
+                    .required("v", field)
+                    .index("v"),
+            )
+            .build()
+            .unwrap();
+        let row = json!({"id":"a","v":value});
+        let db = Database::memory(
+            schema,
+            vec![
+                ("items", row.clone()),
+                ("items", json!({"id":"b","v":other})),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            db.collection("items")
+                .unwrap()
+                .find()
+                .where_eq("v", value)
+                .collect()
+                .unwrap(),
+            vec![row]
+        );
+    }
+}
+
+#[test]
+fn new_types_have_distinct_schema_bindings() {
+    let binding = |field| {
+        let db = Database::memory(schema(field).unwrap(), vec![]).unwrap();
+        crate::serialization::binding(&db.0.snapshot())
+    };
+    let names = [Type::Text, Type::Boolean, Type::Date, Type::Decimal].map(binding);
+    for (i, first) in names.iter().enumerate() {
+        for second in &names[i + 1..] {
+            assert_ne!(first, second);
+        }
+    }
+}
+
+fn scalar_catalog() -> DbSchema {
+    DbSchema::new(1)
+        .add_model(
+            Model::closed("items")
+                .primary_key("id", Type::Text)
+                .required("flag", Type::Boolean)
+                .required("date", Type::Date)
+                .required("amount", Type::Decimal),
+        )
+        .build()
+        .unwrap()
+}
+
+fn scalar_row() -> Document {
+    json!({"id":"a","flag":true,"date":"2024-02-29","amount":"-12.50"})
+}
+
+#[test]
+fn plain_reopen_scalars_and_reject_bad_date() {
+    use crate::{
+        bytes::MemoryStage,
+        plain::{self, SnapshotError},
+    };
+    use sha2::{Digest, Sha256};
+
+    let db = Database::memory(scalar_catalog(), vec![("items", scalar_row())]).unwrap();
+    let files = plain::write(&db.view(), MemoryStage::new()).unwrap();
+    let reopened = plain::open(scalar_catalog(), Limits::default(), &files).unwrap();
+    assert_eq!(
+        reopened.collection("items").unwrap().get("a").unwrap(),
+        Some(scalar_row())
+    );
+
+    let mut invalid = crate::bytes::MemoryFiles {
+        manifest: files.manifest.clone(),
+        blobs: files.blobs.clone(),
+    };
+    let row = std::str::from_utf8(&invalid.blobs[0])
+        .unwrap()
+        .replace("2024-02-29", "2023-02-29");
+    invalid.blobs[0] = row.into_bytes();
+    let mut manifest: Document = serde_json::from_slice(&invalid.manifest).unwrap();
+    manifest["files"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(&invalid.blobs[0])));
+    invalid.manifest = crate::serialization::encode(manifest);
+    assert!(matches!(
+        plain::open(scalar_catalog(), Limits::default(), &invalid),
+        Err(SnapshotError::Validation(Error::Document))
+    ));
+}
+
+#[cfg(feature = "client-codec")]
+#[test]
+fn encrypted_reopen_scalars() {
+    crate::client::trace::fixed(|| {
+        let db = Database::memory(scalar_catalog(), vec![("items", scalar_row())]).unwrap();
+        let keys = crate::client::Genesis::new("scalar-test".into()).unwrap();
+        let vault = keys.id();
+        let candidate = keys.encode(&db.view(), |_, _| true).unwrap();
+        let (reopened, _) = crate::client::open(
+            vault,
+            "scalar-test".into(),
+            scalar_catalog(),
+            Limits::default(),
+            crate::client::Parent::Genesis,
+            candidate.files(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.collection("items").unwrap().get("a").unwrap(),
+            Some(scalar_row())
+        );
+    });
+}
+
+#[test]
 fn rejects_bad_declarations() {
     let model = || Model::closed("m").primary_key("id", Type::Text);
     for invalid in [

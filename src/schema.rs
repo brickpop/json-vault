@@ -32,6 +32,9 @@ pub(crate) struct Shape {
 pub(crate) enum Kind {
     Text,
     Integer,
+    Boolean,
+    Date,
+    Decimal,
     Array(Box<Shape>),
     Object(BTreeMap<String, Shape>),
 }
@@ -72,6 +75,10 @@ impl Shape {
 impl Type {
     pub const Text: Self = Self(Ok(Shape::new(Kind::Text)));
     pub const Integer: Self = Self(Ok(Shape::new(Kind::Integer)));
+    pub const Boolean: Self = Self(Ok(Shape::new(Kind::Boolean)));
+    pub const Date: Self = Self(Ok(Shape::new(Kind::Date)));
+    /// Exact decimal text. Trailing zeroes are preserved, so `1.5` and `1.50` query differently.
+    pub const Decimal: Self = Self(Ok(Shape::new(Kind::Decimal)));
     pub fn closed_object() -> Self {
         Self(Ok(Shape::new(Kind::Object(BTreeMap::new()))))
     }
@@ -211,10 +218,12 @@ impl Builder {
                     .references
                     .values()
                     .any(|target| !db.models.contains_key(target))
-                || model
-                    .indexes
-                    .iter()
-                    .any(|key| !matches!(fields.get(key).map(|f| &f.kind), Some(Kind::Text)))
+                || model.indexes.iter().any(|key| {
+                    !matches!(
+                        fields.get(key).map(|f| &f.kind),
+                        Some(Kind::Text | Kind::Date | Kind::Decimal)
+                    )
+                })
             {
                 return Err(Schema);
             }

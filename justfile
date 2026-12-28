@@ -164,7 +164,7 @@ _session platform:
     just _portable {{platform}} session::memory_session -p json-vault --test session
     just _portable {{platform}} session::memory_session --manifest-path tests/session-consumer/Cargo.toml --test session
     p=json_vault::session::tests
-    just _portable {{platform}} "$p::recover_terminal $p::lost_handles $p::suffix_limits $p::filtered_batch" -p json-vault --lib
+    just _portable {{platform}} "$p::recover_terminal $p::lost_handles $p::suffix_after_many_edits $p::filtered_batch" -p json-vault --lib
 
 # Run both test suites
 [group('test')]

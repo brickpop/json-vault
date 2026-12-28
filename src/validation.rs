@@ -6,6 +6,52 @@ use Error::{Document as Invalid, LimitExceeded};
 use std::io::{self, Write};
 
 pub(super) const MIB: usize = 1 << 20;
+pub(super) const DATABASE_BYTES: usize = 256 * MIB;
+fn date(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !b
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
+        return false;
+    }
+    let number = |start: usize, end: usize| s[start..end].parse::<u32>().unwrap();
+    let (year, month, day) = (number(0, 4), number(5, 7), number(8, 10));
+    if year == 0 || !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    day >= 1 && day <= days[month as usize - 1]
+}
+fn decimal(s: &str) -> bool {
+    let negative = s.starts_with('-');
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+    !whole.is_empty()
+        && (whole == "0" || !whole.starts_with('0'))
+        && whole.bytes().all(|b| b.is_ascii_digit())
+        && !fraction.is_empty()
+        && fraction.bytes().all(|b| b.is_ascii_digit())
+        && (!negative || whole.bytes().any(|b| b != b'0') || fraction.bytes().any(|b| b != b'0'))
+}
 #[derive(Clone, Copy, Default)]
 pub(super) struct Budget {
     pub rows: usize,
@@ -39,11 +85,11 @@ impl Write for Size {
 impl Budget {
     pub fn add(&mut self, cost: Self, max_rows: usize) -> Result<(), Error> {
         charge(&mut self.rows, cost.rows, max_rows)?;
-        charge(&mut self.values, cost.values, 2_000_000)?;
-        charge(&mut self.strings, cost.strings, 64 * MIB)?;
-        charge(&mut self.encoded, cost.encoded, 64 * MIB)?;
-        charge(&mut self.entries, cost.entries, 1_000_000)?;
-        charge(&mut self.material, cost.material, 64 * MIB)
+        charge(&mut self.values, cost.values, 20_000_000)?;
+        charge(&mut self.strings, cost.strings, DATABASE_BYTES)?;
+        charge(&mut self.encoded, cost.encoded, DATABASE_BYTES)?;
+        charge(&mut self.entries, cost.entries, 16_000_000)?;
+        charge(&mut self.material, cost.material, DATABASE_BYTES)
     }
 
     pub fn remove(&mut self, cost: Self) {
@@ -74,7 +120,7 @@ impl Budget {
         self.visit(&model.root, row, &mut 0)?;
         let mut bytes = Size::default();
         serde_json::to_writer(&mut bytes, row).map_err(|_| LimitExceeded)?;
-        charge(&mut self.encoded, bytes.0, 64 * MIB)?;
+        charge(&mut self.encoded, bytes.0, DATABASE_BYTES)?;
         let id = row[&model.id].as_str().ok_or(Invalid)?;
         check_id(id)?;
         for field in model.references.keys() {
@@ -82,19 +128,32 @@ impl Budget {
         }
         // Charge every index entry before building buckets.
         for field in &model.indexes {
-            charge(&mut self.entries, 1, 1_000_000)?;
+            charge(&mut self.entries, 1, 16_000_000)?;
             let component = row[field].as_str().ok_or(Invalid)?;
-            charge(&mut self.material, id.len() + component.len() + 4, 64 * MIB)?;
+            charge(
+                &mut self.material,
+                id.len() + component.len() + 4,
+                DATABASE_BYTES,
+            )?;
         }
         Ok(id)
     }
     // A checked schema bounds recursion, even for an over-deep input.
     fn visit(&mut self, shape: &Shape, value: &Document, count: &mut usize) -> Result<(), Error> {
         charge(count, 1, 65536)?;
-        charge(&mut self.values, 1, 2_000_000)?;
+        charge(&mut self.values, 1, 20_000_000)?;
         match (&shape.kind, value) {
             (Kind::Integer, Document::Number(n)) if n.is_i64() => (),
-            (Kind::Text, Document::String(s)) => charge(&mut self.strings, s.len(), 64 * MIB)?,
+            (Kind::Boolean, Document::Bool(_)) => (),
+            (Kind::Text, Document::String(s)) => {
+                charge(&mut self.strings, s.len(), DATABASE_BYTES)?
+            }
+            (Kind::Date, Document::String(s)) if date(s) => {
+                charge(&mut self.strings, s.len(), DATABASE_BYTES)?
+            }
+            (Kind::Decimal, Document::String(s)) if decimal(s) => {
+                charge(&mut self.strings, s.len(), DATABASE_BYTES)?
+            }
             (Kind::Array(item), Document::Array(items)) => {
                 for v in items {
                     self.visit(item, v, count)?;
@@ -102,7 +161,7 @@ impl Budget {
             }
             (Kind::Object(fields), Document::Object(obj)) if fields.len() == obj.len() => {
                 for (key, field) in fields {
-                    charge(&mut self.strings, key.len(), 64 * MIB)?;
+                    charge(&mut self.strings, key.len(), DATABASE_BYTES)?;
                     self.visit(field, obj.get(key).ok_or(Invalid)?, count)?;
                 }
             }
@@ -163,16 +222,22 @@ mod tests {
         let row = json!({"id":"ab","v":"\n"});
         let mut b = Budget {
             rows: 0,
-            values: 2_000_000 - 3,
-            strings: 64 * MIB - 6,
-            encoded: 64 * MIB - row.to_string().len(),
-            entries: 999_998,
-            material: 64 * MIB - 15,
+            values: 20_000_000 - 3,
+            strings: DATABASE_BYTES - 6,
+            encoded: DATABASE_BYTES - row.to_string().len(),
+            entries: 16_000_000 - 2,
+            material: DATABASE_BYTES - 15,
         };
         assert!(b.validate(model, &row, 1).is_ok());
         assert_eq!(
             (b.values, b.strings, b.encoded, b.entries, b.material),
-            (2_000_000, 64 * MIB, 64 * MIB, 1_000_000, 64 * MIB)
+            (
+                20_000_000,
+                DATABASE_BYTES,
+                DATABASE_BYTES,
+                16_000_000,
+                DATABASE_BYTES
+            )
         );
         for mut b in [
             Budget {

@@ -8,8 +8,7 @@ use crate::{
 use crate::{Edit, Snapshot};
 use std::sync::Arc;
 
-pub(crate) const BATCHES: usize = 1024;
-pub(crate) const BYTES: usize = 128 * MIB;
+pub(crate) const BYTES: usize = 256 * MIB;
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Delta {
@@ -48,9 +47,10 @@ fn charged(mut total: usize, changes: &Changes) -> Result<usize, Error> {
 
 impl Batch {
     pub fn prepare(count: usize, prior: usize, changes: &Changes) -> Result<Self, Error> {
-        if count >= BATCHES {
-            return Err(Error::LimitExceeded);
-        }
+        let sequence = u64::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::LimitExceeded)?;
         let bytes = charged(prior, changes)? - prior;
         let mut ops = Vec::new();
         ops.try_reserve_exact(changes.len())
@@ -60,7 +60,7 @@ impl Batch {
         }
 
         Ok(Self {
-            sequence: count as u64 + 1,
+            sequence,
             bytes,
             ops: Arc::new(ops),
         })

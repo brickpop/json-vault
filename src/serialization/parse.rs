@@ -70,6 +70,9 @@ impl<'de> Visitor<'de> for Node<'_> {
     fn visit_i64<E: Error>(self, v: i64) -> Result<Value, E> {
         Ok(Value::from(v))
     }
+    fn visit_bool<E: Error>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
     fn visit_u64<E: Error>(self, v: u64) -> Result<Value, E> {
         if !self.budget.manifest && v > i64::MAX as u64 {
             return Err(self.budget.reject(Fault::Syntax));

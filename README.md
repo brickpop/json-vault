@@ -133,7 +133,7 @@ evidence a caller can accept an older valid snapshot. A local no-op says
 nothing about destination freshness.
 
 Encrypted snapshots allow at most 100,000 rows even if the caller raises
-`max_rows` to 200,000. Lines include framing and a newline. Expansion can exceed the
+`max_rows` to 1,000,000. Lines include framing and a newline. Expansion can exceed the
 1 MiB line or 64 MiB total limit even when plaintext fits. These limits
 and the 64 MiB password derivation cost do not bound peak memory.
 The codec clears owned secret buffers on drop. Documents, views and
@@ -410,11 +410,15 @@ all remaining values. Logical limits do not bound peak allocation.
 Trial limits include 256 models, 256 fields per object, 4,096 total shape
 nodes, 4,096 references and indexes combined, depth 8 including the root
 and 256 UTF-8 bytes per name or ID.
-Use nonempty text IDs and signed 64-bit integers. Each row allows 65,536
-values and 1 MiB of compact JSON. A database allows 2 million
-values, 64 MiB of decoded strings including keys and 64 MiB of compact
-JSON. Up to 16 text indexes per model share a budget of 1 million entries
-and 64 MiB of IDs, values and four framing bytes per entry.
+Use nonempty text IDs and signed 64-bit integers. Boolean fields hold JSON
+booleans. Date fields hold calendar strings in `YYYY-MM-DD` form. Decimal
+fields hold strings such as `-12.50`, without exponents. Dates and decimals
+support exact text indexes and queries. Decimal `1.5` does not match `1.50`;
+leading zeros and negative zero are rejected. The application does decimal math.
+Each row allows 65,536 values and 1 MiB of compact JSON. A database allows
+20 million values, 256 MiB of decoded strings including keys and 256 MiB of
+compact JSON. Up to 16 text, date or decimal indexes per model share a budget
+of 16 million entries and 256 MiB of IDs, values and framing bytes.
 
 ## Choose a target
 
@@ -471,8 +475,8 @@ If a return is lost, check `status().save` independently of `dirty`.
   until another save is prepared. `Unchanged` and `Refused` preserve edits.
   Foreign or expired IDs return `Binding`. A conflicting operation returns `Busy`.
 
-Each effective batch adds one journal entry. Exceeding 1,024 entries or
-128 MiB of charged data rejects the entire edit with `Core(Error::LimitExceeded)`.
+Each effective batch adds one journal entry. Exceeding 256 MiB of charged
+unsaved edits rejects the entire edit with `Core(Error::LimitExceeded)`.
 A clean `prepare_save` returns `None` and keeps inverse entries. While idle,
 `session.discard(session.view().revision())` restores saved rows and clears the
 journal. Confirmation releases only the submitted entries.
@@ -577,16 +581,15 @@ assert!(books.get("b1")?.is_some());
 
 | Setter | Default | Inclusive range for synthetic trials |
 |---|---:|---:|
-| `max_rows` across all collections | 100,000 | 1–200,000 |
-| `max_matches` per selection | 10,000 | 1–20,000 |
-| `max_selection_bytes` in compact UTF-8 JSON bytes | 8,388,608 | 1–16,777,216 |
+| `max_rows` across all collections | 100,000 | 1–1,000,000 |
+| `max_matches` per selection | 10,000 | 1–1,000,000 |
+| `max_selection_bytes` in compact UTF-8 JSON bytes | 8,388,608 | 1–67,108,864 |
 
 These defaults and maxima are provisional. Set limits in trusted application
 code. Each setter replaces only its own value. The constructor checks the
 final settings before inspecting rows and returns `InvalidLimits` for any
 out-of-range value. The database and its views keep those settings for
-their lifetime. Raising one limit leaves all other checks in force,
-including the fixed operation count for `apply`.
+their lifetime. Raising one limit leaves all other checks in force.
 
 ### Read a book and find its author’s books
 
@@ -693,11 +696,10 @@ A changed batch always gets a fresh revision. `db.view().dirty_keys()`
 returns owned collection and ID pairs that differ from the loaded data.
 Restoring a row to its original value clears that key.
 
-Each batch allows 100,000 operations and 64 MiB total for collection
-names, target IDs and complete compact JSON, including unchanged inputs
-and missing deletes. A put also counts its ID as a target. The resulting
-database must still fit the load limits. Only changed rows need document
-validation. Incoming link counts protect references from unchanged rows.
+An edit batch may delete old rows and insert new ones in one operation. The
+resulting database must fit the row and byte budgets. Only changed rows need
+document validation. Incoming link counts protect references from unchanged
+rows.
 
 Snapshots share unchanged documents. A changed batch copies the table
 directory, index handles, existing dirty keys and the primary map of

@@ -23,6 +23,9 @@ fn shape(s: &Shape) -> Value {
     match &s.kind {
         Kind::Text => json!("text"),
         Kind::Integer => json!("integer"),
+        Kind::Boolean => json!("boolean"),
+        Kind::Date => json!("date"),
+        Kind::Decimal => json!("decimal"),
         Kind::Array(inner) => Value::Array(vec![shape(inner)]),
         Kind::Object(fields) => {
             Value::Object(fields.iter().map(|(k, v)| (k.clone(), shape(v))).collect())

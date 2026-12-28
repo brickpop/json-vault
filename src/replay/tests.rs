@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Model, Type, validation::MIB};
+use crate::{Model, Type};
 use serde_json::json;
 
 fn schema() -> DbSchema {
@@ -270,81 +270,17 @@ fn multibyte_mixed_batch_and_dangling_tail() -> Result<(), Error> {
 }
 
 #[test]
-fn exact_batch_count() -> Result<(), Error> {
+fn more_than_1024_batches_replay() -> Result<(), Error> {
     let d = start(1);
-    for i in 0..1024 {
+    for i in 0..1025 {
         apply(&d, vec![put("0", if i % 2 == 0 { "y" } else { "x" })])?;
     }
-    let v = d.view();
     let image = d.freeze();
-    assert_eq!(image.len(), 1024);
+    assert_eq!(image.len(), 1025);
     assert!(rebuild(&image)?.freeze() == image);
-    assert_eq!(apply(&d, vec![put("0", "x")])?.changed, 0);
-    assert!(matches!(
-        apply(&d, vec![put("0", "y")]),
-        Err(Error::LimitExceeded)
-    ));
-    assert_same(&d, &v, &image);
     let mut bad = image.clone();
-    let first = bad.batches[0].clone();
-    Arc::make_mut(&mut bad.batches).push(first);
-    last(&mut bad).sequence = 1025;
-    bad.count += 1;
-    bad.total += 26 + doc("0", "y").to_string().len();
-    assert!(matches!(rebuild(&bad), Err(Error::LimitExceeded)));
-    Ok(())
-}
-
-#[test]
-fn exact_byte_ceiling() -> Result<(), Error> {
-    let d = start(1);
-    let size = MIB - 26 - doc("0", "").to_string().len();
-    let x = "x".repeat(size);
-    let y = "y".repeat(size);
-    let over = "x".repeat(size + 1);
-    for i in 0..127 {
-        apply(&d, vec![put("0", if i % 2 == 0 { &y } else { &x })])?;
-    }
-    let v = d.view();
-    let saved = d.freeze();
-    let check_overflow = || -> Result<(), Error> {
-        assert_same(&d, &v, &saved);
-        let rows = d.view().collection("m")?;
-        assert!(rows.find().where_eq("note", &y).collect()? == [doc("0", &y)]);
-        assert!(rows.find().where_eq("note", &over).collect()?.is_empty());
-        Ok(())
-    };
-    assert!(matches!(
-        apply(&d, vec![put("0", &over)]),
-        Err(Error::LimitExceeded)
-    ));
-    check_overflow()?;
-    let mut calls = 0;
-    let mut filtered = |value: &str| {
-        d.update_many(v.revision(), "m", "note", &y, |row| {
-            calls += 1;
-            row["note"] = json!(value);
-            Ok(())
-        })
-    };
-    assert!(matches!(filtered(&over), Err(Error::LimitExceeded)));
-    check_overflow()?;
-    assert_eq!(filtered(&x)?.changed, 1);
-    assert_eq!(calls, 2);
-    let mut full = d.freeze();
-    assert_eq!(full.bytes(), 128 * MIB);
-    assert!(rebuild(&full)?.freeze() == full);
-    let at_limit = d.view();
-    assert_eq!(apply(&d, vec![put("0", &x)])?.changed, 0);
-    assert_eq!(
-        d.update_many(at_limit.revision(), "m", "note", &x, |_| Ok(()))?
-            .changed,
-        0
-    );
-    assert_same(&d, &at_limit, &full);
-    Arc::make_mut(&mut last(&mut full).ops)[0] = Delta::Put("m".into(), doc("0", &over));
-    full.total += 1;
-    assert!(matches!(rebuild(&full), Err(Error::LimitExceeded)));
+    last(&mut bad).sequence += 1;
+    assert!(matches!(rebuild(&bad), Err(Error::Document)));
     Ok(())
 }
 
