@@ -104,6 +104,10 @@ fn round_trip() {
             .collect::<Vec<_>>()
     };
     assert!(std::sync::Arc::ptr_eq(&first.blobs[0], &child.blobs[0]));
+    assert_eq!(
+        framing::manifest(&first.manifest).unwrap().files[0],
+        framing::manifest(&child.manifest).unwrap().files[0]
+    );
     assert_ne!(lines(&first)[0], lines(&child)[0]);
     assert_eq!(lines(&first)[1], lines(&child)[1]);
     let (fresh, keys) = open(
@@ -331,6 +335,7 @@ fn reject_misplaced_or_repeated_rows_under_a_valid_manifest() {
 
 #[test]
 fn upgrade_waits_for_the_last_row() {
+    use crate::{ObjectFormat, Options, Vault, git};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -347,8 +352,20 @@ fn upgrade_waits_for_the_last_row() {
             .build()
             .unwrap()
     };
-    let mut image = vector(true);
-    let (_, keys) = open_child(&image).unwrap();
+    // Publish each damaged image as a real Git tree with valid object IDs.
+    let reject = |image: &Image, options: Options, expected| {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git::init(dir.path(), ObjectFormat::Sha256).unwrap();
+        let head = git::publish(&repo, None, image, &options.author, &git::Reused::new()).unwrap();
+        drop(repo);
+        assert_eq!(
+            Vault::open(dir.path(), schema(), options).err(),
+            Some(expected)
+        );
+        assert_eq!(git::open(dir.path()).unwrap().1, head);
+    };
+    let mut image = vector(false);
+    let (_, keys) = open(password(), catalog(), Limits::default(), None, &image).unwrap();
     let mut m = framing::manifest(&image.manifest).unwrap();
     let file = Arc::make_mut(&mut image.blobs[1]);
     let index = file.len() - 10;
@@ -358,18 +375,9 @@ fn upgrade_waits_for_the_last_row() {
     image.manifest = wire::line(&m);
     wire::inspect(&image, 3)
         .unwrap()
-        .verify(&keys.key, Some(EVIDENCE), &image)
+        .verify(&keys.key, None, &image)
         .unwrap();
-    assert!(matches!(
-        open(
-            password(),
-            schema(),
-            Limits::default(),
-            Some(EVIDENCE),
-            &image
-        ),
-        Err(Damaged)
-    ));
+    reject(&image, Options::password(password().to_string()), Damaged);
     let mut plain = plain::write(&source().view()).unwrap();
     let data = Arc::make_mut(&mut plain.blobs[1]);
     let last = data.len() - 2;
@@ -377,10 +385,7 @@ fn upgrade_waits_for_the_last_row() {
     let mut manifest: Document = serde_json::from_slice(&plain.manifest).unwrap();
     manifest["files"][1]["sha256"] = json!(wire::digest(data));
     plain.manifest = serialization::encode(manifest);
-    assert!(matches!(
-        plain::open(schema(), Limits::default(), &plain),
-        Err(Damaged)
-    ));
+    reject(&plain, Options::plain(), Damaged);
     let data = Arc::make_mut(&mut plain.blobs[1]);
     data[last] = b'}';
     let i = data.windows(5).rposition(|w| w == b"title").unwrap();
@@ -388,10 +393,7 @@ fn upgrade_waits_for_the_last_row() {
     let mut manifest: Document = serde_json::from_slice(&plain.manifest).unwrap();
     manifest["files"][1]["sha256"] = json!(wire::digest(data));
     plain.manifest = serialization::encode(manifest);
-    assert!(matches!(
-        plain::open(schema(), Limits::default(), &plain),
-        Err(Schema(Error::Document))
-    ));
+    reject(&plain, Options::plain(), Schema(Error::Document));
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 #[test]

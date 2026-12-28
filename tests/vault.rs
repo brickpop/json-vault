@@ -296,6 +296,9 @@ fn symlink_refusals() {
     put(&v, "A");
     let id = v.head().to_string();
     let file = format!("objects/{}/{}", &id[..2], &id[2..]);
+    fs::create_dir_all(p.join("logs/refs/heads")).unwrap();
+    fs::create_dir_all(p.join("objects/info")).unwrap();
+    fs::write(p.join("packed-refs"), b"").unwrap();
     for name in [
         "config",
         "HEAD",
@@ -303,6 +306,12 @@ fn symlink_refusals() {
         "refs/heads",
         "refs/heads/main",
         "objects",
+        "objects/info",
+        "objects/pack",
+        "packed-refs",
+        "logs",
+        "logs/refs",
+        "logs/refs/heads",
         "vault.lock",
         &file[..10],
         &file,
@@ -506,12 +515,23 @@ fn linked_vault_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let real = tmp.path().join("real");
     let alias = tmp.path().join("alias");
-    Vault::create(&real, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
-    std::os::unix::fs::symlink(real, &alias).unwrap();
+    Vault::create(&alias, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    let live = Vault::open(&alias, schema(), Options::plain()).unwrap();
+    put(&live, "A");
+    std::fs::rename(&alias, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
     assert!(matches!(
         Vault::open(&alias, schema(), Options::plain()),
         Err(VaultError::Unsupported)
     ));
+    assert_eq!(live.save(), Err(VaultError::Unsupported));
+    assert_eq!(
+        Vault::open(&real, schema(), Options::plain())
+            .unwrap()
+            .head(),
+        live.head()
+    );
+    assert_eq!(live.changes().len(), 1);
 }
 #[test]
 fn bad_author() {

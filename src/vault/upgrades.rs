@@ -141,6 +141,7 @@ fn upgrade_direct_and_through_intermediate() {
                     Err(Schema(Error::Schema))
                 ));
                 let fresh = Vault::open(&path, newer(3, !restate), options(encrypted)).unwrap();
+                assert_eq!(fresh.head(), saved);
                 assert_eq!(
                     fresh.db().collection("items").unwrap().get("a").unwrap(),
                     Some(
@@ -160,10 +161,64 @@ fn upgrade_direct_and_through_intermediate() {
                     Vault::open(&path, old(), options(encrypted)),
                     Err(VaultError::NewerVault)
                 ));
+                assert_eq!(
+                    Vault::open(&path, newer(3, restate), options(encrypted))
+                        .unwrap()
+                        .head(),
+                    saved
+                );
             }
         }
     }
 }
+#[test]
+fn upgrade_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let v1 = old();
+    let v2 = DbSchema::from(&v1)
+        .version(2)
+        .change_model("old", |m| {
+            m.change_reference("text", "gone")
+                .required_reference("parent", "old")
+        })
+        .change_rows("old", |row| {
+            row["parent"] = row["key"].clone();
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let v = Vault::create(&path, v1, Options::plain(), ObjectFormat::Sha256).unwrap();
+    v.db()
+        .apply(
+            v.db().view().revision(),
+            vec![
+                Edit::put("gone", json!({"id":"x"})),
+                Edit::put("old", json!({"key":"a","text":"x","v":"keep"})),
+            ],
+        )
+        .unwrap();
+    v.save().unwrap();
+    let upgraded = Vault::open(&path, v2.clone(), Options::plain()).unwrap();
+    let expected = json!({"key":"a","text":"x","parent":"a","v":"keep"});
+    let read = |v: &Vault| v.db().collection("old").unwrap().get("a").unwrap().unwrap();
+    assert_eq!(read(&upgraded), expected);
+    let head = upgraded.save().unwrap();
+    let fresh = Vault::open(&path, v2, Options::plain()).unwrap();
+    assert_eq!(fresh.head(), head);
+    assert_eq!(read(&fresh), expected);
+    for field in ["text", "parent"] {
+        let mut row = expected.clone();
+        row[field] = json!("missing");
+        assert!(matches!(
+            fresh
+                .db()
+                .apply(fresh.db().view().revision(), vec![Edit::put("old", row)]),
+            Err(Error::Reference)
+        ));
+    }
+}
+
 #[test]
 fn refusal_leaves_previous_head() {
     let dir = tempfile::tempdir().unwrap();
@@ -274,13 +329,14 @@ fn refusal_leaves_previous_head() {
         ));
     }
     let second_path = dir.path().join("two");
-    Vault::create(
+    let second_head = Vault::create(
         &second_path,
         newer(2, false),
         Options::plain(),
         ObjectFormat::Sha256,
     )
-    .unwrap();
+    .unwrap()
+    .head();
     assert!(matches!(
         Vault::open(
             &second_path,
@@ -289,12 +345,40 @@ fn refusal_leaves_previous_head() {
         ),
         Err(VaultError::OlderVault)
     ));
+    assert_eq!(
+        Vault::open(&second_path, newer(2, false), Options::plain())
+            .unwrap()
+            .head(),
+        second_head
+    );
 }
 
 #[test]
 fn invalid_versions() {
     let v1 = old();
+    let linked = DbSchema::from(&v1)
+        .version(2)
+        .change_model("old", |m| m.change_reference("text", "gone"))
+        .change_rows("old", |_| Ok(()))
+        .build()
+        .unwrap();
+    let gone = || Model::closed("gone").primary_key("id", Type::Text);
     for b in [
+        DbSchema::from(&v1).version(2).add_model(gone()).build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .drop_model("gone")
+            .add_model(gone())
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .rename_model("old", "items")
+            .change_model("old", |m| m.drop_field("text"))
+            .build(),
+        DbSchema::from(&linked)
+            .version(3)
+            .change_model("old", |m| m.change_reference("text", "old"))
+            .build(),
         DbSchema::from(&v1)
             .version(2)
             .add_model(second())
@@ -407,16 +491,10 @@ fn invalid_versions() {
             .restate(2)
             .add_model(Model::closed("old").primary_key("id", Type::Text))
             .build(),
-        {
-            let v2 = DbSchema::from(&v1)
-                .version(2)
-                .change_model("old", |m| m.change_reference("text", "gone"))
-                .change_rows("old", |_| Ok(()))
-                .build()
-                .unwrap();
-            DbSchema::from(&v2).version(3).drop_model("gone")
-        }
-        .build(),
+        DbSchema::from(&linked)
+            .version(3)
+            .drop_model("gone")
+            .build(),
     ] {
         assert!(matches!(b, Err(Error::Schema)))
     }
@@ -459,6 +537,14 @@ fn shared_history_and_fingerprint() {
         .change_rows("b", |_| Ok(()))
         .build()
         .unwrap();
+    let reordered = DbSchema::from(&first)
+        .version(2)
+        .change_rows("b", |_| Ok(()))
+        .rename_field("b", "id", "key")
+        .rename_model("a", "b")
+        .build()
+        .unwrap();
+    assert_eq!(reordered.binding, v2.binding);
     let same = DbSchema::from(&first)
         .restate(2)
         .change_rows("b", |_| Ok(()))

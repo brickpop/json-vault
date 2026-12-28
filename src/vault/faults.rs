@@ -118,7 +118,11 @@ fn concurrent_callback() {
     let scratch = tempfile::tempdir().unwrap();
     let p = scratch.path().join("v");
     let v = create(&p);
-    edit(&v, "A");
+    v.db.apply(
+        v.db.view().revision(),
+        vec![put("a", "A"), put("b", "keep")],
+    )
+    .unwrap();
     std::thread::scope(|scope| {
         let (start, wait) = mpsc::channel();
         let (done, resume) = mpsc::channel();
@@ -143,7 +147,13 @@ fn concurrent_callback() {
         v.save().unwrap();
         done.send(()).unwrap();
     });
-    assert_eq!(v.changes().len(), 1);
+    assert_eq!(
+        v.changes(),
+        vec![Change::Put {
+            collection: "items".into(),
+            document: serde_json::json!({"id":"a","v":"B"}),
+        }]
+    );
     check(&open(&p), "A");
     check(&v, "B");
 }
