@@ -170,7 +170,7 @@ fn one_row_work_with_and_without_a_held_view() {
             assert!(view.collection("items").unwrap().get("0").unwrap() == Some(doc(0, "A", "x")));
         }
         assert!(Arc::ptr_eq(
-            &db.0.base.tables["items"].rows["1"],
+            &db.0.versions.read().unwrap().base.tables["items"].rows["1"],
             &db.0.snapshot().tables["items"].rows["1"]
         ));
     }

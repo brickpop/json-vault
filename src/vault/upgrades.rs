@@ -1,0 +1,545 @@
+use super::*;
+use crate::{Model, Type};
+use serde_json::json;
+
+fn options(encrypted: bool) -> Options {
+    if encrypted {
+        Options::password("test".into())
+    } else {
+        Options::plain()
+    }
+}
+fn original() -> crate::Builder {
+    DbSchema::new(1)
+        .add_model(
+            Model::closed("old")
+                .primary_key("key", Type::Text)
+                .required("v", Type::Text)
+                .index("v")
+                .required("text", Type::Text),
+        )
+        .add_model(Model::closed("gone").primary_key("id", Type::Text))
+}
+fn old() -> DbSchema {
+    original().build().unwrap()
+}
+fn second() -> Model {
+    Model::closed("items")
+        .primary_key("id", Type::Text)
+        .required("flag", Type::Boolean)
+        .required("date", Type::Date)
+        .required("num", Type::Integer)
+        .required("amount", Type::Decimal)
+        .required("list", Type::array(Type::Text))
+        .required(
+            "object",
+            Type::closed_object().required("flag", Type::Boolean),
+        )
+        .index("date")
+}
+fn convert(row: &mut crate::Document) -> Result<(), Error> {
+    assert_eq!(
+        row,
+        &json!({"id":"a","flag":"yes","text":"old","num":0,"amount":"0","list":[],"object":{"flag":false}})
+    );
+    row["flag"] = json!(true);
+    row["date"] = json!("2026-01-01");
+    Ok(())
+}
+fn newer(version: u32, restate: bool) -> DbSchema {
+    let v1 = old();
+    let b = if restate {
+        DbSchema::from(&v1)
+            .restate(2)
+            .add_model(second())
+            .rename_model("old", "items")
+            .rename_field("items", "key", "id")
+            .rename_field("items", "v", "flag")
+            .change_rows("items", convert)
+            .build()
+            .unwrap()
+    } else {
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("items", |m| {
+                m.drop_field("text")
+                    .drop_index("flag")
+                    .change_type("flag", Type::Boolean)
+                    .index("date")
+                    .required("date", Type::Date)
+                    .required("num", Type::Integer)
+                    .required("amount", Type::Decimal)
+                    .required("list", Type::array(Type::Text))
+                    .required(
+                        "object",
+                        Type::closed_object().required("flag", Type::Boolean),
+                    )
+            })
+            .rename_field("items", "key", "id")
+            .rename_field("items", "v", "flag")
+            .rename_model("old", "items")
+            .drop_model("gone")
+            .change_rows("items", convert)
+            .build()
+            .unwrap()
+    };
+    if version == 2 {
+        return b;
+    }
+    DbSchema::from(&b)
+        .version(3)
+        .add_model(Model::closed("gone").primary_key("id", Type::Text))
+        .change_model("items", |m| m.required("text", Type::Text))
+        .change_rows("items", |row| {
+            assert_eq!(row["text"], "");
+            assert_eq!(row["flag"], true);
+            row["flag"] = json!(false);
+            Ok(())
+        })
+        .build()
+        .unwrap()
+}
+#[test]
+fn upgrade_direct_and_through_intermediate() {
+    for encrypted in [false, true] {
+        for restate in [true, false] {
+            for through in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("vault");
+                let v =
+                    Vault::create(&path, old(), options(encrypted), ObjectFormat::Sha256).unwrap();
+                v.db()
+                    .apply(
+                        v.db().view().revision(),
+                        vec![
+                            Edit::put("old", json!({"key":"a","v":"yes","text":"old"})),
+                            Edit::put("gone", json!({"id":"x"})),
+                        ],
+                    )
+                    .unwrap();
+                let mut head = v.save().unwrap();
+                drop(v);
+                if through {
+                    head = Vault::open(&path, newer(2, restate), options(encrypted))
+                        .unwrap()
+                        .save()
+                        .unwrap();
+                }
+                let v = Vault::open(&path, newer(3, restate), options(encrypted)).unwrap();
+                assert!(v.changes().is_empty());
+                assert_eq!(v.head(), head);
+                let saved = v.save().unwrap();
+                assert_ne!(saved, head);
+                assert_eq!(v.save(), Ok(saved));
+                let short = DbSchema::new(3)
+                    .add_model(second().required("text", Type::Text))
+                    .add_model(Model::closed("gone").primary_key("id", Type::Text))
+                    .build()
+                    .unwrap();
+                assert!(matches!(
+                    Vault::open(&path, short, options(encrypted)),
+                    Err(Schema(Error::Schema))
+                ));
+                let fresh = Vault::open(&path, newer(3, !restate), options(encrypted)).unwrap();
+                assert_eq!(
+                    fresh.db().collection("items").unwrap().get("a").unwrap(),
+                    Some(
+                        json!({"id":"a","flag":false,"date":"2026-01-01","amount":"0","num":0,"list":[],"text":"","object":{"flag":false}})
+                    )
+                );
+                assert!(
+                    fresh
+                        .db()
+                        .collection("gone")
+                        .unwrap()
+                        .get("x")
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(matches!(
+                    Vault::open(&path, old(), options(encrypted)),
+                    Err(VaultError::NewerVault)
+                ));
+            }
+        }
+    }
+}
+#[test]
+fn refusal_leaves_previous_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("v");
+    let v = Vault::create(&p, old(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    v.db()
+        .apply(
+            v.db().view().revision(),
+            vec![
+                Edit::put("old", json!({"key":"a","v":"yes","text":"old"})),
+                Edit::put("old", json!({"key":"b","v":"unknown","text":"old"})),
+                Edit::put("gone", json!({"id":"x"})),
+            ],
+        )
+        .unwrap();
+    let head = v.save().unwrap();
+    let v1 = old();
+    let open = |b: DbSchema| Vault::open(&p, b, Options::plain());
+    let start = |n| DbSchema::new(n).add_model(second());
+    assert!(matches!(
+        open(start(2).build().unwrap()),
+        Err(VaultError::OlderVault)
+    ));
+    assert!(matches!(
+        open(
+            DbSchema::from(&start(1).build().unwrap())
+                .version(2)
+                .build()
+                .unwrap()
+        ),
+        Err(Schema(Error::Schema))
+    ));
+    assert!(matches!(
+        open(
+            DbSchema::from(&v1)
+                .version(2)
+                .change_rows("old", |r| if r["v"] == "yes" {
+                    Ok(())
+                } else {
+                    Err(Error::Callback("unknown"))
+                })
+                .build()
+                .unwrap()
+        ),
+        Err(Schema(Error::Callback("unknown")))
+    ));
+    for field in ["key", "date", "v", "parent"] {
+        let b = DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| {
+                m.required("date", Type::Date)
+                    .required_reference("parent", "old")
+            })
+            .change_rows("old", |r| {
+                assert!(r.get("date").is_none());
+                r["date"] = json!("2026-01-01");
+                r["parent"] = json!("a");
+                Ok(())
+            })
+            .change_rows("old", move |r| {
+                if r["key"] == "b" {
+                    match field {
+                        "key" => r["key"] = json!("new"),
+                        "date" => {
+                            r.as_object_mut().unwrap().remove("date");
+                        }
+                        "parent" => r["parent"] = json!("missing"),
+                        _ => r["v"] = json!("x".repeat(1 << 20)),
+                    }
+                }
+                Ok(())
+            })
+            .build()
+            .unwrap();
+        let b = DbSchema::from(&b)
+            .version(3)
+            .change_rows("old", |_| panic!("invalid intermediate version"));
+        let e = open(b.build().unwrap()).err().unwrap();
+        assert_eq!(
+            e,
+            match field {
+                "v" => VaultError::Limits,
+                "parent" => Schema(Error::Reference),
+                _ => Schema(Error::Document),
+            }
+        );
+    }
+    assert_eq!(
+        Vault::open(&p, old(), Options::plain()).unwrap().head(),
+        head
+    );
+    for through in [true, false] {
+        let b = DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.change_reference("text", "gone"))
+            .change_rows("old", |_| Ok(()));
+        let b = if through {
+            b
+        } else {
+            DbSchema::from(&b.build().unwrap())
+                .version(3)
+                .change_model("old", |m| m.drop_field("text"))
+                .change_rows("old", |_| panic!("missing reference"))
+        };
+        assert!(matches!(
+            open(b.build().unwrap()),
+            Err(Schema(Error::Reference))
+        ));
+    }
+    let second_path = dir.path().join("two");
+    Vault::create(
+        &second_path,
+        newer(2, false),
+        Options::plain(),
+        ObjectFormat::Sha256,
+    )
+    .unwrap();
+    assert!(matches!(
+        Vault::open(
+            &second_path,
+            DbSchema::from(&v1).version(3).build().unwrap(),
+            Options::plain()
+        ),
+        Err(VaultError::OlderVault)
+    ));
+}
+
+#[test]
+fn invalid_versions() {
+    let v1 = old();
+    for b in [
+        DbSchema::from(&v1)
+            .version(2)
+            .add_model(second())
+            .add_model(second())
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.required_reference("text", "gone"))
+            .change_rows("old", |_| Ok(()))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .rename_model("old", "a")
+            .change_rows("old", |_| Ok(()))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .rename_model("old", "a")
+            .rename_field("old", "v", "flag")
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .rename_field("old", "text", "label")
+            .change_model("old", |m| m.drop_field("text"))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.index("v"))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.drop_index("text"))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| {
+                m.required("obj", Type::closed_object().required("date", Type::Date))
+            })
+            .build(),
+        {
+            let v2 = DbSchema::from(&v1)
+                .version(2)
+                .change_model("old", |m| m.required("list", Type::array(Type::Text)))
+                .build()
+                .unwrap();
+            DbSchema::from(&v2)
+                .version(3)
+                .change_model("old", |m| m.change_type("list", Type::array(Type::Integer)))
+        }
+        .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.index("text").drop_field("text"))
+            .build(),
+        DbSchema::from(&v1).version(1).build(),
+        DbSchema::from(&v1).version(2).drop_model("missing").build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .rename_model("old", "gone")
+            .drop_model("gone")
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .rename_model("old", "new")
+            .add_model(Model::closed("old").primary_key("id", Type::Text))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .rename_field("old", "v", "new")
+            .change_model("old", |m| m.required("v", Type::Text))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.drop_field("text").required("text", Type::Text))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.required("date", Type::Date))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.required_reference("p", "old"))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.change_reference("text", "old"))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.change_type("text", Type::Boolean))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.drop_field("key"))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.change_type("key", Type::Integer))
+            .change_rows("old", |_| Ok(()))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_rows("missing", |_| Ok(()))
+            .build(),
+        DbSchema::from(&v1)
+            .version(2)
+            .change_model("old", |m| m.required("text", Type::Text))
+            .build(),
+        DbSchema::from(&v1)
+            .restate(2)
+            .add_model(Model::closed("old").primary_key("id", Type::Text))
+            .build(),
+        {
+            let v2 = DbSchema::from(&v1)
+                .version(2)
+                .change_model("old", |m| m.change_reference("text", "gone"))
+                .change_rows("old", |_| Ok(()))
+                .build()
+                .unwrap();
+            DbSchema::from(&v2).version(3).drop_model("gone")
+        }
+        .build(),
+    ] {
+        assert!(matches!(b, Err(Error::Schema)))
+    }
+}
+
+#[test]
+fn renames_preserve_indexes_and_references() {
+    let v1 = DbSchema::new(1)
+        .add_model(
+            Model::closed("a")
+                .primary_key("id", Type::Text)
+                .required_reference("parent", "a")
+                .index("parent"),
+        )
+        .build()
+        .unwrap();
+    let schema = DbSchema::from(&v1)
+        .version(2)
+        .rename_model("a", "b")
+        .rename_field("b", "parent", "p")
+        .build()
+        .unwrap();
+    let db = crate::Database::memory(schema, vec![("b", json!({"id":"x","p":"x"}))]).unwrap();
+    let table = &db.view().0.tables["b"];
+    assert_eq!(table.model.references["p"], "b");
+    assert!(table.model.indexes.contains("p"));
+}
+
+#[test]
+fn shared_history_and_fingerprint() {
+    let model = |name, key| Model::closed(name).primary_key(key, Type::Text);
+    let first = DbSchema::new(1)
+        .add_model(model("a", "id"))
+        .build()
+        .unwrap();
+    let v2 = DbSchema::from(&first)
+        .version(2)
+        .rename_model("a", "b")
+        .rename_field("b", "id", "key")
+        .change_rows("b", |_| Ok(()))
+        .build()
+        .unwrap();
+    let same = DbSchema::from(&first)
+        .restate(2)
+        .change_rows("b", |_| Ok(()))
+        .change_rows("b", |_| Ok(()))
+        .rename_field("b", "id", "key")
+        .rename_model("a", "b")
+        .add_model(model("b", "key"))
+        .build()
+        .unwrap();
+    let third = |s: &DbSchema| DbSchema::from(s).version(3).build().unwrap();
+    let v3 = third(&v2);
+    // Node crypto.createHash("sha256") over compact JSON arrays, including each prior hex digest.
+    assert_eq!(
+        v3.binding,
+        "f00e7f27b46612d4962bad4c88132fa975cad0c7b81b7b6b786bd6fccb31901b"
+    );
+    let no_conversion = DbSchema::from(&first)
+        .version(2)
+        .rename_model("a", "b")
+        .rename_field("b", "id", "key")
+        .build()
+        .unwrap();
+    let different = DbSchema::from(&first)
+        .version(2)
+        .drop_model("a")
+        .add_model(model("b", "key"))
+        .build()
+        .unwrap();
+    let indexed = DbSchema::new(1)
+        .add_model(model("a", "id").index("id"))
+        .build()
+        .unwrap();
+    let changed = DbSchema::from(&indexed)
+        .restate(2)
+        .rename_model("a", "b")
+        .rename_field("b", "id", "key")
+        .add_model(model("b", "key"))
+        .change_rows("b", |_| Ok(()))
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for n in [2, 3] {
+        let chain = |s: &DbSchema| if n == 2 { s.clone() } else { third(s) };
+        let p = dir.path().join(n.to_string());
+        let h = Vault::create(&p, chain(&v2), Options::plain(), ObjectFormat::Sha256)
+            .unwrap()
+            .head();
+        for incompatible in [&changed, &no_conversion, &different] {
+            assert!(matches!(
+                Vault::open(&p, chain(incompatible), Options::plain()),
+                Err(Schema(Error::Schema))
+            ));
+        }
+        assert_eq!(
+            Vault::open(&p, chain(&same), Options::plain())
+                .unwrap()
+                .head(),
+            h
+        );
+        Vault::open(&p, v3.clone(), Options::plain()).unwrap();
+        // Keep both models and callback presence fixed while changing renames.
+        let other = dir.path().join(format!("without-{n}"));
+        let head = Vault::create(
+            &other,
+            chain(&no_conversion),
+            Options::plain(),
+            ObjectFormat::Sha256,
+        )
+        .unwrap()
+        .head();
+        for changed in [&different, &v2] {
+            assert!(matches!(
+                Vault::open(&other, chain(changed), Options::plain()),
+                Err(Schema(Error::Schema))
+            ));
+        }
+        assert_eq!(
+            Vault::open(&other, chain(&no_conversion), Options::plain())
+                .unwrap()
+                .head(),
+            head
+        );
+    }
+}

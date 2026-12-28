@@ -1,0 +1,436 @@
+use super::tests::{put, schema};
+use super::*;
+use std::{
+    io::{BufRead, Write},
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::Duration,
+};
+type Hook = Box<dyn FnOnce() -> Result<(), VaultError>>;
+thread_local! {
+    static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    static FAIL_SYNC:std::cell::RefCell<Option<PathBuf>>=const{std::cell::RefCell::new(None)};
+    static POINT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+pub(crate) fn before_sync(path: &Path) -> Result<(), VaultError> {
+    if FAIL_SYNC.with_borrow(|p| p.as_deref() == Some(path)) {
+        FAIL_SYNC.take();
+        return Err(Io(io::ErrorKind::StorageFull));
+    }
+    Ok(())
+}
+fn at(point: &'static str, action: impl FnOnce() -> Result<(), VaultError> + 'static) {
+    POINT.set(point);
+    HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(action)));
+}
+pub(crate) fn hit(point: &str) -> Result<(), VaultError> {
+    if POINT.get() == point
+        && let Some(f) = HOOK.take()
+    {
+        f()?;
+    }
+    Ok(())
+}
+fn create(path: &Path) -> Vault {
+    Vault::create(path, schema(), Options::plain(), ObjectFormat::Sha256).unwrap()
+}
+fn open(path: &Path) -> Vault {
+    Vault::open(path, schema(), Options::plain()).unwrap()
+}
+fn edit(v: &Vault, s: &str) {
+    v.db.apply(v.db.view().revision(), vec![put("a", s)])
+        .unwrap();
+}
+fn check(v: &Vault, s: &str) {
+    assert_eq!(
+        v.db.collection("items").unwrap().get("a").unwrap().unwrap()["v"],
+        s
+    );
+}
+
+#[test]
+fn save_boundaries() {
+    for encrypted in [false, true] {
+        let opts = || {
+            if encrypted {
+                Options::password("test".into())
+            } else {
+                Options::plain()
+            }
+        };
+        let open = |p: &Path| Vault::open(p, schema(), opts()).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let p = scratch.path().join("v");
+        let v = Arc::new(Vault::create(&p, schema(), opts(), ObjectFormat::Sha256).unwrap());
+        edit(&v, "A");
+        v.save().unwrap();
+        edit(&v, "B");
+        let other = v.clone();
+        at("prepared", move || {
+            assert_eq!(other.save(), Err(Busy));
+            assert_eq!(other.discard(), Err(Busy));
+            edit(&other, "A");
+            Ok(())
+        });
+        v.save().unwrap();
+        check(&open(&p), "B");
+        assert_eq!(v.changes().len(), 1);
+        let old = v.head();
+        at("prepared", || Err(Io(io::ErrorKind::StorageFull)));
+        assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
+        assert_eq!(v.head(), old);
+        assert_eq!(v.changes().len(), 1);
+        check(&open(&p), "B");
+        at("flush", || Err(Io(io::ErrorKind::Other)));
+        assert_eq!(v.save(), Err(Io(io::ErrorKind::Other)));
+        assert_ne!(v.head(), old);
+        assert!(v.changes().is_empty());
+        check(&open(&p), "A");
+        edit(&v, "C");
+        v.save().unwrap();
+        check(&open(&p), "C");
+    }
+}
+#[test]
+fn callback_can_save() {
+    let scratch = tempfile::tempdir().unwrap();
+    let p = scratch.path().join("v");
+    let v = create(&p);
+    edit(&v, "A");
+    v.db.collection("items")
+        .unwrap()
+        .find()
+        .where_eq("v", "A")
+        .update_many(|row| {
+            assert_eq!(v.discard(), Err(Busy));
+            v.save().unwrap();
+            row["v"] = "B".into();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(v.changes().len(), 1);
+    check(&open(&p), "A");
+    v.save().unwrap();
+    check(&open(&p), "B");
+}
+#[test]
+fn concurrent_callback() {
+    let scratch = tempfile::tempdir().unwrap();
+    let p = scratch.path().join("v");
+    let v = create(&p);
+    edit(&v, "A");
+    std::thread::scope(|scope| {
+        let (start, wait) = mpsc::channel();
+        let (done, resume) = mpsc::channel();
+        let vault = &v;
+        scope.spawn(move || {
+            vault
+                .db
+                .collection("items")
+                .unwrap()
+                .find()
+                .where_eq("v", "A")
+                .update_many(|row| {
+                    start.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                    row["v"] = "B".into();
+                    Ok(())
+                })
+                .unwrap()
+        });
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(v.discard(), Err(Busy));
+        v.save().unwrap();
+        done.send(()).unwrap();
+    });
+    assert_eq!(v.changes().len(), 1);
+    check(&open(&p), "A");
+    check(&v, "B");
+}
+#[test]
+fn appeared() {
+    let scratch = tempfile::tempdir().unwrap();
+    let p = scratch.path().join("v");
+    let path = p.clone();
+    at("rename", move || {
+        std::fs::create_dir(&path)?;
+        std::fs::write(path.join("keep"), "keep")?;
+        Ok(())
+    });
+    assert!(matches!(
+        Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256),
+        Err(Exists)
+    ));
+    assert_eq!(std::fs::read(p.join("keep")).unwrap(), b"keep");
+}
+#[test]
+#[ignore = "started by interrupted"]
+fn worker() {
+    assert!(std::env::args().skip(1).eq([
+        "--exact",
+        "vault::faults::worker",
+        "--ignored",
+        "--nocapture"
+    ]));
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let (token, stop) = line.trim().split_once(' ').unwrap();
+    assert_eq!(std::fs::read_to_string("launch").unwrap(), token);
+    let point = match stop {
+        "rename" => "rename",
+        "objects" => "objects",
+        "prepared" => "prepared",
+        "flush" => "flush",
+        _ => panic!(),
+    };
+    at(point, || {
+        println!("paused");
+        io::stdout().flush().unwrap();
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).unwrap();
+        panic!("lost supervisor")
+    });
+    let path = Path::new("v");
+    if point == "rename" {
+        create(path);
+    } else {
+        let v = open(path);
+        edit(&v, "B");
+        v.save().unwrap();
+    }
+    panic!("missed stop");
+}
+#[test]
+fn interrupted() {
+    for point in ["rename", "objects", "prepared", "flush"] {
+        let scratch = tempfile::tempdir().unwrap();
+        let p = scratch.path().join("v");
+        if point != "rename" {
+            let v = create(&p);
+            edit(&v, "A");
+            v.save().unwrap();
+        }
+        let token = crate::serialization::hex(getrandom::u64().unwrap().to_be_bytes());
+        std::fs::write(scratch.path().join("launch"), &token).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "vault::faults::worker",
+                "--ignored",
+                "--nocapture",
+            ])
+            .current_dir(scratch.path())
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.bare")
+            .env("GIT_CONFIG_VALUE_0", "false")
+            .env("GIT_DIR", "absent")
+            .env("GIT_OBJECT_DIRECTORY", "other-objects")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line == "paused" {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        writeln!(pipe, "{token} {point}").unwrap();
+        let paused = rx.recv_timeout(Duration::from_secs(15));
+        let busy = if point != "rename" && paused.is_ok() {
+            let v = open(&p);
+            Some((v.save(), v.discard()))
+        } else {
+            None
+        };
+        let killed = child.kill();
+        let status = child.wait().unwrap();
+        reader.join().unwrap();
+        assert!(!status.success());
+        paused.unwrap();
+        killed.unwrap();
+        if point == "rename" {
+            assert!(!p.exists());
+            create(&p);
+        } else {
+            assert_eq!(busy, Some((Err(Busy), Err(Busy))));
+            assert_eq!(p.join("refs/heads/main.lock").exists(), point == "prepared");
+            check(&open(&p), if point == "flush" { "B" } else { "A" });
+        }
+        let v = open(&p);
+        edit(&v, "C");
+        v.save().unwrap();
+        check(&open(&p), "C");
+    }
+}
+
+#[test]
+fn abandoned_lock_survives_without_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("v");
+    let main = create(&p);
+    let stale = open(&p);
+    edit(&main, "saved");
+    main.save().unwrap();
+    let lock = p.join("refs/heads/main.lock");
+    std::fs::write(&lock, b"abandoned").unwrap();
+    assert_eq!(stale.save(), Err(Conflict));
+    assert_eq!(std::fs::read(&lock).unwrap(), b"abandoned");
+    main.discard().unwrap();
+    assert_eq!(std::fs::read(&lock).unwrap(), b"abandoned");
+    main.save().unwrap();
+    assert_eq!(std::fs::read(&lock).unwrap(), b"abandoned");
+    edit(&main, "next");
+    main.save().unwrap();
+    assert!(!lock.exists());
+    check(&open(&p), "next");
+}
+
+#[test]
+fn reused_flush_failure() {
+    use crate::{Model, Type};
+    let schema = || {
+        DbSchema::new(1)
+            .add_model(
+                Model::closed("items")
+                    .primary_key("id", Type::Text)
+                    .required("v", Type::Text),
+            )
+            .add_model(Model::closed("other").primary_key("id", Type::Text))
+            .build()
+            .unwrap()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("v");
+    let v = Vault::create(&p, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    v.db.apply(
+        v.db.view().revision(),
+        vec![Edit::put("other", serde_json::json!({"id":"packed"}))],
+    )
+    .unwrap();
+    let h = v.save().unwrap();
+    edit(&v, "next");
+    let output = Command::new("git")
+        .current_dir(&p)
+        .args(["rev-parse", "HEAD:other.jsonl"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let id = std::str::from_utf8(&output.stdout).unwrap().trim();
+    let loose = v.path.join("objects").join(&id[..2]).join(&id[2..]);
+    assert!(loose.is_file());
+    FAIL_SYNC.set(Some(loose.clone()));
+    assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
+    assert_eq!(git::open(&p).unwrap().1, h);
+    assert_eq!(v.changes().len(), 1);
+    assert!(FAIL_SYNC.take().is_none());
+    check(&v, "next");
+    drop(v);
+    assert!(
+        Command::new("git")
+            .current_dir(&p)
+            .args(["gc", "--prune=now"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!loose.exists());
+    let v = Vault::open(&p, schema(), Options::plain()).unwrap();
+    edit(&v, "next");
+    for point in ["pack", "index", "pack-dir"] {
+        at(point, || Err(Io(io::ErrorKind::StorageFull)));
+        assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
+        assert_eq!(git::open(&p).unwrap().1, h);
+        assert_eq!(v.changes().len(), 1);
+    }
+    v.save().unwrap();
+    check(
+        &Vault::open(&p, schema(), Options::plain()).unwrap(),
+        "next",
+    );
+}
+
+#[test]
+fn mismatched_old_encrypted_digest() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("v");
+        let opts = || Options::password("test".into());
+        let v = Vault::create(&p, schema(), opts(), format).unwrap();
+        v.db.apply(
+            v.db.view().revision(),
+            vec![put("a", "old"), put("b", "keep")],
+        )
+        .unwrap();
+        let h = v.save().unwrap();
+        drop(v);
+        let v = Vault::open(&p, schema(), opts()).unwrap();
+        edit(&v, "new");
+        // Change only the expected digest in memory. Keep the Git bytes intact.
+        let original = v.saved.read().unwrap().manifest.clone();
+        let parsed: Document = serde_json::from_slice(&original).unwrap();
+        let digest = parsed["files"][0][1].as_str().unwrap();
+        let pos = original
+            .windows(64)
+            .position(|w| w == digest.as_bytes())
+            .unwrap();
+        v.saved.write().unwrap().manifest[pos] = if original[pos] == b'a' { b'b' } else { b'a' };
+        assert_eq!(v.save(), Err(Damaged));
+        assert_eq!(v.head(), h);
+        assert_eq!(v.changes().len(), 1);
+        check(&v, "new");
+        let old = Vault::open(&p, schema(), opts()).unwrap();
+        assert_eq!(old.head(), h);
+        check(&old, "old");
+        v.saved.write().unwrap().manifest = original;
+        v.save().unwrap();
+        check(&Vault::open(&p, schema(), opts()).unwrap(), "new");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn open_continues_after_chmod_failure() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("v");
+    let v = create(&p);
+    edit(&v, "A");
+    v.save().unwrap();
+    let lock = p.join("vault.lock");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    at("chmod", || Err(Io(io::ErrorKind::PermissionDenied)));
+    check(&open(&p), "A");
+    assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(lock.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn permissions_before_publication() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("v");
+    let v = create(&p);
+    let root = v.path.clone();
+    edit(&v, "A");
+    at("prepared", move || {
+        assert_eq!(
+            root.join("refs/heads/main.lock")
+                .metadata()?
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+        Err(Io(io::ErrorKind::StorageFull))
+    });
+    assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
+    assert_eq!(open(&p).head(), v.head());
+    assert_eq!(v.changes().len(), 1);
+}

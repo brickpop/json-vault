@@ -1,11 +1,11 @@
 use super::*;
 use crate::{Document, Edit, Error, Model, Type};
 use serde_json::json;
-const EVIDENCE: [u8; 32] = [7; 32];
+const EVIDENCE: CommitId = CommitId(gix::ObjectId::Sha256([7; 32]));
 const AUTHORS: &[u8] = include_bytes!("tests/authors.jsonl");
 
-fn password() -> String {
-    "codec-fixture-only".into()
+fn password() -> Zeroizing<String> {
+    Zeroizing::new("codec-fixture-only".into())
 }
 
 fn catalog() -> DbSchema {
@@ -74,7 +74,7 @@ fn vector(child: bool) -> Image {
     };
     Image {
         manifest: manifest.to_vec(),
-        blobs: vec![AUTHORS.to_vec(), books.to_vec()],
+        blobs: vec![AUTHORS.to_vec().into(), books.to_vec().into()],
     }
 }
 
@@ -83,15 +83,7 @@ fn golden() {
     for (child, title) in [(false, "Draft"), (true, "Tides")] {
         let image = vector(child);
         let parent = child.then_some(EVIDENCE);
-        let (db, _) = open(
-            [1; 16],
-            password(),
-            catalog(),
-            Limits::default(),
-            parent,
-            &image,
-        )
-        .unwrap();
+        let (db, _) = open(password(), catalog(), Limits::default(), parent, &image).unwrap();
         check(&db, &[book("b1", title), book("b2", "Waves")]);
     }
 }
@@ -100,15 +92,7 @@ fn golden() {
 fn round_trip() {
     let keys = Keys::new(password()).unwrap();
     let first = write(&keys, &source().view(), None).unwrap();
-    let (db, keys) = open(
-        keys.vault,
-        password(),
-        catalog(),
-        Limits::default(),
-        None,
-        &first,
-    )
-    .unwrap();
+    let (db, keys) = open(password(), catalog(), Limits::default(), None, &first).unwrap();
     let saved = db.view();
     edit(&db, "b1", "Tides");
     let pinned = db.view();
@@ -119,11 +103,10 @@ fn round_trip() {
             .map(Vec::from)
             .collect::<Vec<_>>()
     };
-    assert_eq!(first.blobs[0], child.blobs[0]);
+    assert!(std::sync::Arc::ptr_eq(&first.blobs[0], &child.blobs[0]));
     assert_ne!(lines(&first)[0], lines(&child)[0]);
     assert_eq!(lines(&first)[1], lines(&child)[1]);
     let (fresh, keys) = open(
-        keys.vault,
         password(),
         catalog(),
         Limits::default(),
@@ -143,15 +126,19 @@ fn round_trip() {
             ],
         )
         .unwrap();
-    let empty = write(&keys, &fresh.view(), Some(([8; 32], &before, &child))).unwrap();
+    let empty = write(
+        &keys,
+        &fresh.view(),
+        Some((CommitId(gix::ObjectId::Sha256([8; 32])), &before, &child)),
+    )
+    .unwrap();
     assert_eq!(empty.blobs.len(), 2);
-    assert!(empty.blobs.iter().all(Vec::is_empty));
+    assert!(empty.blobs.iter().all(|b| b.is_empty()));
     let (again, _) = open(
-        keys.vault,
         password(),
         catalog(),
         Limits::default(),
-        Some([8; 32]),
+        Some(CommitId(gix::ObjectId::Sha256([8; 32]))),
         &empty,
     )
     .unwrap();
@@ -169,28 +156,25 @@ fn round_trip() {
 fn reject_invalid_input() {
     let mut image = vector(true);
     let load = |password, parent, image: &Image| {
-        open(
-            [1; 16],
-            password,
-            catalog(),
-            Limits::default(),
-            parent,
-            image,
-        )
+        open(password, catalog(), Limits::default(), parent, image)
     };
     assert!(matches!(
-        load("wrong".into(), Some(EVIDENCE), &image),
-        Err(UnlockFailed)
+        load(Zeroizing::new("wrong".into()), Some(EVIDENCE), &image),
+        Err(Password)
     ));
     assert!(matches!(load(password(), None, &image), Err(Damaged)));
     for invalid in [String::new(), "a".repeat(1025)] {
         assert!(matches!(
-            load(invalid, Some(EVIDENCE), &image),
-            Err(InvalidCredential)
+            load(Zeroizing::new(invalid), Some(EVIDENCE), &image),
+            Err(Password)
         ));
     }
     assert!(matches!(
-        load(password(), Some([8; 32]), &image),
+        load(
+            password(),
+            Some(CommitId(gix::ObjectId::Sha256([8; 32]))),
+            &image
+        ),
         Err(Damaged)
     ));
     image.blobs[1] = vector(false).blobs.remove(1);
@@ -244,7 +228,7 @@ fn scalar_row() -> Document {
 
 #[test]
 fn plain_reopen_scalars_and_reject_bad_date() {
-    use crate::codec::plain::{self, SnapshotError};
+    use crate::codec::plain;
     use sha2::{Digest, Sha256};
 
     let db = Database::memory(scalar_catalog(), vec![("items", scalar_row())]).unwrap();
@@ -259,24 +243,24 @@ fn plain_reopen_scalars_and_reject_bad_date() {
     let row = std::str::from_utf8(&invalid.blobs[0])
         .unwrap()
         .replace("2024-02-29", "2023-02-29");
-    invalid.blobs[0] = row.into_bytes();
+    invalid.blobs[0] = row.into_bytes().into();
     let mut manifest: Document = serde_json::from_slice(&invalid.manifest).unwrap();
-    manifest["files"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(&invalid.blobs[0])));
+    manifest["files"][0]["sha256"] =
+        json!(format!("{:x}", Sha256::digest(invalid.blobs[0].as_slice())));
     invalid.manifest = crate::serialization::encode(manifest);
     assert!(matches!(
         plain::open(scalar_catalog(), Limits::default(), &invalid),
-        Err(SnapshotError::Validation(Error::Document))
+        Err(Schema(Error::Document))
     ));
 }
 
 #[test]
 fn encrypted_reopen_scalars() {
     let db = Database::memory(scalar_catalog(), vec![("items", scalar_row())]).unwrap();
-    let keys = Keys::new("scalar-test".into()).unwrap();
+    let keys = Keys::new(Zeroizing::new("scalar-test".into())).unwrap();
     let image = write(&keys, &db.view(), None).unwrap();
     let (fresh, _) = open(
-        keys.vault,
-        "scalar-test".into(),
+        Zeroizing::new("scalar-test".into()),
         scalar_catalog(),
         Limits::default(),
         None,
@@ -291,7 +275,6 @@ fn encrypted_reopen_scalars() {
 
 fn open_child(image: &Image) -> Result<(Database, Keys)> {
     open(
-        [1; 16],
         password(),
         catalog(),
         Limits::default(),
@@ -332,7 +315,9 @@ fn reject_misplaced_or_repeated_rows_under_a_valid_manifest() {
     let mut books = wire::lines(&original);
     let mut first: wire::Envelope = serde_json::from_slice(books.next().unwrap()).unwrap();
     first.0 = "b0".into();
-    moved.blobs[1] = [wire::line(&first).as_slice(), books.next().unwrap()].concat();
+    moved.blobs[1] = [wire::line(&first).as_slice(), books.next().unwrap()]
+        .concat()
+        .into();
     reject(moved);
 
     let mut swapped = vector(true);
@@ -340,6 +325,79 @@ fn reject_misplaced_or_repeated_rows_under_a_valid_manifest() {
     reject(swapped);
 
     let mut repeated = vector(true);
-    repeated.blobs[0].extend_from_slice(AUTHORS);
+    std::sync::Arc::make_mut(&mut repeated.blobs[0]).extend_from_slice(AUTHORS);
     reject(repeated);
+}
+
+#[test]
+fn upgrade_waits_for_the_last_row() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let schema = || {
+        let calls = calls.clone();
+        DbSchema::from(&catalog())
+            .version(2)
+            .change_rows("authors", move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .build()
+            .unwrap()
+    };
+    let mut image = vector(true);
+    let (_, keys) = open_child(&image).unwrap();
+    let mut m = framing::manifest(&image.manifest).unwrap();
+    let file = Arc::make_mut(&mut image.blobs[1]);
+    let index = file.len() - 10;
+    file[index] = if file[index] == b'A' { b'B' } else { b'A' };
+    m.files[1].1 = wire::digest(file);
+    m.sign(&keys.key).unwrap();
+    image.manifest = wire::line(&m);
+    wire::inspect(&image, 3)
+        .unwrap()
+        .verify(&keys.key, Some(EVIDENCE), &image)
+        .unwrap();
+    assert!(matches!(
+        open(
+            password(),
+            schema(),
+            Limits::default(),
+            Some(EVIDENCE),
+            &image
+        ),
+        Err(Damaged)
+    ));
+    let mut plain = plain::write(&source().view()).unwrap();
+    let data = Arc::make_mut(&mut plain.blobs[1]);
+    let last = data.len() - 2;
+    data[last] = b'!';
+    let mut manifest: Document = serde_json::from_slice(&plain.manifest).unwrap();
+    manifest["files"][1]["sha256"] = json!(wire::digest(data));
+    plain.manifest = serialization::encode(manifest);
+    assert!(matches!(
+        plain::open(schema(), Limits::default(), &plain),
+        Err(Damaged)
+    ));
+    let data = Arc::make_mut(&mut plain.blobs[1]);
+    data[last] = b'}';
+    let i = data.windows(5).rposition(|w| w == b"title").unwrap();
+    data[i] = b'x';
+    let mut manifest: Document = serde_json::from_slice(&plain.manifest).unwrap();
+    manifest["files"][1]["sha256"] = json!(wire::digest(data));
+    plain.manifest = serialization::encode(manifest);
+    assert!(matches!(
+        plain::open(schema(), Limits::default(), &plain),
+        Err(Schema(Error::Document))
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+#[test]
+fn future_format() {
+    assert!(matches!(
+        inventory(br#"{"format":3,"future":true}"#),
+        Err(Unsupported)
+    ));
 }

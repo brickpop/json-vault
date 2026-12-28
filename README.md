@@ -1,19 +1,140 @@
 # JSON Vault
 
-JSON Vault loads an in-memory database for Rust on native targets and
-WebAssembly. Build a closed schema, load all collections together with
+JSON Vault is an in-memory database for Rust and WebAssembly. Native
+apps can save it in a local bare Git repository, plain or encrypted. Build a closed schema, load all collections together with
 `Database::memory`, then use `collection` and `get` on the database or
 a view. Use `find().where_eq(field, value).collect()` for an indexed text,
 date, decimal or reference lookup. Results are owned copies. Use `apply` to publish
 an atomic batch against a view’s revision. Use `update_many` on a live query to edit its
 matches together. Both paths check the revision and publish once.
 
-Data lives in memory. Closing the database loses its contents. Disk
-saves are unavailable in this revision.
+## Keep a vault on disk
 
-## Run the in-memory SDK
+Use an existing private parent directory. Links above the vault are allowed.
+Keep the vault folder itself and its contents free of symbolic links. Create
+once, then open the same path on later runs. You can clone the schema for
+each open. A handle keeps the resolved parent path even if a link above
+the vault changes.
 
-Install stable Rust with Cargo, rustfmt, Clippy, a native linker, Node.js
+```rust
+use json_vault::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault};
+use serde_json::json;
+
+let schema = DbSchema::new(1)
+    .add_model(Model::closed("notes")
+        .primary_key("id", Type::Text)
+        .required("text", Type::Text))
+    .build().unwrap();
+
+let path = std::path::Path::new("notes.git");
+let vault = Vault::create(path, schema.clone(), Options::plain(), ObjectFormat::default()).unwrap();
+let db = vault.db();
+let row = json!({"id":"n1", "text":"Buy bread"});
+db.apply(db.view().revision(), vec![Edit::put("notes", row)]).unwrap();
+let saved = vault.save().unwrap();
+drop(vault);
+
+let reopened = Vault::open(path, schema, Options::plain()).unwrap();
+assert_eq!(reopened.head(), saved);
+```
+
+Edits stay in memory until you call `save()`. Closing loses unsaved edits.
+`changes()` returns the net edits since open or save. `discard()` restores
+that base in memory. A save takes a snapshot, so edits made during the
+save remain pending. A clean save returns the existing commit ID.
+Run disk operations away from the UI thread.
+
+- On `Busy`, retry after the current operation finishes.
+- On `Conflict`, reopen and review `old.changes()`. Convert each change
+  with `Edit::from` and apply the batch against the fresh revision.
+  Check for competing edits first. A put replaces the whole row. A
+  reference may now point to a deleted row.
+- On `Io` from save, reopen and inspect the head. The commit may already
+  be visible. A successful save flushes files and, except on Windows,
+  directories. Save skips reading unchanged collections. Damage to one of
+  those files after open can go unnoticed until the next open. Process
+  interruption is tested. Power loss is untested.
+
+On Linux and macOS, creation and saves try to keep folders private (0700),
+mutable files at 0600 and read-only Git objects at 0400. After verification,
+open tries to remove group and other access from the vault folder, then
+its contents. The library never grants permissions. If a permission change
+fails, the operation continues and other users may still have access.
+Open refuses symbolic links and special files inside the vault.
+
+Hard-linked files keep their permissions because changing them would
+also affect the other copy. Use `git clone --bare --no-hardlinks` for
+a private independent copy. On Windows, use a private profile directory.
+The library leaves Windows permissions alone.
+
+Use `Options::password(password)` for encryption at creation and again
+at open. Use random row IDs. Collection names, row IDs,
+sizes, which rows changed, schema version and fingerprint, author, dates
+and history remain visible. Authentication detects content changes but
+cannot distinguish a valid older backup from the latest version. Plain
+file digests detect accidental damage only.
+
+### Git and backups
+
+SHA-256 is the default. Choose `ObjectFormat::Sha1` for compatibility.
+The parent link in that case relies on SHA-1. Set `options.author` to
+choose the commit identity. The default is `JSON Vault <vault@localhost>`.
+Inspect a plain vault with `git log` and `git show main:notes.jsonl`
+from inside the repository.
+
+Each save stores a whole file per changed collection. History can grow
+quickly. With all apps closed, run `git gc` to compact it. Pushes and
+backups via `git clone --bare` are safe. Close all apps before copying
+the directory or running **any Git command that writes to the vault**,
+including fetches and fast-forward pulls. Git ignores `vault.lock` and a
+save may remove a Git writer's `main.lock` as abandoned. Never rebase,
+amend or merge encrypted history. These operations break authenticated
+parent links. Protect the directory from concurrent manual changes.
+
+### Upgrade a data schema
+
+Start with complete models. Add a version for each change. Keep released
+versions intact so opening can check the stored models before running any
+conversion. Creation and in-memory databases use the latest models.
+
+```rust
+let v1 = DbSchema::new(1)
+    .add_model(Model::closed("books")
+        .primary_key("id", Type::Text)
+        .required("title", Type::Text))
+    .build()?;
+let v2 = DbSchema::from(&v1)
+    .version(2)
+    .rename_field("books", "title", "name")
+    .change_model("books", |m| m.index("name").required("read", Type::Boolean))
+    .build()?;
+```
+
+Renames happen first. Use the new names in subsequent changes and wait
+until the next version to reuse a removed name. New fields start empty.
+For changed types or references, or fields without an empty value such as
+dates, supply `change_rows` in that version. It sees the old values,
+including fields about to be dropped. Reject unknown values, preserve the
+row ID and change only the row. Each version must pass validation before
+the next one runs. Test upgrades from every released version.
+
+Use `DbSchema::from(&v1).restate(2)` to list complete models again.
+Omitting a field or collection removes it. A missed rename loses live
+values on the next save.
+
+Keep every released version. The fingerprint includes the version, models,
+renames, collections with row conversions and the predecessor fingerprint.
+It excludes callback code. Correct mistakes in a new version. Editing
+a released declaration or starting a new chain at the same number can
+prevent that version and every later version from opening.
+
+Opening leaves the saved data unchanged. The next save records the
+upgrade even with no edits and encrypts all rows again for encrypted
+vaults. Upgrade changes do not appear in `changes()`.
+
+## Build and test
+
+Install stable Rust with Cargo, rustfmt, Clippy, a native linker, Git with SHA-256 support, Node.js
 and just. Then run these commands from the repository root.
 
 ```sh
@@ -25,7 +146,7 @@ just build
 
 The database builds and runs on the host and WebAssembly. Node runs the
 WebAssembly tests and reports failures through its exit status. The
-private plaintext and encrypted codecs and their tests run on native
+disk API and its tests run on native
 targets only.
 
 ### In-memory input
@@ -37,9 +158,14 @@ Pass a finite owned `Vec<(&str, Document)>` to the loader. Construct the
 batch before the row count check. Even on early rejection, cleanup visits
 all remaining values. Logical limits do not bound peak allocation.
 
-Schema limits include 256 models, 256 fields per object, 4,096 total shape
+Collection names must contain 1–64 lowercase ASCII letters, digits,
+underscores or hyphens. Windows reserves `con`, `prn`, `aux`, `nul`,
+`com0` through `com9` and `lpt0` through `lpt9`. These names are rejected
+on every platform.
+
+Schema limits include 256 fields per object, 4,096 total shape
 nodes, 4,096 references and indexes combined, depth 8 including the root
-and 256 UTF-8 bytes per name or ID.
+and 256 UTF-8 bytes per field name or ID.
 Use nonempty text IDs and signed 64-bit integers. Boolean fields hold JSON
 booleans. Date fields hold calendar strings in `YYYY-MM-DD` form. Decimal
 fields hold strings such as `-12.50`, without exponents. Dates and decimals

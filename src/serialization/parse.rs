@@ -14,7 +14,7 @@ pub(crate) fn decode(bytes: &[u8], manifest: bool, shape: Option<&Shape>) -> Res
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     let mut budget = Budget {
         manifest,
-        remaining: if manifest { 1 + 5 + 256 * 5 } else { 65536 },
+        remaining: if manifest { 1 + 5 + 2048 * 6 } else { 65536 },
         fault: Fault::Syntax,
     };
     let value = Node {
@@ -51,7 +51,7 @@ impl<'de> DeserializeSeed<'de> for Node<'_> {
         let max_depth = if self.budget.manifest { 4 } else { 8 };
         if self.depth > max_depth
             || self.budget.remaining == 0
-            || (self.budget.manifest && self.index >= 256)
+            || (self.budget.manifest && self.index >= 2048)
         {
             return Err(self.budget.reject(Fault::Limit));
         }

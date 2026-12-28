@@ -10,7 +10,7 @@ use framing::decode;
 pub(super) type Secret = Zeroizing<[u8; 32]>;
 
 pub(super) fn fill(bytes: &mut [u8]) -> Result<()> {
-    getrandom::fill(bytes).map_err(|_| RandomUnavailable)
+    getrandom::fill(bytes).map_err(|_| Io(std::io::ErrorKind::Other))
 }
 pub(super) fn random<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
@@ -54,8 +54,8 @@ pub(super) fn decrypt(
 
 pub(super) fn unlock(password: Zeroizing<String>, vault: &str, slot: &Slot) -> Result<Secret> {
     let derived = derive(password, &slot.2)?;
-    let raw = decrypt(&derived, &slot.3, &slot.4, &wire::wrap_aad(vault, slot))
-        .map_err(|_| UnlockFailed)?;
+    let raw =
+        decrypt(&derived, &slot.3, &slot.4, &wire::wrap_aad(vault, slot)).map_err(|_| Password)?;
     drop(derived);
     require(raw.len() == 32)?;
     let mut key = Secret::default();

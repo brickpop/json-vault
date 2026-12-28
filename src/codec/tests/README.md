@@ -10,7 +10,7 @@ Use the version 1 catalog in tests.rs. The password is the UTF-8 string
 lanes and a 32-byte result. The ordered schema fingerprint input is
 
 ```json
-[1,[["authors","id",{"id":"text","name":"text"},{},[]],["books","id",{"authorId":"text","id":"text","title":"text"},{"authorId":"authors"},["authorId"]]]]
+[1,[["authors","id",{"id":"text","name":"text"},{},[]],["books","id",{"authorId":"text","id":"text","title":"text"},{"authorId":"authors"},["authorId"]]],[[],[],[]],null]
 ```
 
 Each fill repeats one hex byte. Continue the same sequence into the child.
@@ -30,8 +30,8 @@ Each fill repeats one hex byte. Continue the same sequence into the child.
 | 0b | 24 | Child manifest nonce |
 
 Genesis has no parents. The child uses 32 bytes of 07 as independent
-parent evidence. Both use authors.jsonl at ordinal zero. The matching
-genesis.jsonl or child.jsonl holds ordinal one. The compact UTF-8 inputs
+parent evidence. Both use authors.jsonl for authors. The matching
+genesis.jsonl or child.jsonl holds books. The compact UTF-8 inputs
 below exclude the line feed. Only the child replaces Draft with Tides.
 
 ```jsonl
@@ -43,7 +43,8 @@ below exclude the line feed. Only the child replaces Draft with Tides.
 Use compact JSON.stringify without LF for the binding and associated data.
 Wrap the data key under the derived key with ["wrap",2,V,1,K,1,salt].
 Seal each row with ["row",2,V,1,1,C,id,1,K] under the data key. C is
-the 16-byte big-endian ordinal. Hex strings are lowercase. Encode combined
+the collection name. Each manifest entry is [name,SHA-256].
+Hex strings are lowercase. Encode combined
 ciphertext and tag as unpadded base64url. Hash each complete JSONL file
 including LF after every envelope. Authenticate empty plaintext under the
 data key with ["manifest",manifestWithoutTag], append the base64url tag

@@ -1,6 +1,6 @@
 //! Exercise the writer's sizing pass without staging a full encrypted image.
 use super::*;
-use crate::{Document, Edit, Model, Type};
+use crate::{Document, Model, Type};
 use serde_json::json;
 
 fn load(rows: Vec<(&str, Document)>) -> Database {
@@ -14,54 +14,57 @@ fn load(rows: Vec<(&str, Document)>) -> Database {
         .add_model(model("b"))
         .build()
         .unwrap();
-    Database::memory_with_limits(schema, rows, Limits::default().max_rows(200_000)).unwrap()
-}
-
-fn sizes(db: &Database) -> Result<Vec<usize>> {
-    preflight(&db.view().0)
+    Database::memory_with_limits(schema, rows, Limits::default()).unwrap()
 }
 
 #[test]
 fn export_rows() {
-    let rows = (0..100_000)
-        .map(|i| {
-            (
-                if i < 50_000 { "a" } else { "b" },
-                json!({"id":i.to_string(),"text":""}),
-            )
-        })
-        .collect();
-    let db = load(rows);
-    assert_eq!(sizes(&db).unwrap().len(), 2);
-    db.apply(
-        db.view().revision(),
-        vec![Edit::put("b", json!({"id":"extra","text":""}))],
-    )
-    .unwrap();
-    assert_eq!(sizes(&db), Err(LimitExceeded));
+    // Load under a wider policy so admission cannot mask an export refusal.
+    let sizes = |count| {
+        let rows = (0..count)
+            .map(|i| {
+                (
+                    if i < 5 { "a" } else { "b" },
+                    json!({"id":i.to_string(),"text":""}),
+                )
+            })
+            .collect();
+        let db = load(rows);
+        let mut state = (*db.view().0).clone();
+        state.limits = Limits::default().max_rows(10);
+        preflight(&state, None)
+    };
+    assert_eq!(sizes(10).unwrap().len(), 2);
+    assert_eq!(sizes(11), Err(VaultError::Limits));
 }
 
 #[test]
 fn export_bytes() {
+    use std::sync::Arc;
+
+    // Share one full-size row across equal-width keys for sizing only.
+    // Materializing all documents would exceed the input byte budget.
     let row = |id: &str, bytes: usize| {
         let mut doc = json!({"id":id,"text":""});
         doc["text"] = json!("x".repeat(bytes - serde_json::to_vec(&doc).unwrap().len()));
         doc
     };
-    // 63 full lines and two half lines. Keep collection a unchanged.
-    let mut rows: Vec<_> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
-        .chars()
-        .map(|id| ("a", row(&id.to_string(), 786_343)))
-        .collect();
-    rows.extend([("b", row("x", 393_127)), ("b", row("y", 393_127))]);
-    let db = load(rows);
-    assert_eq!(sizes(&db).unwrap(), [63 * MIB, MIB]);
+    let limit = stored_limit(598, true);
+    let sizes = |id: &str| {
+        let db = load(vec![("a", row("1000", 786_341)), ("b", row(id, 326_636))]);
+        let mut state = (*db.view().0).clone();
+        state.limits = Limits::default().max_rows(598);
+        state.budget.rows = 598;
+        let rows = Arc::make_mut(&mut state.tables.get_mut("a").unwrap().rows);
+        let full = rows["1000"].clone();
+        for key in 1001..1597 {
+            rows.insert(key.to_string().into(), full.clone());
+        }
+        preflight(&state, None)
+    };
+    // 597 one-MiB lines, then a partial line in the second collection.
+    assert_eq!(sizes("10000").unwrap(), [597 * MIB, limit - 597 * MIB]);
     // Same payload length, one extra byte in the public ID.
-    db.apply(
-        db.view().revision(),
-        vec![Edit::delete("b", "y"), Edit::put("b", row("yy", 393_127))],
-    )
-    .unwrap();
-    assert_eq!(line_len("yy", 393_127), Ok(MIB / 2 + 1));
-    assert_eq!(sizes(&db), Err(LimitExceeded));
+    assert_eq!(597 * MIB + line_len("100000", 326_636).unwrap(), limit + 1);
+    assert_eq!(sizes("100000"), Err(VaultError::Limits));
 }

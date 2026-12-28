@@ -33,27 +33,38 @@ fn shape(s: &Shape) -> Value {
     }
 }
 pub(crate) fn binding(state: &State) -> String {
-    fingerprint(
-        state.version,
-        state
-            .tables
-            .iter()
-            .map(|(name, table)| (name, table.model.as_ref())),
-    )
+    state.binding.clone()
 }
 
-pub(crate) fn fingerprint<'a>(
-    version: u32,
-    models: impl Iterator<Item = (&'a String, &'a crate::Definition)>,
-) -> String {
-    let models: Vec<_> = models
+pub(crate) fn fingerprint(schema: &crate::DbSchema) -> String {
+    let models: Vec<_> = schema
+        .models
+        .iter()
         .map(|(name, m)| json!([name, m.id, shape(&m.root), m.references, m.indexes]))
         .collect();
-    hex(Sha256::digest(encode(json!([version, models]))))
+    let (steps, parent) = match schema.previous.as_deref() {
+        None => (json!([[], [], []]), None),
+        Some((prior, step)) => {
+            let models: Vec<_> = step.models.iter().collect();
+            let fields: Vec<_> = step
+                .fields
+                .iter()
+                .flat_map(|(c, map)| map.iter().map(move |(from, to)| (c, from, to)))
+                .collect();
+            let rows: Vec<_> = step.rows.keys().collect();
+            (json!([models, fields, rows]), Some(&prior.binding))
+        }
+    };
+    hex(Sha256::digest(encode(json!([
+        schema.version,
+        models,
+        steps,
+        parent
+    ]))))
 }
 
 pub(crate) fn canonical(bytes: &[u8], shape: Option<&Shape>) -> Result<Value, parse::Fault> {
-    let mut value = parse::decode(bytes, shape.is_none(), shape)?;
+    let mut value = parse::decode(bytes, false, shape)?;
     value.sort_all_objects();
     let encoded = serde_json::to_vec(&value).map_err(|_| parse::Fault::Syntax)?;
     let encoded = zeroize::Zeroizing::new(encoded);

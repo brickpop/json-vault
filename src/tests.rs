@@ -24,13 +24,13 @@ fn scalar_types_validate_load_and_edit() {
         (Type::Decimal, json!("-12.50"), json!("0"), json!("1e3")),
     ];
     for (field, first, second, bad) in cases {
-        let schema = schema(field).unwrap();
+        let valid = schema(field.clone()).unwrap();
         let row = |v| json!({"id":"a","v":v});
         assert!(matches!(
-            Database::memory(schema.clone(), vec![("items", row(bad.clone()))]),
+            Database::memory(valid, vec![("items", row(bad.clone()))]),
             Err(Error::Document)
         ));
-        let db = Database::memory(schema, vec![("items", row(first))]).unwrap();
+        let db = Database::memory(schema(field).unwrap(), vec![("items", row(first))]).unwrap();
         assert!(matches!(
             db.apply(
                 db.view().revision(),
@@ -311,4 +311,49 @@ fn dirty_keys_follow_changes_against_the_baseline() {
     apply(Edit::replace("items", "a", row("a", "old")), &["b", "c"]);
     apply(Edit::put("items", row("b", "old")), &["c"]);
     apply(Edit::delete("items", "c"), &[]);
+}
+
+#[test]
+fn portable_collection_names() {
+    let build = |name: &str| {
+        DbSchema::new(1)
+            .add_model(Model::closed(name).primary_key("Field Name", Type::Text))
+            .build()
+    };
+    for name in [
+        "a",
+        "0",
+        "-",
+        "_",
+        "a-z_09",
+        "con0",
+        "com",
+        "com10",
+        "lpt01",
+        "nul_",
+        &"z".repeat(64),
+    ] {
+        assert!(build(name).is_ok(), "{name}");
+    }
+    for name in [
+        "", "A", "aB", "é", "a b", "a.b", "a/b", "a\\b", "a\0b", "con", "prn", "aux", "nul",
+    ] {
+        assert!(matches!(build(name), Err(Error::Schema)), "{name:?}");
+    }
+    for prefix in ["com", "lpt"] {
+        for digit in 0..=9 {
+            assert!(matches!(
+                build(&format!("{prefix}{digit}")),
+                Err(Error::Schema)
+            ));
+        }
+    }
+    assert!(matches!(build(&"z".repeat(65)), Err(Error::LimitExceeded)));
+    let bad_ref = Model::closed("items")
+        .primary_key("id", Type::Text)
+        .required_reference("parent", &"x".repeat(65));
+    assert!(matches!(
+        DbSchema::new(1).add_model(bad_ref).build(),
+        Err(Error::LimitExceeded)
+    ));
 }

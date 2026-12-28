@@ -4,52 +4,53 @@ mod framing;
 pub(crate) mod plain;
 #[cfg(test)]
 mod tests;
+mod upgrade;
 mod wire;
 
+use crate::{CommitId, VaultError};
 use crate::{
     Database, DbSchema, Limits, State, View,
     serialization::{self, hex},
     validation::MIB,
 };
-use Failure::*;
+use VaultError::*;
+use upgrade::Load;
+pub(crate) fn stored_limit(rows: usize, encrypted: bool) -> usize {
+    let bytes = crate::validation::DATABASE_BYTES;
+    if encrypted {
+        // Base64 ciphertext needs 4/3 of the document bytes. The exposed
+        // JSON IDs fit in one more copy. Allow 144 bytes per row for
+        // the tag, rounding, key ID, nonce and JSON framing.
+        7 * bytes / 3 + rows * 144
+    } else {
+        bytes + rows
+    }
+}
 use crypto::{Secret, fill};
 use wire::{Manifest, Slot};
 use zeroize::Zeroizing;
 
-const MANIFEST: usize = 512 * 1024;
-const SLOTS: usize = 256;
+pub(crate) const MANIFEST: usize = 512 * 1024;
+const SLOTS: usize = 2048;
 
 pub(crate) struct Image {
     pub(crate) manifest: Vec<u8>,
-    pub(crate) blobs: Vec<Vec<u8>>,
+    pub(crate) blobs: Vec<std::sync::Arc<Vec<u8>>>,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Failure {
-    InvalidLimits,
-    InvalidCredential,
-    Unsupported,
-    Binding,
-    LimitExceeded,
-    UnlockFailed,
-    Damaged,
-    RandomUnavailable,
+pub(super) fn version(image: &Image) -> Result<u32> {
+    serde_json::from_slice::<serde_json::Value>(&image.manifest)
+        .ok()
+        .and_then(|v| v["schema"].as_u64())
+        .and_then(|n| n.try_into().ok())
+        .ok_or(Damaged)
 }
-type Result<T> = std::result::Result<T, Failure>;
-impl From<crate::Error> for Failure {
-    fn from(error: crate::Error) -> Self {
-        match error {
-            crate::Error::LimitExceeded => LimitExceeded,
-            crate::Error::InvalidLimits => InvalidLimits,
-            _ => Damaged,
-        }
-    }
-}
+type Result<T> = std::result::Result<T, VaultError>;
 fn require(valid: bool) -> Result<()> {
     if valid { Ok(()) } else { Err(Damaged) }
 }
 fn bounded(size: usize, limit: usize) -> Result<()> {
     if size > limit {
-        Err(LimitExceeded)
+        Err(VaultError::Limits)
     } else {
         Ok(())
     }
@@ -58,7 +59,7 @@ fn credential(value: &str) -> Result<()> {
     if (1..=1024).contains(&value.len()) {
         Ok(())
     } else {
-        Err(InvalidCredential)
+        Err(Password)
     }
 }
 
@@ -68,8 +69,7 @@ pub(crate) struct Keys {
     key: Secret,
 }
 impl Keys {
-    pub(crate) fn new(password: String) -> Result<Self> {
-        let password = Zeroizing::new(password);
+    pub(crate) fn new(password: Zeroizing<String>) -> Result<Self> {
         credential(&password)?;
         let mut vault = [0; 16];
         fill(&mut vault)?;
@@ -99,66 +99,67 @@ impl Keys {
 pub(crate) fn write(
     keys: &Keys,
     view: &View,
-    previous: Option<([u8; 32], &View, &Image)>,
+    previous: Option<(CommitId, &View, &Image)>,
 ) -> Result<Image> {
     assemble::encode(keys, &view.0, previous)
 }
 
 pub(crate) fn open(
-    vault: [u8; 16],
-    password: String,
+    password: Zeroizing<String>,
     schema: DbSchema,
     limits: Limits,
-    parent: Option<[u8; 32]>,
+    parent: Option<CommitId>,
     files: &Image,
 ) -> Result<(Database, Keys)> {
-    let password = Zeroizing::new(password);
-    let mut state = State::start(schema, limits, 0)?;
+    limits.validate()?;
     credential(&password)?;
-    let mut manifest = wire::inspect(files, limits.rows)?;
-    if manifest.vault != hex(vault)
-        || manifest.schema != state.version
-        || manifest.binding != serialization::binding(&state)
-    {
-        return Err(Binding);
-    }
-    let key = crypto::unlock(password, &manifest.vault, &manifest.slots[0])?;
-    manifest.verify(&key, parent, files)?;
-    require(files.blobs.len() == state.tables.len())?;
-    for (i, name) in state
-        .tables
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>()
-        .iter()
-        .enumerate()
-    {
-        let mut previous = None;
-        for raw in wire::lines(&files.blobs[i]) {
-            // inspect already validated the framing of these immutable bytes.
+    let mut m = wire::inspect(files, limits.rows)?;
+    let key = crypto::unlock(password, &m.vault, &m.slots[0])?;
+    m.verify(&key, parent, files)?;
+    let mut load = Load::new(schema, limits, m.schema, &m.binding)?;
+    for ((name, _), data) in m.files.iter().zip(&files.blobs) {
+        load.collection(name)?;
+        let mut previous = String::new();
+        for raw in wire::lines(data) {
             let (id, _, _, nonce, data): wire::Envelope =
                 serde_json::from_slice(raw).map_err(|_| Damaged)?;
-            require(previous.as_ref().is_none_or(|p: &String| p < &id))?;
-            let payload = crypto::decrypt(&key, &nonce, &data, &manifest.row_aad(i, &id))?;
-            bounded(payload.len(), MIB)?;
-            let mut row = serialization::canonical(&payload, Some(&state.tables[name].model.root))
-                .map_err(|e| {
-                    if e == serialization::parse::Fault::Limit {
-                        LimitExceeded
-                    } else {
-                        Damaged
-                    }
-                })?;
-            require(state.insert(name, &mut row)?.as_ref() == id)?;
-            previous = Some(id);
+            let payload = crypto::decrypt(&key, &nonce, &data, &m.row_aad(name, &id))?;
+            load.row(name, &payload, Some(&id), &mut previous)?;
         }
     }
     Ok((
-        Database::finish(state)?,
+        load.finish()?,
         Keys {
-            vault,
-            slot: manifest.slots[0].clone(),
+            vault: framing::decode(&m.vault)?,
+            slot: m.slots[0].clone(),
             key,
         },
     ))
+}
+
+pub(crate) fn inventory(raw: &[u8]) -> Result<(Vec<String>, bool)> {
+    bounded(raw.len(), MANIFEST)?;
+    #[derive(serde::Deserialize)]
+    struct Format {
+        format: u64,
+    }
+    let format = serde_json::from_slice::<Format>(raw)
+        .map_err(|_| Damaged)?
+        .format;
+    if !matches!(format, 1 | 2) {
+        return Err(Unsupported);
+    }
+    if format == 2 {
+        let m = framing::manifest(raw)?;
+        Ok((m.files.into_iter().map(|(name, _)| name).collect(), true))
+    } else {
+        let m = plain::manifest(raw)?;
+        let names = m["files"]
+            .as_array()
+            .ok_or(Damaged)?
+            .iter()
+            .map(|f| f["collection"].as_str().map(str::to_owned).ok_or(Damaged))
+            .collect::<Result<_>>()?;
+        Ok((names, false))
+    }
 }

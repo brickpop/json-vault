@@ -1,30 +1,31 @@
-//! In-memory JSON documents, indexed reads and atomic edits.
+//! In-memory JSON documents, indexed reads, atomic edits and native Git vaults.
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "private codec has no disk caller yet")
-)]
 mod codec;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod git;
 mod limits;
 mod query;
 #[cfg(test)]
 mod query_tests;
 mod schema;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(test), allow(dead_code, reason = "used by the private codec"))]
 mod serialization;
 #[cfg(test)]
 mod tests;
 mod typed;
 mod validation;
+#[cfg(not(target_arch = "wasm32"))]
+mod vault;
+#[cfg(not(target_arch = "wasm32"))]
+pub use vault::{Access, Author, Change, CommitId, ObjectFormat, Options, Vault, VaultError};
 
 pub use edit::{Edit, Outcome, Revision};
 pub use limits::Limits;
 pub use query::Query;
-pub use schema::{Builder, DbSchema, Model, Type};
+pub use schema::{Builder, DbSchema, Model, ModelChanges, Predecessor, Restatement, Type, Version};
 use schema::{Definition, NAME};
 pub use serde_json::Value as Document;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -50,6 +51,27 @@ pub enum Error {
     /// Trusted, static application label. Never include a document value.
     Callback(&'static str),
 }
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Schema => "Invalid schema",
+            Self::Collection => "Unknown collection",
+            Self::Document => "Invalid document",
+            Self::Duplicate => "Duplicate key",
+            Self::Reference => "Missing referenced row",
+            Self::LimitExceeded => "Limit exceeded",
+            Self::InvalidLimits => "Invalid limits",
+            Self::UnsupportedQuery => "Unsupported query",
+            Self::InvalidBound => "Invalid query bound",
+            Self::Stale => "Stale revision",
+            Self::Busy => "Writer busy",
+            Self::Missing => "Row missing",
+            Self::ReadOnly => "Read-only view",
+            Self::Callback(label) => label,
+        })
+    }
+}
+impl std::error::Error for Error {}
 
 struct Row {
     document: Document,
@@ -68,6 +90,8 @@ type Key = (String, String);
 struct State {
     #[cfg(not(target_arch = "wasm32"))]
     version: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    binding: String,
     limits: Limits,
     tables: BTreeMap<String, Table>,
     budget: Budget,
@@ -75,14 +99,17 @@ struct State {
     dirty: BTreeSet<Key>,
 }
 type Snapshot = Arc<State>;
-struct Shared {
+struct Versions {
     base: Snapshot,
-    current: RwLock<Snapshot>,
+    live: Snapshot,
+}
+struct Shared {
+    versions: RwLock<Versions>,
     writer: Mutex<()>,
 }
 impl Shared {
     fn snapshot(&self) -> Snapshot {
-        self.current.read().unwrap().clone()
+        self.versions.read().unwrap().live.clone()
     }
 }
 
@@ -148,14 +175,16 @@ impl State {
         }
         let mut state = State {
             #[cfg(not(target_arch = "wasm32"))]
-            version: schema._version,
+            version: schema.version,
+            #[cfg(not(target_arch = "wasm32"))]
+            binding: schema.binding,
             limits,
             tables: BTreeMap::new(),
             budget: Budget::default(),
             revision: Revision::fresh(),
             dirty: BTreeSet::new(),
         };
-        for (name, model) in schema.models {
+        for (name, model) in Arc::unwrap_or_clone(schema.models) {
             state.tables.insert(
                 name,
                 Table {
@@ -187,20 +216,13 @@ impl State {
 
         Ok(id)
     }
-}
-impl Database {
-    fn finish(mut state: State) -> Result<Self, Error> {
-        // Check the complete candidate. Each reference contributes one
-        // incoming link even if two fields name the same target.
-        for table in state.tables.values_mut() {
-            table.build_indexes();
-        }
-        for source in state.tables.keys().cloned().collect::<Vec<_>>() {
-            let table = &state.tables[&source];
+    fn link(&mut self) -> Result<(), Error> {
+        for source in self.tables.keys().cloned().collect::<Vec<_>>() {
+            let table = &self.tables[&source];
             let model = table.model.clone();
             let rows = table.rows.clone();
             for (field, target) in &model.references {
-                let dest = state.tables.get_mut(target).unwrap();
+                let dest = self.tables.get_mut(target).unwrap();
                 let incoming = Arc::make_mut(&mut dest.incoming);
                 for row in rows.values() {
                     let id = row.text(field);
@@ -209,10 +231,23 @@ impl Database {
                 }
             }
         }
+        Ok(())
+    }
+}
+impl Database {
+    fn finish(mut state: State) -> Result<Self, Error> {
+        // Check the complete candidate. Each reference contributes one
+        // incoming link even if two fields name the same target.
+        for table in state.tables.values_mut() {
+            table.build_indexes();
+        }
+        state.link()?;
         let base = Arc::new(state);
         Ok(Self(Arc::new(Shared {
-            current: RwLock::new(base.clone()),
-            base,
+            versions: RwLock::new(Versions {
+                live: base.clone(),
+                base,
+            }),
             writer: Mutex::new(()),
         })))
     }

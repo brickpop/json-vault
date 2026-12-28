@@ -1,183 +1,115 @@
-//! Plain file digests detect inconsistencies without authenticating the manifest.
-use super::{Image, MANIFEST, SLOTS};
+//! Plain digests detect inconsistencies without authenticating the manifest.
+use super::*;
 use crate::{
-    Database, DbSchema, Error, Limits, State, View,
-    serialization::{binding, canonical, encode, hex, parse},
-    validation::MIB,
+    serialization::{binding, encode, parse},
+    validation::DATABASE_BYTES,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use wire::digest;
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SnapshotError {
-    Unsupported,
-    Binding,
-    Integrity,
-    Malformed,
-    LimitExceeded,
-    Validation(Error),
-}
-use SnapshotError::*;
-type Result<T> = std::result::Result<T, SnapshotError>;
-impl From<Error> for SnapshotError {
-    fn from(e: Error) -> Self {
-        if e == Error::LimitExceeded {
-            LimitExceeded
-        } else {
-            Validation(e)
-        }
-    }
-}
-impl From<parse::Fault> for SnapshotError {
-    fn from(f: parse::Fault) -> Self {
-        if f == parse::Fault::Field {
-            Self::Validation(crate::Error::Document)
-        } else if f == parse::Fault::Limit {
-            Self::LimitExceeded
-        } else {
-            Self::Malformed
-        }
-    }
-}
-
-pub(crate) fn write(view: &View) -> Result<Image> {
+pub(crate) fn encode_view(view: &View, previous: Option<&Image>) -> Result<Image> {
     let state = &view.0;
-    let mut files = Vec::new();
-    let mut blobs = Vec::new();
-    for (name, table) in &state.tables {
-        let mut data = Vec::new();
+    let prior = previous.map(|p| manifest(&p.manifest)).transpose()?;
+    let changed: std::collections::BTreeSet<_> = state.dirty.iter().map(|k| &k.0).collect();
+    let mut files = vec![];
+    let mut blobs = vec![];
+    for (i, (name, table)) in state.tables.iter().enumerate() {
+        if let (Some(m), Some(p)) = (&prior, previous)
+            && !changed.contains(name)
+        {
+            files.push(m["files"][i].clone());
+            blobs.push(p.blobs[i].clone());
+            continue;
+        }
+        let mut data = vec![];
         for row in table.rows.values() {
-            let line = encode(row.document.clone());
-            if line.len() > MIB {
-                return Err(LimitExceeded);
-            }
-            data.extend_from_slice(&line);
+            data.extend(encode(row.document.clone()));
             data.push(b'\n');
         }
-        files.push(json!({"bytes":data.len(),"collection":name,"rows":table.rows.len(),"sha256":hex(Sha256::digest(&data))}));
-        blobs.push(data);
+        files.push(json!({"bytes":data.len(),"collection":name,"rows":table.rows.len(),"sha256":digest(&data)}));
+        blobs.push(data.into());
     }
     let manifest = encode(
         json!({"binding":binding(state),"files":files,"format":1,"mode":"plain","schema":state.version}),
     );
-    if manifest.len() > MANIFEST {
-        return Err(LimitExceeded);
-    }
+    bounded(manifest.len(), MANIFEST)?;
     Ok(Image { manifest, blobs })
 }
+#[cfg(test)]
+pub fn write(view: &View) -> Result<Image> {
+    encode_view(view, None)
+}
 
-fn digest(value: &Value) -> Result<&str> {
-    value
-        .as_str()
-        .filter(|s| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        })
-        .ok_or(Malformed)
-}
-fn number(value: &Value) -> Result<u64> {
-    value.as_u64().ok_or(Malformed)
-}
-struct File<'a> {
-    name: &'a str,
-    bytes: u64,
-    rows: u64,
-    hash: &'a str,
-}
-fn descriptors<'a>(m: &'a Value, state: &State, count: usize) -> Result<Vec<File<'a>>> {
-    if m.as_object().ok_or(Malformed)?.len() != 5 {
-        return Err(Malformed);
-    }
+pub(super) fn manifest(data: &[u8]) -> Result<Value> {
+    bounded(data.len(), MANIFEST)?;
+    let m = parse::decode(data, true, None).map_err(|f| {
+        if f == parse::Fault::Limit {
+            VaultError::Limits
+        } else {
+            Damaged
+        }
+    })?;
+    require(encode(m.clone()) == data && m.as_object().is_some_and(|o| o.len() == 5))?;
     if m["format"] != 1 || m["mode"] != "plain" {
         return Err(Unsupported);
     }
-    if number(&m["schema"])? != u64::from(state.version) || digest(&m["binding"])? != binding(state)
-    {
-        return Err(Binding);
-    }
-    let list = m["files"].as_array().ok_or(Malformed)?;
-    if list.len() != count || count != state.tables.len() {
-        return Err(Integrity);
-    }
+    Ok(m)
+}
+fn number(v: &Value) -> Result<u64> {
+    v.as_u64().ok_or(Damaged)
+}
+fn descriptors(m: &Value, limits: Limits, count: usize) -> Result<&[Value]> {
+    let files = m["files"].as_array().ok_or(Damaged)?;
+    require(files.len() == count)?;
     let mut rows = 0u64;
     let mut bytes = 0u64;
-    let mut files = Vec::new();
-    for (f, expected) in list.iter().zip(state.tables.keys()) {
-        if f.as_object().ok_or(Malformed)?.len() != 4 {
-            return Err(Malformed);
+    for f in files {
+        require(f.as_object().is_some_and(|o| o.len() == 4))?;
+        let n = number(&f["rows"])?;
+        let size = number(&f["bytes"])?;
+        require((n == 0) == (size == 0))?;
+        rows = rows.checked_add(n).ok_or(VaultError::Limits)?;
+        bytes = bytes.checked_add(size).ok_or(VaultError::Limits)?;
+        if rows > limits.rows as u64 {
+            return Err(VaultError::Limits);
         }
-        let file = File {
-            name: f["collection"].as_str().ok_or(Malformed)?,
-            bytes: number(&f["bytes"])?,
-            rows: number(&f["rows"])?,
-            hash: digest(&f["sha256"])?,
-        };
-        if file.name != expected || (file.rows == 0) != (file.bytes == 0) {
-            return Err(Integrity);
-        }
-        rows = rows.checked_add(file.rows).ok_or(LimitExceeded)?;
-        bytes = bytes.checked_add(file.bytes).ok_or(LimitExceeded)?;
-        if rows > state.limits.rows as u64 {
-            return Err(LimitExceeded);
-        }
-        files.push(file);
     }
-    if bytes > (64 * MIB) as u64 + rows {
-        return Err(LimitExceeded);
+    if bytes > DATABASE_BYTES as u64 + rows {
+        return Err(VaultError::Limits);
     }
     Ok(files)
 }
 
-fn load_file(state: &mut State, file: File<'_>, data: &[u8]) -> Result<()> {
-    if data.len() as u64 != file.bytes {
-        return Err(Integrity);
-    }
-    let mut previous = None;
-    let mut rows = 0;
-    for raw in data.split_inclusive(|&byte| byte == b'\n') {
-        if rows == file.rows {
-            return Err(Integrity);
-        }
-        let line = raw.strip_suffix(b"\n").ok_or(Malformed)?;
-        if line.len() > MIB {
-            return Err(LimitExceeded);
-        }
-        let mut row = canonical(line, Some(&state.tables[file.name].model.root))?;
-        let id = state.insert(file.name, &mut row).map_err(|e| {
-            if e == Error::Duplicate {
-                Malformed
-            } else {
-                e.into()
-            }
-        })?;
-        if previous.as_ref().is_some_and(|prior| prior >= &id) {
-            return Err(Malformed);
-        }
-        previous = Some(id);
-        rows += 1;
-    }
-    if rows != file.rows || hex(Sha256::digest(data)) != file.hash {
-        return Err(Integrity);
-    }
-    Ok(())
-}
-
 pub(crate) fn open(schema: DbSchema, limits: Limits, image: &Image) -> Result<Database> {
-    let mut state = State::start(schema, limits, 0)?;
-    let count = image.blobs.len();
-    if count > SLOTS || image.manifest.len() > MANIFEST {
-        return Err(LimitExceeded);
-    }
-    let manifest = canonical(&image.manifest, None)?;
-    for (file, data) in descriptors(&manifest, &state, count)?
-        .into_iter()
+    limits.validate()?;
+    bounded(image.blobs.len(), SLOTS)?;
+    let m = manifest(&image.manifest)?;
+    let stored = number(&m["schema"])?.try_into().map_err(|_| Damaged)?;
+    let fingerprint = m["binding"].as_str().ok_or(Damaged)?;
+    framing::decode::<32>(fingerprint)?;
+    let mut load = Load::new(schema, limits, stored, fingerprint)?;
+    for (f, data) in descriptors(&m, limits, image.blobs.len())?
+        .iter()
         .zip(&image.blobs)
     {
-        load_file(&mut state, file, data)?;
+        let name = f["collection"].as_str().ok_or(Damaged)?;
+        load.collection(name)?;
+        require(number(&f["bytes"])? == data.len() as u64 && f["sha256"] == digest(data))?;
+        let mut prior = String::new();
+        let mut left = number(&f["rows"])?;
+        for line in wire::lines(data) {
+            left = left.checked_sub(1).ok_or(Damaged)?;
+            load.row(
+                name,
+                line.strip_suffix(b"\n").ok_or(Damaged)?,
+                None,
+                &mut prior,
+            )?;
+        }
+        require(left == 0)?;
     }
-    Ok(Database::finish(state)?)
+    load.finish()
 }

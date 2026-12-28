@@ -1,11 +1,32 @@
 use crate::Error::{self, LimitExceeded, Schema};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub(crate) const NAME: usize = 256;
 const DECLARATIONS: usize = 4096;
 const NODES: usize = 4096;
 const WIDTH: usize = 256;
 const DEPTH: usize = 8;
+
+// Collection names become file stems on every supported desktop.
+pub(crate) fn check_collection(s: &str) -> Result<(), Error> {
+    if s.len() > 64 {
+        return Err(LimitExceeded);
+    }
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+        || matches!(s, "con" | "prn" | "aux" | "nul")
+        || matches!(
+            s.as_bytes(),
+            [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
+        )
+    {
+        return Err(Schema);
+    }
+    Ok(())
+}
 
 fn name(s: &str) -> Result<String, Error> {
     if s.len() > NAME {
@@ -19,16 +40,15 @@ fn name(s: &str) -> Result<String, Error> {
 
 // The fluent builders keep the first failure until build(). Check shape
 // before linking another subtree so even rejected shapes drop at bounded depth.
+#[cfg_attr(test, derive(Clone))]
 pub struct Type(Result<Shape, Error>);
-#[derive(Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Shape {
     pub kind: Kind,
     nodes: usize,
     depth: usize,
 }
-#[derive(Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Kind {
     Text,
     Integer,
@@ -103,8 +123,7 @@ impl Type {
 }
 
 pub struct Model(Result<Definition, Error>);
-#[derive(Clone)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Definition {
     collection: String,
     pub root: Shape,
@@ -115,8 +134,8 @@ pub(crate) struct Definition {
 
 impl Model {
     pub fn closed(collection: &str) -> Self {
-        Self(name(collection).map(|collection| Definition {
-            collection,
+        Self(check_collection(collection).map(|()| Definition {
+            collection: collection.to_owned(),
             root: Shape::new(Kind::Object(BTreeMap::new())),
             id: String::new(),
             references: BTreeMap::new(),
@@ -144,7 +163,8 @@ impl Model {
     pub fn required_reference(self, key: &str, target: &str) -> Self {
         self.change(|d| {
             d.root.insert(key, Type::Text)?;
-            d.references.insert(name(key)?, name(target)?);
+            check_collection(target)?;
+            d.references.insert(name(key)?, target.to_owned());
             Ok(())
         })
     }
@@ -161,10 +181,14 @@ impl Model {
     }
 }
 
-#[cfg_attr(test, derive(Clone, PartialEq))]
+/// Complete models and their shared upgrade history.
+#[derive(Clone)]
 pub struct DbSchema {
-    pub(crate) _version: u32,
-    pub(crate) models: BTreeMap<String, Definition>,
+    pub(crate) previous: Option<Arc<(DbSchema, chain::Migration)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) binding: String,
+    pub(crate) version: u32,
+    pub(crate) models: Arc<BTreeMap<String, Definition>>,
 }
 pub struct Builder {
     schema: Result<DbSchema, Error>,
@@ -172,6 +196,7 @@ pub struct Builder {
     declarations: usize,
 }
 impl DbSchema {
+    /// Start a new chain at a positive version, normally 1.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(version: u32) -> Builder {
         Builder {
@@ -179,8 +204,11 @@ impl DbSchema {
                 Err(Schema)
             } else {
                 Ok(Self {
-                    _version: version,
-                    models: BTreeMap::new(),
+                    version,
+                    previous: None,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    binding: String::new(),
+                    models: Arc::default(),
                 })
             },
             nodes: 0,
@@ -189,23 +217,31 @@ impl DbSchema {
     }
 }
 impl Builder {
+    /// Add a complete model under an unused collection name.
     pub fn add_model(mut self, model: Model) -> Self {
         self.schema = self.schema.and_then(|mut db| {
             let model = model.0?;
             self.nodes += model.root.nodes;
             self.declarations += model.references.len() + model.indexes.len();
-            if self.nodes > NODES || self.declarations > DECLARATIONS || db.models.len() >= 256 {
+            if self.nodes > NODES || self.declarations > DECLARATIONS {
                 return Err(LimitExceeded);
             }
-            if db.models.insert(model.collection.clone(), model).is_some() {
+            if Arc::make_mut(&mut db.models)
+                .insert(model.collection.clone(), model)
+                .is_some()
+            {
                 return Err(Schema);
             }
             Ok(db)
         });
         self
     }
+    /// Validate the complete first version, including references and indexes.
     pub fn build(self) -> Result<DbSchema, Error> {
-        let db = self.schema?;
+        self.finish(None)
+    }
+    fn finish(self, previous: Option<(DbSchema, chain::Migration)>) -> Result<DbSchema, Error> {
+        let mut db = self.schema?;
         if db.models.is_empty() {
             return Err(Schema);
         }
@@ -228,6 +264,17 @@ impl Builder {
                 return Err(Schema);
             }
         }
+        db.previous = previous.map(Arc::new);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            db.binding = crate::serialization::fingerprint(&db);
+        }
         Ok(db)
     }
 }
+
+mod chain;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use chain::Migration;
+
+pub use chain::{ModelChanges, Predecessor, Restatement, Version};

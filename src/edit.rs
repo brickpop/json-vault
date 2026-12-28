@@ -115,9 +115,22 @@ impl Database {
                 revision: base,
             });
         }
-        let next = current.stage(&self.0.base, &changes, budget)?;
+        let mut next = current.stage(&changes, budget)?;
+        // A save can replace the baseline during a callback or while staging.
+        // Only this writer can change the live rows.
+        let mut versions = self.0.versions.write().unwrap();
+        if !Arc::ptr_eq(&current, &versions.live) {
+            next.dirty.clone_from(&versions.live.dirty);
+        }
+        for key in changes.keys() {
+            if versions.base.document(key) == next.document(key) {
+                next.dirty.remove(key);
+            } else {
+                next.dirty.insert(key.clone());
+            }
+        }
         let revision = next.revision.clone();
-        *self.0.current.write().unwrap() = next;
+        versions.live = Arc::new(next);
         Ok(Outcome { changed, revision })
     }
 }
@@ -139,12 +152,11 @@ pub(super) fn reserve(
 }
 
 impl State {
-    pub(super) fn stage(
-        &self,
-        original_base: &State,
-        changes: &Changes,
-        budget: Budget,
-    ) -> Result<Arc<State>, Error> {
+    pub(super) fn document(&self, (name, id): &Key) -> Option<&Document> {
+        self.tables[name].rows.get(id.as_str()).map(|r| &r.document)
+    }
+
+    fn stage(&self, changes: &Changes, budget: Budget) -> Result<State, Error> {
         #[cfg(test)]
         work(|w| {
             w.tables += self.tables.len();
@@ -168,17 +180,10 @@ impl State {
             } else {
                 rows.remove(id.as_str());
             }
-            let original = original_base.tables[collection].rows.get(id.as_str());
-            let dirty_key = (collection.clone(), id.clone());
-            if original.map(|row| &row.document) == new.as_ref().map(|row| &row.document) {
-                next.dirty.remove(&dirty_key);
-            } else {
-                next.dirty.insert(dirty_key);
-            }
         }
         next.check_links(self, changes)?;
         next.revision = Revision::fresh();
-        Ok(Arc::new(next))
+        Ok(next)
     }
 
     pub(super) fn prepare(

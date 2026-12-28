@@ -1,14 +1,16 @@
 use super::*;
+use crate::Error;
 use crate::{Model, Type, edit::WORK};
+use std::sync::Arc;
 impl Image {
     fn replace(&mut self, slot: usize, data: Vec<u8>, rows: usize) {
         let mut m: Value = serde_json::from_slice(&self.manifest).unwrap();
         let f = &mut m["files"][slot];
         f["rows"] = json!(rows);
         f["bytes"] = json!(data.len());
-        f["sha256"] = json!(hex(Sha256::digest(&data)));
+        f["sha256"] = json!(digest(&data));
         self.manifest = encode(m);
-        self.blobs[slot] = data;
+        self.blobs[slot] = data.into();
     }
 }
 fn schema() -> DbSchema {
@@ -41,21 +43,21 @@ fn framing_and_file_integrity() {
     let mut f = fixture();
     let last = f.blobs[1].clone();
     f.blobs.pop();
-    assert!(matches!(load(&f), Err(Integrity)));
-    f.blobs.extend([last.clone(), vec![]]);
-    assert!(matches!(load(&f), Err(Integrity)));
+    assert!(matches!(load(&f), Err(Damaged)));
+    f.blobs.extend([last.clone(), vec![].into()]);
+    assert!(matches!(load(&f), Err(Damaged)));
     f.blobs.pop();
-    f.blobs[1][7] = b'2';
-    assert!(matches!(load(&f), Err(Integrity)));
+    Arc::make_mut(&mut f.blobs[1])[7] = b'2';
+    assert!(matches!(load(&f), Err(Damaged)));
     f.blobs[1] = last.clone();
-    f.blobs[1].pop();
-    assert!(matches!(load(&f), Err(Integrity)));
+    Arc::make_mut(&mut f.blobs[1]).pop();
+    assert!(matches!(load(&f), Err(Damaged)));
     f.blobs[1] = last.clone();
-    f.blobs[1].push(0);
-    assert!(matches!(load(&f), Err(Integrity)));
+    Arc::make_mut(&mut f.blobs[1]).push(0);
+    assert!(matches!(load(&f), Err(Damaged)));
     f.blobs[1] = last;
     f.replace(1, b"{\"id\":\"2\"}\n".to_vec(), 1);
-    assert!(matches!(load(&f), Err(Validation(Error::Reference))));
+    assert!(matches!(load(&f), Err(Schema(Error::Reference))));
 }
 #[test]
 fn manifest_canonical_and_bounded() {
@@ -72,12 +74,12 @@ fn manifest_canonical_and_bounded() {
         ),
     ] {
         f.manifest = bad.into_bytes();
-        assert!(matches!(load(&f), Err(Malformed)));
+        assert!(matches!(load(&f), Err(Damaged)));
     }
     f.manifest = vec![0; MANIFEST];
-    assert!(matches!(load(&f), Err(Malformed)));
+    assert!(matches!(load(&f), Err(Damaged)));
     f.manifest.push(0);
-    assert!(matches!(load(&f), Err(LimitExceeded)));
+    assert!(matches!(load(&f), Err(VaultError::Limits)));
 }
 fn simple() -> DbSchema {
     DbSchema::new(1)
@@ -94,17 +96,17 @@ fn stop_at_declared_rows() {
     let data: Vec<_> = (0..100_000)
         .flat_map(|i| format!("{{\"id\":\"{i:06}\"}}\n").into_bytes())
         .collect();
-    f.blobs[0] = data.clone();
+    f.blobs[0] = data.clone().into();
     WORK.take();
     assert!(matches!(
         open(simple(), Limits::default(), &f),
-        Err(Integrity)
+        Err(Damaged)
     ));
     assert_eq!(WORK.take().validations, 0);
     f.replace(0, data, 1);
     assert!(matches!(
         open(simple(), Limits::default(), &f),
-        Err(Integrity)
+        Err(Damaged)
     ));
     assert!(WORK.take().validations <= 1);
 }
@@ -120,7 +122,7 @@ fn ordering_and_line_syntax() {
         f.replace(0, data.to_vec(), 2);
         assert!(matches!(
             open(simple(), Limits::default(), &f),
-            Err(Malformed)
+            Err(Damaged)
         ));
     }
     for data in [
@@ -139,27 +141,24 @@ fn ordering_and_line_syntax() {
     f.replace(0, vec![255, 10], 1);
     assert!(matches!(
         open(simple(), Limits::default(), &f),
-        Err(Malformed)
+        Err(Damaged)
     ));
 }
 #[test]
 fn maximum_models_and_descriptor_cap() {
     let schema = || {
         let mut b = DbSchema::new(1);
-        for i in 0..256 {
-            b = b.add_model(
-                Model::closed(&format!("{i:03}{}", "\u{1}".repeat(253)))
-                    .primary_key("id", Type::Text),
-            );
+        for i in 0..2048 {
+            b = b.add_model(Model::closed(&format!("c{i:063}")).primary_key("id", Type::Text));
         }
         b.build().unwrap()
     };
     let files = write(&Database::memory(schema(), vec![]).unwrap().view()).unwrap();
-    assert_eq!(files.blobs.len(), 256);
-    assert!(files.blobs.iter().all(Vec::is_empty));
+    assert_eq!(files.blobs.len(), 2048);
+    assert!(files.blobs.iter().all(|b| b.is_empty()));
     assert!(open(schema(), Limits::default(), &files).is_ok());
     let data = encode(
-        json!({"files":vec![json!({"bytes":0,"collection":"a","rows":0,"sha256":"0".repeat(64)});257]}),
+        json!({"files":vec![json!({"bytes":0,"collection":"a","rows":0,"sha256":"0".repeat(64)});2049]}),
     );
     assert!(matches!(
         parse::decode(&data, true, None),
@@ -203,7 +202,7 @@ fn duplicates_stop_before_the_second_value() {
         );
         assert!(matches!(
             open(schema(), Limits::default(), &f),
-            Err(Malformed)
+            Err(Damaged)
         ));
     }
     f.replace(
@@ -220,7 +219,7 @@ fn duplicates_stop_before_the_second_value() {
             .into_bytes();
         assert!(matches!(
             open(schema(), Limits::default(), &f),
-            Err(Malformed)
+            Err(Damaged)
         ));
     }
 }
@@ -243,12 +242,12 @@ fn exact_line_and_parser_limits() {
     let mut f = write(&db.view()).unwrap();
     assert_eq!(f.blobs[0].len(), MIB + 1);
     assert!(open(schema(), Limits::default(), &f).is_ok());
-    let mut bytes = f.blobs[0].clone();
+    let mut bytes = (*f.blobs[0]).clone();
     bytes.insert(MIB - 2, b'x');
     f.replace(0, bytes, 1);
     assert!(matches!(
         open(schema(), Limits::default(), &f),
-        Err(LimitExceeded)
+        Err(VaultError::Limits)
     ));
     for (manifest, max) in [(true, 4), (false, 8)] {
         for depth in [max, max + 1] {
@@ -282,36 +281,36 @@ fn trusted_policy_and_binding() {
     WORK.take();
     assert!(matches!(
         open(binding("b", "a"), Limits::default(), &f),
-        Err(Binding)
+        Err(Schema(Error::Schema))
     ));
     assert_eq!(WORK.take().validations, 0);
     let mut f = fixture();
     WORK.take();
     assert!(matches!(
         open(schema(), Limits::default().max_rows(1), &f),
-        Err(LimitExceeded)
+        Err(VaultError::Limits)
     ));
     assert_eq!(WORK.take().validations, 0);
     let m: Value = serde_json::from_slice(&f.manifest).unwrap();
     for (field, value, error) in [
         ("mode", json!("encrypted"), Unsupported),
         ("format", json!(2), Unsupported),
-        ("schema", json!(2), Binding),
+        ("schema", json!(2), NewerVault),
     ] {
         let mut bad = m.clone();
         bad[field] = value;
         f.manifest = encode(bad);
         assert!(matches!(load(&f),Err(e) if e==error));
     }
-    let state = State::start(schema(), Limits::default(), 0).unwrap();
+
     let mut bad = m.clone();
     bad["files"][0]["bytes"] =
-        json!((64 * MIB) as u64 + 2 - number(&bad["files"][1]["bytes"]).unwrap());
-    assert!(descriptors(&bad, &state, 2).is_ok());
+        json!(DATABASE_BYTES as u64 + 2 - number(&bad["files"][1]["bytes"]).unwrap());
+    assert!(descriptors(&bad, Limits::default(), 2).is_ok());
     for bytes in [bad["files"][0]["bytes"].as_u64().unwrap() + 1, u64::MAX] {
         bad["files"][0]["bytes"] = json!(bytes);
         f.manifest = encode(bad.clone());
-        assert!(matches!(load(&f), Err(LimitExceeded)));
+        assert!(matches!(load(&f), Err(VaultError::Limits)));
     }
 }
 
@@ -335,7 +334,7 @@ fn golden_escapes_and_signed_endpoints() {
         r#"{"key":"é","str":"\u0001\n\"\\雪","values":[9223372036854775807,-9223372036854775808]}"#,
         "\n"
     );
-    assert!(f.blobs[0] == expected.as_bytes());
+    assert!(f.blobs[0].as_slice() == expected.as_bytes());
     let fresh = open(schema(), Limits::default(), &f).unwrap();
     assert!(fresh.collection("m").unwrap().get("é").unwrap() == Some(row));
 }
@@ -352,15 +351,15 @@ fn unknown_field_rejected_before_value_and_descriptor_order_bound() {
     let mut swapped = m.clone();
     swapped["files"].as_array_mut().unwrap().reverse();
     f.manifest = encode(swapped);
-    assert!(matches!(load(&f), Err(Integrity)));
+    assert!(matches!(load(&f), Err(Damaged)));
     let mut repeated = m.clone();
     repeated["files"][1] = m["files"][0].clone();
     f.manifest = encode(repeated);
-    assert!(matches!(load(&f), Err(Integrity)));
+    assert!(matches!(load(&f), Err(Damaged)));
     let mut bad = m.clone();
     bad["files"][1]["sha256"] = json!("A".repeat(64));
     f.manifest = encode(bad);
-    assert!(matches!(load(&f), Err(Malformed)));
+    assert!(matches!(load(&f), Err(Damaged)));
 }
 
 #[test]
@@ -375,9 +374,9 @@ fn metadata_errors_are_independent_of_pointer_width() {
     let mut oversized = original;
     oversized["files"][0]["bytes"] = json!(1u64 << 32);
     for (manifest, expected) in [
-        (wrong_schema, Binding),
-        (inconsistent, Integrity),
-        (oversized, LimitExceeded),
+        (wrong_schema, Damaged),
+        (inconsistent, Damaged),
+        (oversized, VaultError::Limits),
     ] {
         files.manifest = encode(manifest);
         assert!(matches!(load(&files),Err(e) if e==expected));
@@ -394,4 +393,17 @@ fn metadata_errors_are_independent_of_pointer_width() {
     let manifest: Value = serde_json::from_slice(&valid.manifest).unwrap();
     assert_eq!(manifest["schema"].as_u64(), Some(u64::from(u32::MAX)));
     assert!(open(max_schema(), Limits::default(), &valid).is_ok());
+}
+
+#[test]
+fn invalid_stored_collection_name_is_damaged() {
+    let mut image = fixture();
+    let mut manifest: Value = serde_json::from_slice(&image.manifest).unwrap();
+    manifest["files"][0]["collection"] = json!("aux");
+    image.manifest = encode(manifest);
+    let next = schema();
+    assert!(matches!(
+        open(next, Limits::default(), &image),
+        Err(Damaged)
+    ));
 }

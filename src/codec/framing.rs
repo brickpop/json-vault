@@ -1,5 +1,5 @@
 //! Canonical, unauthenticated format 2 framing. No keys or tag verification.
-use super::{Failure::*, MANIFEST, Result, SLOTS, bounded, require};
+use super::{MANIFEST, Result, SLOTS, VaultError::*, bounded, require};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -78,16 +78,13 @@ fn parse<T: DeserializeOwned + Serialize>(raw: &[u8]) -> Result<T> {
     let bytes = raw.strip_suffix(b"\n").ok_or(Damaged)?;
     let v = serde_json::from_slice(bytes).map_err(|e| {
         if e.to_string().starts_with(TOO_MANY) {
-            LimitExceeded
+            Limits
         } else {
             Damaged
         }
     })?;
     require(json(&v) == bytes)?;
     Ok(v)
-}
-pub fn ordinal(i: usize) -> String {
-    format!("{i:032x}")
 }
 pub fn decode<const N: usize>(s: &str) -> Result<[u8; N]> {
     require(
@@ -102,7 +99,7 @@ pub fn decode<const N: usize>(s: &str) -> Result<[u8; N]> {
     Ok(out)
 }
 pub fn envelope(raw: &[u8], slot: &str) -> Result<Envelope> {
-    bounded(raw.len(), 1 << 20)?;
+    bounded(raw.len(), 2 << 20)?;
     let e: Envelope = parse(raw)?;
     if e.1 != 1 {
         return Err(Unsupported);
@@ -130,15 +127,21 @@ pub fn manifest(raw: &[u8]) -> Result<Manifest> {
     let tag = m.tag.as_ref().ok_or(Damaged)?;
     require(tag.len() == 22 && B64.decode(tag).map_err(|_| Damaged)?.len() == 16)?;
     for parent in &m.parents {
-        decode::<32>(parent)?;
+        match parent.len() {
+            40 => {
+                decode::<20>(parent)?;
+            }
+            _ => {
+                decode::<32>(parent)?;
+            }
+        }
     }
     let slot = &m.slots[0];
     decode::<16>(&slot.0)?;
     decode::<16>(&slot.2)?;
     decode::<24>(&slot.3)?;
     require(slot.4.len() == 64 && B64.decode(&slot.4).map_err(|_| Damaged)?.len() == 48)?;
-    for (i, (name, hash)) in m.files.iter().enumerate() {
-        require(*name == ordinal(i))?;
+    for (_, hash) in &m.files {
         decode::<32>(hash)?;
     }
     Ok(m)
