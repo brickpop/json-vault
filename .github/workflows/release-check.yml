@@ -1,0 +1,35 @@
+name: Release checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps: &checks
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@f8a3cce218d9f83db3a2ecd90e41ac3de6cdfd9b # v3.1.0
+        with:
+          just-version: '1.40.0'
+      - run: rustup target add wasm32-unknown-unknown
+      - run: just check
+      - run: just test
+      - run: just build
+
+  macos:
+    needs: linux
+    runs-on: macos-latest
+    steps: *checks
+
+  windows:
+    needs: macos
+    runs-on: windows-latest
+    steps: *checks
