@@ -225,7 +225,7 @@ pub fn snapshot(repo: &Repository, head: CommitId) -> Result<SnapshotTree> {
     let tree = read(repo, commit.tree(), Kind::Tree, TREE)?;
     Ok(SnapshotTree {
         head,
-        entries: parse_tree(repo, &tree, head.0.kind())?,
+        entries: parse_tree(repo, &tree, head.0.kind(), true)?,
         parent: commit.parents().next().map(CommitId),
     })
 }
@@ -245,22 +245,32 @@ fn parse_tree(
     repo: &Repository,
     bytes: &[u8],
     hash: gix::hash::Kind,
+    root: bool,
 ) -> Result<BTreeMap<String, ObjectId>> {
     let tree = TreeRefIter::from_bytes(bytes, hash);
     let mut entries = BTreeMap::new();
     for entry in tree {
         let entry = entry.map_err(|_| Damaged)?;
-        if entries.len() == MAX_ENTRIES || entry.filename.len() > MAX_NAME {
+        if entries.len() == (if root { MAX_ENTRIES } else { 256 })
+            || entry.filename.len() > MAX_NAME
+        {
             return Err(Limits);
         }
         let name = std::str::from_utf8(entry.filename).map_err(|_| Damaged)?;
         flat_name(name)?;
         let id = entry.oid.to_owned();
-        if entry.mode != EntryKind::Blob.into()
-            || entries
-                .last_key_value()
-                .is_some_and(|(previous, _): (&String, _)| previous.as_str() >= name)
-            || entries.insert(name.to_owned(), id).is_some()
+        // A trailing slash gives Git's comparison order for directories.
+        let key = if root && entry.mode == EntryKind::Tree.into() {
+            format!("{name}/")
+        } else if entry.mode == EntryKind::Blob.into() {
+            name.to_owned()
+        } else {
+            return Err(Damaged);
+        };
+        if entries
+            .last_key_value()
+            .is_some_and(|(previous, _): (&String, _)| previous >= &key)
+            || entries.insert(key, id).is_some()
         {
             return Err(Damaged);
         }
@@ -283,26 +293,46 @@ impl SnapshotTree {
         read(repo, self.id(name)?, Kind::Blob, max)
     }
 
-    /// Check the entire name set before loading any of the remaining files.
+    pub fn list(
+        &mut self,
+        repo: &Repository,
+        mut remaining: usize,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        for (path, id) in std::mem::take(&mut self.entries) {
+            let Some(name) = path.strip_suffix('/') else {
+                self.entries.insert(path, id);
+                continue;
+            };
+            if !allowed(name) || self.entries.contains_key(name) {
+                return Err(Damaged);
+            }
+            let raw = read(repo, id, Kind::Tree, 12288)?;
+            let children = parse_tree(repo, &raw, id.kind(), false)?;
+            if children.is_empty() {
+                return Err(Damaged);
+            }
+            remaining = remaining.checked_sub(children.len()).ok_or(Limits)?;
+            for (file, oid) in children {
+                self.entries.insert(format!("{path}{file}"), oid);
+            }
+        }
+        Ok(())
+    }
+    pub fn paths(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
     pub fn files(
         &self,
         repo: &Repository,
         first: &str,
-        names: &[String],
         mut left: usize,
     ) -> Result<BTreeMap<String, Vec<u8>>> {
-        let mut expected: BTreeSet<_> = self.entries.keys().map(String::as_str).collect();
-        if !expected.remove(first)
-            || names.len() != expected.len()
-            || names.iter().any(|name| !expected.remove(name.as_str()))
-        {
-            return Err(Damaged);
-        }
         let mut files = BTreeMap::new();
-        for name in names {
-            let data = self.file(repo, name, left)?;
-            left -= data.len();
-            files.insert(name.clone(), data);
+        for path in self.paths().filter(|p| p.as_str() != first) {
+            let bytes = self.file(repo, path, left)?;
+            left -= bytes.len();
+            files.insert(path.clone(), bytes);
         }
         Ok(files)
     }
@@ -352,14 +382,17 @@ pub fn flush_tree(path: &Path) -> Result<()> {
     private_directory(path)
 }
 
+pub type Flushed = BTreeSet<ObjectId>;
 struct Publication<'a> {
+    previous: &'a Flushed,
     repo: &'a Repository,
     packed: BTreeSet<ObjectId>,
-    flushed: BTreeSet<ObjectId>,
+    // This candidate set becomes reusable only after every barrier and the ref switch.
+    flushed: Flushed,
 }
 impl Publication<'_> {
-    fn flush(&mut self, id: ObjectId) -> Result<ObjectId> {
-        if self.flushed.insert(id) {
+    fn flush(&mut self, id: ObjectId, created: bool) -> Result<ObjectId> {
+        if self.flushed.insert(id) && (created || !self.previous.contains(&id)) {
             let path = loose(self.repo, id);
             if check(&path)?.is_some() {
                 sync_file(&path)?;
@@ -371,7 +404,7 @@ impl Publication<'_> {
         Ok(id)
     }
     /// Look up packed-only IDs without inflating the unchanged blobs.
-    fn flush_packs(self) -> Result<()> {
+    fn flush_packs(&self) -> Result<()> {
         if self.packed.is_empty() {
             return Ok(());
         }
@@ -425,10 +458,11 @@ impl Publication<'_> {
         let folder = path.parent().unwrap();
         check(folder)?;
         check(&path)?;
-        if !repo.has_object(id) {
+        let created = !repo.has_object(id);
+        if created {
             repo.objects.write_buf(kind, bytes).map_err(io_error)?;
         }
-        self.flush(id)
+        self.flush(id, created)
     }
     fn object(&mut self, value: impl gix::objs::WriteTo) -> Result<ObjectId> {
         let mut data = vec![];
@@ -441,22 +475,47 @@ pub fn publish(
     prior: Option<&SnapshotTree>,
     files: &Files,
     author: &Author,
-) -> Result<CommitId> {
+    previous: &Flushed,
+) -> Result<(CommitId, Flushed)> {
     let mut publication = Publication {
+        previous,
         repo,
         packed: BTreeSet::new(),
         flushed: BTreeSet::new(),
     };
     let mut entries = vec![];
-    for (name, data) in files {
+    let mut folders = BTreeMap::<&str, Vec<Entry>>::new();
+    for (path, data) in files {
+        let (target, name) = match path.split_once('/') {
+            Some((dir, name)) => {
+                flat_name(dir)?;
+                (folders.entry(dir).or_default(), name)
+            }
+            None => (&mut entries, path.as_str()),
+        };
         flat_name(name)?;
-        entries.push(Entry {
+        let oid = match data {
+            Content::Bytes(bytes) => publication.store(Kind::Blob, bytes)?,
+            Content::Unchanged => {
+                let id = prior.ok_or(Damaged)?.id(path)?;
+                if !repo.has_object(id) {
+                    return Err(Damaged);
+                }
+                publication.flush(id, false)?
+            }
+        };
+        target.push(Entry {
             mode: EntryKind::Blob.into(),
-            filename: name.as_str().into(),
-            oid: match data {
-                Content::Unchanged => publication.flush(prior.ok_or(Damaged)?.id(name)?)?,
-                Content::Bytes(bytes) => publication.store(Kind::Blob, bytes)?,
-            },
+            filename: name.into(),
+            oid,
+        });
+    }
+    for (name, children) in folders {
+        let oid = publication.object(Tree { entries: children })?;
+        entries.push(Entry {
+            mode: EntryKind::Tree.into(),
+            filename: name.into(),
+            oid,
         });
     }
     entries.sort();
@@ -487,7 +546,8 @@ pub fn publish(
     directory(&repo.git_dir().join("objects"))?;
     // Finish all object and directory flushes before reading the graph back.
     // Includes objects that gix skipped because their IDs already existed.
-    let verified = snapshot(repo, CommitId(commit))?;
+    let mut verified = snapshot(repo, CommitId(commit))?;
+    verified.list(repo, files.len(), |_| true)?;
     if verified.parent != prior.map(|tree| tree.head) || verified.entries.len() != files.len() {
         return Err(Damaged);
     }
@@ -541,7 +601,7 @@ pub fn publish(
     #[cfg(test)]
     crate::vault::faults::hit("prepared")?;
     tx.commit(None).map_err(io_error)?;
-    Ok(CommitId(commit))
+    Ok((CommitId(commit), publication.flushed))
 }
 
 #[cfg(test)]

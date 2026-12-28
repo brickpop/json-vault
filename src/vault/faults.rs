@@ -9,10 +9,12 @@ use std::{
 type Hook = Box<dyn FnOnce() -> Result<(), VaultError>>;
 thread_local! {
     static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    static SYNCS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static FAIL_SYNC:std::cell::RefCell<Option<PathBuf>>=const{std::cell::RefCell::new(None)};
     static POINT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 pub(crate) fn before_sync(path: &Path) -> Result<(), VaultError> {
+    SYNCS.set(SYNCS.get() + 1);
     if FAIL_SYNC.with_borrow(|p| p.as_deref() == Some(path)) {
         FAIL_SYNC.take();
         return Err(Io(io::ErrorKind::StorageFull));
@@ -120,7 +122,7 @@ fn concurrent_callback() {
     let v = create(&p);
     v.db.apply(
         v.db.view().revision(),
-        vec![put("a", "A"), put("b", "keep")],
+        vec![put("a", "A"), put("451", "keep")],
     )
     .unwrap();
     std::thread::scope(|scope| {
@@ -323,10 +325,12 @@ fn reused_flush_failure() {
     )
     .unwrap();
     let h = v.save().unwrap();
+    drop(v);
+    let v = Vault::open(&p, schema(), Options::plain()).unwrap();
     edit(&v, "next");
     let output = Command::new("git")
         .current_dir(&p)
-        .args(["rev-parse", "HEAD:other.jsonl"])
+        .args(["rev-parse", "HEAD:other/88.jsonl"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -336,6 +340,7 @@ fn reused_flush_failure() {
     FAIL_SYNC.set(Some(loose.clone()));
     assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
     assert_eq!(open_repo(&p).unwrap().1, h);
+    assert!(v.saved.read().unwrap().flushed.is_empty());
     assert_eq!(v.changes().len(), 1);
     assert!(FAIL_SYNC.take().is_none());
     check(&v, "next");
@@ -349,14 +354,16 @@ fn reused_flush_failure() {
             .success()
     );
     assert!(!loose.exists());
-    let v = Vault::open(&p, schema(), Options::plain()).unwrap();
-    edit(&v, "next");
     for point in ["pack", "index", "pack-dir"] {
+        let v = Vault::open(&p, schema(), Options::plain()).unwrap();
+        edit(&v, "next");
         at(point, || Err(Io(io::ErrorKind::StorageFull)));
         assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
         assert_eq!(open_repo(&p).unwrap().1, h);
         assert_eq!(v.changes().len(), 1);
     }
+    let v = Vault::open(&p, schema(), Options::plain()).unwrap();
+    edit(&v, "next");
     v.save().unwrap();
     check(
         &Vault::open(&p, schema(), Options::plain()).unwrap(),
@@ -373,7 +380,7 @@ fn mismatched_old_encrypted_digest() {
         let v = Vault::create(&p, schema(), opts(), format).unwrap();
         v.db.apply(
             v.db.view().revision(),
-            vec![put("a", "old"), put("b", "keep")],
+            vec![put("a", "old"), put("451", "keep")],
         )
         .unwrap();
         let h = v.save().unwrap();
@@ -381,14 +388,15 @@ fn mismatched_old_encrypted_digest() {
         let v = Vault::open(&p, schema(), opts()).unwrap();
         edit(&v, "new");
         // Change only the expected digest in memory. Keep the Git bytes intact.
-        let original = v.saved.read().unwrap().manifest.clone();
-        let parsed: Document = serde_json::from_slice(&original).unwrap();
-        let digest = parsed["files"][0][1].as_str().unwrap();
-        let pos = original
-            .windows(64)
-            .position(|w| w == digest.as_bytes())
-            .unwrap();
-        v.saved.write().unwrap().manifest[pos] = if original[pos] == b'a' { b'b' } else { b'a' };
+        let original = v.saved.read().unwrap().digests.clone();
+        v.saved
+            .write()
+            .unwrap()
+            .digests
+            .get_mut("items")
+            .unwrap()
+            .get_mut(&0xca)
+            .unwrap()[0] ^= 1;
         assert_eq!(v.save(), Err(Damaged));
         assert_eq!(v.head(), h);
         assert_eq!(v.changes().len(), 1);
@@ -396,7 +404,7 @@ fn mismatched_old_encrypted_digest() {
         let old = Vault::open(&p, schema(), opts()).unwrap();
         assert_eq!(old.head(), h);
         check(&old, "old");
-        v.saved.write().unwrap().manifest = original;
+        v.saved.write().unwrap().digests = original;
         v.save().unwrap();
         check(&Vault::open(&p, schema(), opts()).unwrap(), "new");
     }
@@ -443,4 +451,61 @@ fn permissions_before_publication() {
     assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
     assert_eq!(open(&p).head(), v.head());
     assert_eq!(v.changes().len(), 1);
+}
+
+#[test]
+#[ignore = "10,000 rows and up to 2,560 part files"]
+fn encrypted_save_cost() {
+    use crate::{Model, Type};
+    use std::time::Instant;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("v");
+    let opts = || Options::password("test".into());
+    let mut builder = DbSchema::new(1);
+    let mut edits = vec![];
+    let put = |collection: &str, i, value| {
+        Edit::put(
+            collection,
+            serde_json::json!({"id":format!("{i:032}"),"v":value}),
+        )
+    };
+    for c in 0..10 {
+        let name = format!("c{c}");
+        builder = builder.add_model(
+            Model::closed(&name)
+                .primary_key("id", Type::Text)
+                .required("v", Type::Text),
+        );
+        for i in 0..1000 {
+            edits.push(put(&name, i, "a".repeat(352)));
+        }
+    }
+    let schema = builder.build().unwrap();
+    let run = |label: &str, v: &Vault, edits| {
+        v.db().apply(v.db().view().revision(), edits).unwrap();
+        git::READS.take();
+        SYNCS.set(0);
+        let start = Instant::now();
+        v.save().unwrap();
+        let elapsed = start.elapsed();
+        let reads = git::READS.take().len();
+        let flushes = SYNCS.get();
+        println!("{label} {elapsed:?}, {reads} object reads, {flushes} file flushes");
+        (reads, flushes)
+    };
+    let v = Vault::create(&path, schema.clone(), opts(), ObjectFormat::Sha256).unwrap();
+    let (_, full) = run("full", &v, edits);
+    drop(v);
+    let v = Vault::open(&path, schema.clone(), opts()).unwrap();
+    let (reads, cold) = run(
+        "first edit after reopen",
+        &v,
+        vec![put("c0", 0, "b".repeat(352))],
+    );
+    let (_, warm) = run("second edit", &v, vec![put("c0", 0, "c".repeat(352))]);
+    assert_eq!(full, cold);
+    assert!(cold > 2000 && reads < 32);
+    assert_eq!(warm, 5);
+    drop(v);
+    Vault::open(&path, schema, opts()).unwrap();
 }

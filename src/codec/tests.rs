@@ -1,17 +1,11 @@
 use super::*;
-use crate::{Document, Edit, Error, Model, Type};
-use serde_json::json;
-
-// The child fixture’s parent commit ID. The codec compares it as text.
-const PARENT_ID: &str = "0707070707070707070707070707070707070707070707070707070707070707";
-const OTHER_PARENT_ID: &str = "0808080808080808080808080808080808080808080808080808080808080808";
-const AUTHORS: &[u8] = include_bytes!("tests/authors.jsonl");
-
+use crate::{Error, Model, Type};
+use std::{fs, path::Path};
 fn password() -> Zeroizing<String> {
     Zeroizing::new("codec-fixture-only".into())
 }
 
-pub(crate) fn catalog() -> DbSchema {
+fn catalog() -> DbSchema {
     let books = Model::closed("books")
         .primary_key("id", Type::Text)
         .required("title", Type::Text)
@@ -27,172 +21,382 @@ pub(crate) fn catalog() -> DbSchema {
         .unwrap()
 }
 
-fn book(id: &str, title: &str) -> Document {
-    json!({"title":title,"id":id,"authorId":"a1"})
+fn model(name: &str) -> Model {
+    Model::closed(name).primary_key("id", Type::Text)
+}
+fn notes() -> DbSchema {
+    DbSchema::new(1)
+        .add_model(model("notes").required("text", Type::Text))
+        .build()
+        .unwrap()
+}
+fn text() -> DbSchema {
+    DbSchema::new(1)
+        .add_model(model("a"))
+        .add_model(
+            Model::closed("a-b")
+                .primary_key("schlüssel", Type::Text)
+                .required("～", Type::Text)
+                .required("😀", Type::Text)
+                .required("n", Type::Integer)
+                .required(
+                    "o",
+                    Type::closed_object()
+                        .required("a", Type::Integer)
+                        .required("b", Type::Integer),
+                ),
+        )
+        .build()
+        .unwrap()
+}
+type Blobs = BTreeMap<String, Vec<u8>>;
+fn fixture(name: &str) -> Blobs {
+    fn collect(dir: &Path, prefix: &str, out: &mut Blobs) {
+        for e in fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let path = format!("{prefix}{}", e.file_name().to_str().unwrap());
+            if e.path().is_dir() {
+                collect(&e.path(), &format!("{path}/"), out)
+            } else {
+                out.insert(path, fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    let mut out = Blobs::new();
+    collect(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/codec/tests/vectors")
+            .join(name),
+        "",
+        &mut out,
+    );
+    out
+}
+fn load(
+    mut files: Blobs,
+    schema: DbSchema,
+    encrypted: bool,
+    parent: Option<&str>,
+) -> Result<Database> {
+    let layout = Layout::new(
+        &files.remove(HEADER).unwrap(),
+        encrypted.then(password),
+        parent,
+    )?;
+    layout.paths(files.keys())?;
+    Ok(layout.open(schema, Limits::default(), files)?.0)
+}
+#[test]
+fn vectors() {
+    for encrypted in [false, true] {
+        let mode = if encrypted { "encrypted" } else { "plain" };
+        let db = load(fixture(&format!("notes-{mode}")), notes(), encrypted, None).unwrap();
+        for (id, value) in [("n1", "Buy bread"), ("n2", "Call Ada")] {
+            assert_eq!(
+                db.collection("notes").unwrap().get(id).unwrap().unwrap(),
+                json!({"id":id,"text":value})
+            );
+        }
+        let db = load(fixture(&format!("text-{mode}")), text(), encrypted, None).unwrap();
+        assert_eq!(
+            db.collection("a").unwrap().get("x").unwrap().unwrap(),
+            json!({"id":"x"})
+        );
+        for id in ["q\"\\é", "a21", "a21!", "～201", "😀541"] {
+            let (s, t, n) = if id.starts_with('q') {
+                ("line\nfeed\u{1}\u{7f}", "ñ/\u{2028}", i64::MAX)
+            } else {
+                ("", "", i64::MIN)
+            };
+            assert_eq!(
+                db.collection("a-b").unwrap().get(id).unwrap().unwrap(),
+                json!({"schlüssel":id,"～":s,"😀":t,"n":n,"o":{"a":1,"b":2}})
+            );
+        }
+    }
+    for (name, title, parent) in [
+        ("catalog-first", "Draft", None),
+        ("catalog-child", "Tides", Some("07".repeat(32))),
+    ] {
+        let db = load(fixture(name), catalog(), true, parent.as_deref()).unwrap();
+        assert_eq!(
+            db.collection("authors")
+                .unwrap()
+                .get("a1")
+                .unwrap()
+                .unwrap(),
+            json!({"id":"a1","name":"Ada"})
+        );
+        for (id, title) in [("b1", title), ("b2", "Waves")] {
+            assert_eq!(
+                db.collection("books").unwrap().get(id).unwrap().unwrap(),
+                json!({"id":id,"title":title,"authorId":"a1"})
+            );
+        }
+    }
+    let mut files = fixture("wrapper-plain");
+    let schema = DbSchema::new(1)
+        .add_model(model("pairs").required("body", Type::Text))
+        .build()
+        .unwrap();
+    assert_eq!(
+        load(files.clone(), schema, false, None)
+            .unwrap()
+            .collection("pairs")
+            .unwrap()
+            .get("x")
+            .unwrap()
+            .unwrap(),
+        json!({"id":"x","body":"AAAA"})
+    );
+    let schema = DbSchema::new(1).add_model(model("pairs")).build().unwrap();
+    let mut m: Value = serde_json::from_slice(&files[HEADER]).unwrap();
+    m["fingerprint"] = json!(serialization::fingerprint(&schema));
+    files.insert(HEADER.into(), line(m));
+    assert_eq!(
+        load(files, schema, false, None).err(),
+        Some(Schema(Error::Document))
+    );
+}
+fn line(v: Value) -> Vec<u8> {
+    let mut raw = serialization::encode(v);
+    raw.push(b'\n');
+    raw
+}
+#[test]
+fn refused() {
+    let mut count = 0;
+    for entry in
+        fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/codec/tests/vectors/refused"))
+            .unwrap()
+    {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        let files = fixture(&format!("refused/{name}"));
+        let schema = if files.keys().any(|s| s.starts_with("notes/")) {
+            notes()
+        } else {
+            text()
+        };
+        assert_eq!(
+            load(files, schema, name.starts_with("encrypted-"), None).err(),
+            Some(Damaged),
+            "{name}"
+        );
+        count += 1;
+    }
+    assert_eq!(count, 35);
 }
 
-fn source() -> Database {
-    Database::memory(
-        catalog(),
+fn encode_files(db: &Database, keys: Option<&Keys>) -> Blobs {
+    encode(keys, &db.view(), None, |_, _| panic!())
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|(name, data)| {
+            let Content::Bytes(bytes) = data else {
+                panic!()
+            };
+            (name, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn complete_manifest_collection_limit() {
+    let mut builder = DbSchema::new(1);
+    for i in 0..2048 {
+        builder = builder.add_model(model(&format!("c{i}")));
+    }
+    let schema = builder.build().unwrap();
+    let db = Database::memory(schema.clone(), vec![]).unwrap();
+    let keys = Keys::new(password()).unwrap();
+    for access in [None, Some(&keys)] {
+        let mut files = encode_files(&db, access);
+        assert_eq!(files.len(), 1);
+        let mut manifest: Value = serde_json::from_slice(&files[HEADER]).unwrap();
+        assert_eq!(manifest["collections"].as_object().unwrap().len(), 2048);
+        let reopened = load(files.clone(), schema.clone(), access.is_some(), None).unwrap();
+        assert_eq!(encode_files(&reopened, None), encode_files(&db, None));
+
+        manifest["collections"]["c2048"] = json!(hex(Sha256::digest([])));
+        if let Some(keys) = access {
+            keys.sign(&mut manifest, None).unwrap();
+        }
+        let bytes = line(manifest);
+        assert!(bytes.len() < MANIFEST);
+        files.insert(HEADER.into(), bytes);
+        assert_eq!(
+            load(files, schema.clone(), access.is_some(), None).err(),
+            Some(VaultError::Limits)
+        );
+    }
+}
+
+#[test]
+fn same_documents_and_limits() {
+    let id = "\u{1}".repeat(256);
+    let overhead = serialization::encode(json!({"id":id,"text":""})).len();
+    let row = |id: &str, extra: usize| json!({"id":id,"text":"x".repeat(MIB-overhead+extra)});
+    let db = Database::memory(notes(), vec![("notes", row(&id, 0))]).unwrap();
+    let keys = Keys::new(password()).unwrap();
+    let plain = encode_files(&db, None);
+    let locked = encode_files(&db, Some(&keys));
+    let p: Value = serde_json::from_slice(&plain[HEADER]).unwrap();
+    let e: Value = serde_json::from_slice(&locked[HEADER]).unwrap();
+    assert!(e["encryption"]["sealed_key"].is_string());
+    for k in ["schema", "fingerprint"] {
+        assert_eq!(p[k], e[k]);
+    }
+    let name = files::path("notes", bucket(&id));
+    assert_eq!(plain[&name].len(), MIB + 1);
+    let envelope: Value = serde_json::from_slice(&locked[&name]).unwrap();
+    let decoded = decrypt(
+        &keys.key,
+        &unpack(envelope["body"].as_str().unwrap()).unwrap(),
+        &keys.row_aad(1, "notes", &id),
+    )
+    .unwrap();
+    assert_eq!(decoded.as_slice(), &plain[&name][..MIB]);
+    for (files, encrypted) in [(plain, false), (locked, true)] {
+        assert_eq!(
+            load(files, notes(), encrypted, None)
+                .unwrap()
+                .collection("notes")
+                .unwrap()
+                .get(&id)
+                .unwrap(),
+            Some(row(&id, 0))
+        );
+    }
+    for doc in [row(&id, 1), json!({"id":format!("{id}x"),"text":""})] {
+        assert_eq!(
+            Database::memory(notes(), vec![("notes", doc)]).err(),
+            Some(Error::LimitExceeded)
+        );
+    }
+    for n in [MANIFEST, MANIFEST + 1] {
+        assert_eq!(
+            Layout::new(&vec![0; n], None, None).err(),
+            Some(if n == MANIFEST {
+                Damaged
+            } else {
+                VaultError::Limits
+            })
+        );
+    }
+}
+
+mod repository;
+
+#[test]
+fn authenticated_damage_precedes_upgrades() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let model = |name| model(name).required("text", Type::Text);
+    let schema = DbSchema::new(1)
+        .add_model(model("notes"))
+        .add_model(model("other"))
+        .build()
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let newer = DbSchema::from(&schema)
+        .version(2)
+        .change_rows("notes", move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let keys = Keys::new(password()).unwrap();
+    let db = Database::memory(
+        schema,
         vec![
-            ("books", book("b2", "Waves")),
-            ("books", book("b1", "Draft")),
-            ("authors", json!({"name":"Ada","id":"a1"})),
+            ("notes", json!({"id":"n1","text":"A"})),
+            ("notes", json!({"id":"n2","text":"B"})),
         ],
     )
-    .unwrap()
-}
-
-fn check(db: &Database, expected: &[Document]) {
-    let authors = db.collection("authors").unwrap();
-    assert!(authors.get("a1").unwrap() == Some(json!({"id":"a1","name":"Ada"})));
-    let books = db.collection("books").unwrap();
-    assert!(books.find().where_eq("authorId", "a1").collect().unwrap() == expected);
-    for row in expected {
-        assert!(books.get(row["id"].as_str().unwrap()).unwrap().as_ref() == Some(row));
-    }
-}
-
-fn edit(db: &Database, id: &str, title: &str) {
-    let out = db
-        .apply(
-            db.view().revision(),
-            vec![Edit::replace("books", id, book(id, title))],
-        )
-        .unwrap();
-    assert_eq!(out.changed, 1);
-}
-
-fn vector(child: bool) -> Image {
-    let (manifest, books): (&[u8], &[u8]) = if child {
-        (
-            include_bytes!("tests/child.json"),
-            include_bytes!("tests/child.jsonl"),
-        )
-    } else {
-        (
-            include_bytes!("tests/genesis.json"),
-            include_bytes!("tests/genesis.jsonl"),
-        )
-    };
-    Image {
-        manifest: manifest.to_vec(),
-        blobs: vec![AUTHORS.to_vec().into(), books.to_vec().into()],
-    }
-}
-
-#[test]
-fn golden() {
-    for (child, title) in [(false, "Draft"), (true, "Tides")] {
-        let image = vector(child);
-        let parent = child.then_some(PARENT_ID);
-        let (db, _) = open(password(), catalog(), Limits::default(), parent, &image).unwrap();
-        check(&db, &[book("b1", title), book("b2", "Waves")]);
-    }
-}
-
-#[test]
-fn round_trip() {
-    let keys = Keys::new(password()).unwrap();
-    let first = write(&keys, &source().view(), None).unwrap();
-    let (db, keys) = open(password(), catalog(), Limits::default(), None, &first).unwrap();
-    let saved = db.view();
-    edit(&db, "b1", "Tides");
-    let pinned = db.view();
-    edit(&db, "b2", "Later");
-    let child = write(&keys, &pinned, Some((PARENT_ID, &saved, &first))).unwrap();
-    let lines = |image: &Image| {
-        wire::lines(&image.blobs[1])
-            .map(Vec::from)
-            .collect::<Vec<_>>()
-    };
-    assert!(std::sync::Arc::ptr_eq(&first.blobs[0], &child.blobs[0]));
-    assert_eq!(
-        framing::manifest(&first.manifest).unwrap().files[0],
-        framing::manifest(&child.manifest).unwrap().files[0]
-    );
-    assert_ne!(lines(&first)[0], lines(&child)[0]);
-    assert_eq!(lines(&first)[1], lines(&child)[1]);
-    let (fresh, keys) = open(
-        password(),
-        catalog(),
-        Limits::default(),
-        Some(PARENT_ID),
-        &child,
-    )
     .unwrap();
-    check(&fresh, &[book("b1", "Tides"), book("b2", "Waves")]);
-    let before = fresh.view();
-    fresh
-        .apply(
-            before.revision(),
-            vec![
-                Edit::delete("authors", "a1"),
-                Edit::delete("books", "b1"),
-                Edit::delete("books", "b2"),
-            ],
-        )
-        .unwrap();
-    let empty = write(
-        &keys,
-        &fresh.view(),
-        Some((OTHER_PARENT_ID, &before, &child)),
-    )
-    .unwrap();
-    assert_eq!(empty.blobs.len(), 2);
-    assert!(empty.blobs.iter().all(|b| b.is_empty()));
-    let (again, _) = open(
-        password(),
-        catalog(),
-        Limits::default(),
-        Some(OTHER_PARENT_ID),
-        &empty,
-    )
-    .unwrap();
-    assert!(
-        again
-            .collection("books")
-            .unwrap()
-            .get("b1")
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn reject_invalid_input() {
-    let mut image = vector(true);
-    let load = |password, parent, image: &Image| {
-        open(password, catalog(), Limits::default(), parent, image)
+    let first = "notes/67.jsonl";
+    let second = "notes/04.jsonl";
+    let original = encode_files(&db, Some(&keys));
+    let encrypted_line = |row: &Value| {
+        let mut bytes = format!(r#"{{"id":{},"body":{}}}"#, row["id"], row["body"]).into_bytes();
+        files::check_envelope(&bytes);
+        bytes.push(b'\n');
+        bytes
     };
-    assert!(matches!(
-        load(Zeroizing::new("wrong".into()), Some(PARENT_ID), &image),
-        Err(Password)
-    ));
-    assert!(matches!(load(password(), None, &image), Err(Damaged)));
-    assert!(matches!(
-        load(password(), Some(""), &vector(false)),
-        Err(Damaged)
-    ));
-    assert!(matches!(
-        load(password(), Some(PARENT_ID), &vector(false)),
-        Err(Damaged)
-    ));
-    for invalid in [String::new(), "a".repeat(1025)] {
-        assert!(matches!(
-            load(Zeroizing::new(invalid), Some(PARENT_ID), &image),
-            Err(Password)
-        ));
+    for path in [first, second] {
+        let row = serde_json::from_slice(&original[path]).unwrap();
+        assert_eq!(encrypted_line(&row), original[path]);
     }
-    assert!(matches!(
-        load(password(), Some(OTHER_PARENT_ID), &image),
-        Err(Damaged)
-    ));
-    image.blobs[1] = vector(false).blobs.remove(1);
-    assert!(matches!(
-        load(password(), Some(PARENT_ID), &image),
-        Err(Damaged)
-    ));
+    let sign = |files: &mut Blobs, parent: Option<&str>| {
+        let mut m: Value = serde_json::from_slice(&files[HEADER]).unwrap();
+        for name in ["notes", "other"] {
+            let mut list = Sha256::new();
+            for (path, data) in files.iter() {
+                if let Some(part) = path.strip_prefix(&format!("{name}/")) {
+                    list.update(format!("{}  {part}\n", hex(Sha256::digest(data))));
+                }
+            }
+            m["collections"][name] = json!(hex(list.finalize()));
+        }
+        keys.sign(&mut m, parent).unwrap();
+        files.insert(HEADER.into(), line(m));
+    };
+    for case in 0..8 {
+        let mut files = original.clone();
+        let mut a: Value = serde_json::from_slice(&files[first]).unwrap();
+        let mut b: Value = serde_json::from_slice(&files[second]).unwrap();
+        match case {
+            0 => {
+                std::mem::swap(&mut a["body"], &mut b["body"]);
+                files.insert(first.into(), encrypted_line(&a));
+                files.insert(second.into(), encrypted_line(&b));
+            }
+            1 => {
+                let data = files.remove(first).unwrap();
+                files.insert("other/67.jsonl".into(), data);
+            }
+            2 => {
+                a["id"] = json!("new");
+                files.remove(first);
+                files.insert(files::path("notes", bucket("new")), encrypted_line(&a));
+            }
+            3 => {
+                files.insert("notes/00.jsonl".into(), files[first].clone());
+            }
+            4 => {
+                files.insert("notes/00.jsonl".into(), vec![]);
+            }
+            5 => {
+                files.insert("unknown/67.jsonl".into(), files[first].clone());
+            }
+            6 => {
+                files.insert("notes/x/67.jsonl".into(), files[first].clone());
+            }
+            _ => {}
+        }
+        sign(
+            &mut files,
+            if case == 7 {
+                Some("0123456789012345678901234567890123456789")
+            } else {
+                None
+            },
+        );
+        assert_eq!(
+            load(files, newer.clone(), true, None).err(),
+            Some(Damaged),
+            "case {case}"
+        );
+    }
+    let mut files = original;
+    files.remove(first);
+    assert_eq!(load(files, newer, true, None).err(), Some(Damaged));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -233,255 +437,89 @@ fn scalar_catalog() -> DbSchema {
         .unwrap()
 }
 
-fn scalar_row() -> Document {
+fn scalar_row() -> Value {
     json!({"id":"a","flag":true,"date":"2024-02-29","amount":"-12.50"})
 }
-
 #[test]
-fn plain_reopen_scalars_and_reject_bad_date() {
-    use crate::codec::plain;
-    use sha2::{Digest, Sha256};
-
+fn scalar_documents() {
     let db = Database::memory(scalar_catalog(), vec![("items", scalar_row())]).unwrap();
-    let files = plain::write(&db.view()).unwrap();
-    let reopened = plain::open(scalar_catalog(), Limits::default(), &files).unwrap();
+    let keys = Keys::new(password()).unwrap();
+    for k in [None, Some(&keys)] {
+        let db = load(encode_files(&db, k), scalar_catalog(), k.is_some(), None).unwrap();
+        assert_eq!(
+            db.collection("items").unwrap().get("a").unwrap(),
+            Some(scalar_row())
+        );
+    }
+    let mut row = scalar_row();
+    row["date"] = json!("2023-02-29");
+    let mut files = encode_files(&db, None);
+    let mut m: Value = serde_json::from_slice(&files[HEADER]).unwrap();
+    let bytes = line(row);
+    m["collections"]["items"] = json!(hex(Sha256::digest(format!(
+        "{:x}  ca.jsonl\n",
+        Sha256::digest(&bytes)
+    ))));
+    files.insert(HEADER.into(), line(m));
+    files.insert("items/ca.jsonl".into(), bytes);
     assert_eq!(
-        reopened.collection("items").unwrap().get("a").unwrap(),
-        Some(scalar_row())
+        load(files, scalar_catalog(), false, None).err(),
+        Some(Schema(Error::Document))
     );
-
-    let mut invalid = files;
-    let row = std::str::from_utf8(&invalid.blobs[0])
-        .unwrap()
-        .replace("2024-02-29", "2023-02-29");
-    invalid.blobs[0] = row.into_bytes().into();
-    let mut manifest: Document = serde_json::from_slice(&invalid.manifest).unwrap();
-    manifest["files"][0]["sha256"] =
-        json!(format!("{:x}", Sha256::digest(invalid.blobs[0].as_slice())));
-    invalid.manifest = crate::serialization::encode(manifest);
-    assert!(matches!(
-        plain::open(scalar_catalog(), Limits::default(), &invalid),
-        Err(Schema(Error::Document))
-    ));
-}
-
-#[test]
-fn encrypted_reopen_scalars() {
-    let db = Database::memory(scalar_catalog(), vec![("items", scalar_row())]).unwrap();
-    let keys = Keys::new(Zeroizing::new("scalar-test".into())).unwrap();
-    let image = write(&keys, &db.view(), None).unwrap();
-    let (fresh, _) = open(
-        Zeroizing::new("scalar-test".into()),
-        scalar_catalog(),
-        Limits::default(),
-        None,
-        &image,
-    )
-    .unwrap();
-    assert_eq!(
-        fresh.collection("items").unwrap().get("a").unwrap(),
-        Some(scalar_row())
-    );
-}
-
-fn open_child(image: &Image) -> Result<(Database, Keys)> {
-    open(
-        password(),
-        catalog(),
-        Limits::default(),
-        Some(PARENT_ID),
-        image,
-    )
-}
-
-#[test]
-fn reject_changed_manifest_tag() {
-    let mut image = vector(true);
-    let mut manifest = framing::manifest(&image.manifest).unwrap();
-    let tag = manifest.tag.as_mut().unwrap();
-    tag.replace_range(..1, if tag.starts_with('A') { "B" } else { "A" });
-    image.manifest = wire::line(&manifest);
-    wire::inspect(&image, 3).unwrap();
-    assert!(matches!(open_child(&image), Err(Damaged)));
-}
-
-#[test]
-fn reject_misplaced_or_repeated_rows_under_a_valid_manifest() {
-    let (_, keys) = open_child(&vector(true)).unwrap();
-    let reject = |mut image: Image| {
-        let mut m = framing::manifest(&image.manifest).unwrap();
-        for ((_, hash), blob) in m.files.iter_mut().zip(&image.blobs) {
-            *hash = wire::digest(blob);
-        }
-        m.sign(&keys.key).unwrap();
-        image.manifest = wire::line(&m);
-        wire::inspect(&image, 4)
-            .unwrap()
-            .verify(&keys.key, Some(PARENT_ID), &image)
-            .unwrap();
-        assert!(matches!(open_child(&image), Err(Damaged)));
-    };
-    let mut moved = vector(true);
-    let original = std::mem::take(&mut moved.blobs[1]);
-    let mut books = wire::lines(&original);
-    let mut first: wire::Envelope = serde_json::from_slice(books.next().unwrap()).unwrap();
-    first.0 = "b0".into();
-    moved.blobs[1] = [wire::line(&first).as_slice(), books.next().unwrap()]
-        .concat()
-        .into();
-    reject(moved);
-
-    let mut swapped = vector(true);
-    swapped.blobs.swap(0, 1);
-    reject(swapped);
-
-    let mut repeated = vector(true);
-    std::sync::Arc::make_mut(&mut repeated.blobs[0]).extend_from_slice(AUTHORS);
-    reject(repeated);
-}
-
-pub(crate) fn damaged_images(mut check: impl FnMut(Files, crate::Options, VaultError)) {
-    use crate::Options;
-    let mut reject = |image: &Image, options, expected| {
-        let mut files = Files::new();
-        files.insert(HEADER.into(), Content::Bytes(image.manifest.clone()));
-        for (name, data) in Layout::new(image.manifest.clone(), 3)
-            .unwrap()
-            .names
-            .into_iter()
-            .zip(&image.blobs)
-        {
-            files.insert(name, Content::Bytes(data.as_ref().clone()));
-        }
-        check(files, options, expected);
-    };
-    let mut image = vector(false);
-    let (_, keys) = open(password(), catalog(), Limits::default(), None, &image).unwrap();
-    let mut m = framing::manifest(&image.manifest).unwrap();
-    let file = Arc::make_mut(&mut image.blobs[1]);
-    let index = file.len() - 10;
-    file[index] = if file[index] == b'A' { b'B' } else { b'A' };
-    m.files[1].1 = wire::digest(file);
-    m.sign(&keys.key).unwrap();
-    image.manifest = wire::line(&m);
-    wire::inspect(&image, 3)
-        .unwrap()
-        .verify(&keys.key, None, &image)
-        .unwrap();
-    reject(&image, Options::password(password().to_string()), Damaged);
-    let mut plain = plain::write(&source().view()).unwrap();
-    let data = Arc::make_mut(&mut plain.blobs[1]);
-    let last = data.len() - 2;
-    data[last] = b'!';
-    let mut manifest: Document = serde_json::from_slice(&plain.manifest).unwrap();
-    manifest["files"][1]["sha256"] = json!(wire::digest(data));
-    plain.manifest = serialization::encode(manifest);
-    reject(&plain, Options::plain(), Damaged);
-    let data = Arc::make_mut(&mut plain.blobs[1]);
-    data[last] = b'}';
-    let i = data.windows(5).rposition(|w| w == b"title").unwrap();
-    data[i] = b'x';
-    let mut manifest: Document = serde_json::from_slice(&plain.manifest).unwrap();
-    manifest["files"][1]["sha256"] = json!(wire::digest(data));
-    plain.manifest = serialization::encode(manifest);
-    reject(&plain, Options::plain(), Schema(Error::Document));
-}
-#[test]
-fn future_format() {
-    assert!(matches!(
-        inventory(br#"{"format":3,"future":true}"#),
-        Err(Unsupported)
-    ));
 }
 
 #[test]
 fn reuse_compares_with_the_supplied_parent() {
-    let local = source();
-    assert!(local.view().0.dirty.is_empty());
-    let image = vector(true);
-    let (parent, keys) = open_child(&image).unwrap();
-    let files = encode(
-        Some(&keys),
-        &local.view(),
-        Some(Parent {
-            id: OTHER_PARENT_ID,
-            view: &parent.view(),
-            manifest: &image.manifest,
-        }),
-        |name, limit| {
-            assert_eq!(name, "books.jsonl");
-            assert!(image.blobs[1].len() <= limit);
-            Ok(image.blobs[1].as_ref().clone())
-        },
-    )
-    .unwrap();
-    assert!(matches!(files["authors.jsonl"], Content::Unchanged));
-    let Content::Bytes(books) = &files["books.jsonl"] else {
-        panic!("different parent row reused")
-    };
-    let old: Vec<_> = wire::lines(&image.blobs[1]).collect();
-    let new: Vec<_> = wire::lines(books).collect();
-    assert_ne!(old[0], new[0]);
-    assert_eq!(old[1], new[1]);
-    let saved = materialize(files, Some(&image)).unwrap();
-    let (fresh, _) = open(
-        password(),
-        catalog(),
-        Limits::default(),
-        Some(OTHER_PARENT_ID),
-        &saved,
-    )
-    .unwrap();
-    check(&fresh, &[book("b1", "Draft"), book("b2", "Waves")]);
+    let source =
+        |text| Database::memory(notes(), vec![("notes", json!({"id":"n1","text":text}))]).unwrap();
+    let parent = source("first");
+    let current = source("other");
+    let keys = Keys::new(password()).unwrap();
+    for k in [None, Some(&keys)] {
+        let (_, digests) = encode(k, &parent.view(), None, |_, _| panic!()).unwrap();
+        for (view, same) in [(source("first").view(), true), (current.view(), false)] {
+            assert!(view.0.dirty.is_empty());
+            let base = Parent {
+                id: &"07".repeat(32),
+                view: &parent.view(),
+                digests: Some(&digests),
+            };
+            let (files, next) = encode(k, &view, Some(base), |_, _| panic!()).unwrap();
+            assert_eq!(matches!(files["notes/67.jsonl"], Content::Unchanged), same);
+            assert_eq!(next == digests, same);
+        }
+    }
 }
 
 #[test]
-fn refuse_unlisted_file() {
-    let image = vector(false);
-    let layout = Layout::new(image.manifest.clone(), 3).unwrap();
-    let mut files = layout
-        .names
-        .iter()
-        .cloned()
-        .zip(image.blobs.iter().map(|b| b.as_ref().clone()))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    files.insert("extra".into(), vec![]);
-    assert!(matches!(layout.image(files), Err(Damaged)));
-}
-
-pub(super) fn materialize(mut files: Files, previous: Option<&Image>) -> Result<Image> {
-    let Some(Content::Bytes(manifest)) = files.remove(HEADER) else {
-        return Err(Damaged);
-    };
-    let layout = Layout::new(manifest, 100_000)?;
-    let mut blobs = Vec::new();
-    for (i, name) in layout.names.iter().enumerate() {
-        blobs.push(match files.remove(name).ok_or(Damaged)? {
-            Content::Bytes(bytes) => bytes.into(),
-            Content::Unchanged => previous.unwrap().blobs[i].clone(),
-        });
+fn stored_document_boundaries() {
+    let keys = Keys::new(password()).unwrap();
+    for encrypted in [false, true] {
+        for (id, extra) in [("n1".into(), 1), ("\u{1}".repeat(257), 0)] {
+            let mut row = json!({"id":id,"text":""});
+            row["text"] = json!("x".repeat(MIB + extra - row.to_string().len()));
+            let raw = serialization::encode(row);
+            let mut m: Value = serde_json::from_slice(&fixture("notes-plain")[HEADER]).unwrap();
+            let id: &str = &id;
+            let bytes = if encrypted {
+                let body = seal(&keys.key, &raw, &keys.row_aad(1, "notes", id)).unwrap();
+                format!("{{\"id\":{},\"body\":\"{body}\"}}\n", json!(id)).into_bytes()
+            } else {
+                [raw.as_slice(), b"\n"].concat()
+            };
+            let part = format!("{:02x}.jsonl", bucket(id));
+            m["collections"]["notes"] = json!(hex(Sha256::digest(format!(
+                "{:x}  {part}\n",
+                Sha256::digest(&bytes)
+            ))));
+            if encrypted {
+                keys.sign(&mut m, None).unwrap();
+            }
+            let files = Blobs::from([(HEADER.into(), line(m)), (format!("notes/{part}"), bytes)]);
+            assert_eq!(
+                load(files, notes(), encrypted, None).err(),
+                Some(VaultError::Limits)
+            );
+        }
     }
-    require(files.is_empty())?;
-    Ok(Image {
-        manifest: layout.manifest,
-        blobs,
-    })
-}
-
-fn write(keys: &Keys, view: &View, previous: Option<(&str, &View, &Image)>) -> Result<Image> {
-    let parent = previous.map(|(id, view, image)| Parent {
-        id,
-        view,
-        manifest: &image.manifest,
-    });
-    let files = encode(Some(keys), view, parent, |name, _| {
-        let image = previous.unwrap().2;
-        let i = Layout::new(image.manifest.clone(), 100_000)?
-            .names
-            .iter()
-            .position(|n| n == name)
-            .unwrap();
-        Ok(image.blobs[i].as_ref().clone())
-    })?;
-    materialize(files, previous.map(|p| p.2))
 }

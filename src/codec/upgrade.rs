@@ -46,11 +46,12 @@ impl Load {
         &mut self,
         name: &str,
         bytes: &[u8],
+        part: u8,
         expected: Option<&str>,
         prior: &mut String,
     ) -> Result<()> {
         bounded(bytes.len(), MIB)?;
-        let mut doc = serialization::canonical(bytes, None).map_err(|e| {
+        let mut doc = serialization::canonical(bytes, false).map_err(|e| {
             if e == serialization::parse::Fault::Limit {
                 VaultError::Limits
             } else {
@@ -62,7 +63,7 @@ impl Load {
             .get(key)
             .and_then(Document::as_str)
             .ok_or(Schema(Error::Document))?;
-        require(id > prior.as_str() && expected.is_none_or(|x| x == id))?;
+        require(bucket(id) == part && id > prior.as_str() && expected.is_none_or(|x| x == id))?;
         prior.clear();
         prior.push_str(id);
         self.state.insert(name, &mut doc)?;

@@ -116,9 +116,20 @@ On `VaultError::Conflict`, keep the original vault open and read its `changes()`
 
 ## Files, Git and backups
 
-A vault is a bare Git repository. Each commit on `main` contains a `manifest` and one `<collection>.jsonl` file per collection, with one row per line. Each save writes a whole file for every changed collection. History can grow quickly; with all apps closed, `git gc` compacts it. SHA-256 is the default object format.
+A vault is a bare Git repository. SHA-256 is the default Git object format. Each commit on `main` contains `manifest.json` and up to 256 JSON Lines files per collection. A row goes in `<collection>/xx.jsonl`, where `xx` is the first byte of the SHA-256 of its UTF-8 ID, in lowercase hex. Each part is sorted by ID. Empty parts and folders are omitted. The manifest lists every collection, including empty ones, with its digest, and records the schema version and fingerprint.
 
-Encryption hides row contents, but collection names, row IDs, sizes, changed rows, schema version, author, dates and history remain visible. Use random row IDs. Encrypted vault authentication detects content changes, but cannot distinguish a valid older backup from the latest version. In a plain vault, file digests detect accidental damage only.
+Plain vaults store one JSON document per line. Password vaults add `encryption` to the same manifest. Its `sealed_key` field holds the vault’s data key encrypted with a key derived from the password. Each line then has a visible `id` and a `body` containing the sealed document, including its ID. Recreate any test vaults that use the pre-release flat layout. There is no conversion.
+
+To rebuild a nonempty plain collection named `books` from a working copy, use the primary key field in place of `id` if it differs. This sorts the stored lines without rewriting numbers. Use jq 1.7 or later when working with large integers.
+
+```sh
+cat books/*.jsonl | jq -Rrs 'split("\n") | map(select(length > 0)) | sort_by(fromjson.id)[]'
+(export LC_ALL=C; cd books && sha256sum *.jsonl) | sha256sum
+```
+
+Compare the second command's hash with `collections.books` in the manifest. An empty collection has no folder. Use `printf '' | sha256sum` for its digest. A save adds only changed parts and their Git metadata. Unchanged encrypted rows keep their bytes within a schema version. An upgrade encrypts all rows again. Close all apps before running `git gc` to compact history.
+
+Encryption hides row contents, but collection names, row IDs, sizes, changed rows, schema version and fingerprint, author, dates and history remain visible. Use random row IDs. Encrypted vault authentication detects content changes, but cannot distinguish a valid older backup from the latest version. In a plain vault, file digests detect accidental damage only.
 
 Create under a private parent directory. On Linux and macOS, the library tries to narrow file permissions but continues if that fails. On Windows, use a private profile directory; the library does not change Windows permissions. Keep the vault and its contents free of symbolic links. Back up with an independent `git clone --bare --no-hardlinks`. Pushes are safe. Close every app using the vault before `git gc`, fetch, pull or another Git write, and before copying its directory. Do not rebase, amend or merge encrypted history; those operations break authenticated parent links.
 

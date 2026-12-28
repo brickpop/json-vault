@@ -76,7 +76,7 @@ fn round_trip() {
             put(&v, "B");
             v.discard().unwrap();
             assert_eq!(get(&v), "A");
-            assert_eq!(git(&path, &["show", "main:empty.jsonl"]), b"");
+            assert!(git(&path, &["ls-tree", "main", "empty"]).is_empty());
             git(&path, &["fsck", "--strict", "--full"]);
             git(&path, &["gc"]);
             let fresh = Vault::open(&path, schema(), opt()).unwrap();
@@ -89,7 +89,7 @@ fn round_trip() {
                 )
                 .unwrap();
             fresh.save().unwrap();
-            assert_eq!(git(&path, &["show", "main:books.jsonl"]), b"");
+            assert!(git(&path, &["ls-tree", "main", "books"]).is_empty());
             let empty = Vault::open(&path, schema(), opt()).unwrap();
             assert!(
                 empty
@@ -172,7 +172,7 @@ fn history_and_fast_forward() {
     for (i, id) in history.iter().enumerate() {
         let id = id.to_string();
         assert_eq!(
-            git(&p, &["show", &format!("{id}:books.jsonl")]),
+            git(&p, &["show", &format!("{id}:books/6b.jsonl")]),
             format!("{{\"id\":\"1\",\"v\":\"v{i}\"}}\n").as_bytes()
         );
         git(&copy, &["update-ref", "refs/heads/main", &id]);

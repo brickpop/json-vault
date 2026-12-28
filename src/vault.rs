@@ -232,7 +232,8 @@ fn open_repo(path: &Path) -> Result<(git::Repository, CommitId), VaultError> {
 
 struct Saved {
     head: CommitId,
-    manifest: Vec<u8>,
+    digests: codec::Digests,
+    flushed: git::Flushed,
     upgrade: bool,
 }
 /// One local bare repository. Keep its directory private. All Git operations
@@ -286,7 +287,7 @@ impl Vault {
         }
         let db = Database::memory_with_limits(schema, vec![], options.limits)?;
         let keys = pass.map(Keys::new).transpose()?;
-        let files = codec::encode(keys.as_ref(), &db.view(), None, |_, _| Err(Damaged))?;
+        let (files, digests) = codec::encode(keys.as_ref(), &db.view(), None, |_, _| Err(Damaged))?;
         let mut staging = tempfile::Builder::new();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -295,7 +296,8 @@ impl Vault {
         }
         let tmp = staging.prefix(".vault-").tempdir_in(parent)?;
         let repo = git::init(tmp.path(), format, MAX_OBJECT)?;
-        let head = git::publish(&repo, None, &files, &options.author)?;
+        let (head, flushed) =
+            git::publish(&repo, None, &files, &options.author, &git::Flushed::new())?;
         drop(repo);
         git::flush_tree(tmp.path())?;
         #[cfg(test)]
@@ -313,7 +315,8 @@ impl Vault {
             keys,
             saved: RwLock::new(Saved {
                 head,
-                manifest: codec::take_manifest(files),
+                digests,
+                flushed,
                 upgrade: false,
             }),
             operation: Mutex::new(()),
@@ -328,22 +331,22 @@ impl Vault {
         options.limits.validate()?;
         let path = destination(path)?;
         let (repo, head) = open_repo(&path)?;
-        let tree = git::snapshot(&repo, head)?;
+        let mut tree = git::snapshot(&repo, head)?;
         let manifest = tree.file(&repo, codec::HEADER, codec::MANIFEST)?;
-        let layout = codec::Layout::new(manifest, options.limits.rows)?;
-        let encrypted = layout.encrypted;
-        let files = tree.files(&repo, codec::HEADER, layout.names(), layout.limit)?;
-        let image = layout.image(files)?;
         let parent = tree.parent.map(|p| p.to_string());
-        let upgrade = codec::version(&image.manifest)? < schema.version;
-        let (db, keys) = match (pass, encrypted) {
-            (Some(p), true) => {
-                let (db, k) = codec::open(p, schema, options.limits, parent.as_deref(), &image)?;
-                (db, Some(k))
-            }
-            (None, false) => (codec::plain::open(schema, options.limits, &image)?, None),
-            _ => return Err(AccessMismatch),
-        };
+        let layout = codec::Layout::new(&manifest, pass, parent.as_deref())?;
+        let upgrade = layout.version < schema.version;
+        tree.list(&repo, options.limits.rows, |name| {
+            layout.collections.contains_key(name)
+        })?;
+        layout.paths(tree.paths().filter(|s| s.as_str() != codec::HEADER))?;
+        let files = tree.files(
+            &repo,
+            codec::HEADER,
+            codec::stored_limit(options.limits.rows, layout.keys.is_some()),
+        )?;
+        let (db, digests) = layout.open(schema, options.limits, files)?;
+        let keys = layout.keys;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         git::permissions::repair(&path)?;
         Ok(Self {
@@ -353,7 +356,8 @@ impl Vault {
             keys,
             saved: RwLock::new(Saved {
                 head,
-                manifest: image.manifest,
+                digests,
+                flushed: git::Flushed::new(),
                 upgrade,
             }),
             operation: Mutex::new(()),
@@ -384,6 +388,13 @@ impl Vault {
     /// A clean save returns the current head. Reopen after an I/O error.
     pub fn save(&self) -> Result<CommitId, VaultError> {
         let _op = crate::edit::reserve(&self.operation)?;
+        let result = self.save_locked();
+        if matches!(result, Err(Io(_))) {
+            self.saved.write().unwrap().flushed.clear();
+        }
+        result
+    }
+    fn save_locked(&self) -> Result<CommitId, VaultError> {
         let _lock = git::lock(&self.path)?;
         let view = self.db.view();
         let (repo, head) = open_repo(&self.path)?;
@@ -391,26 +402,32 @@ impl Vault {
         if saved.head != head {
             return Err(Conflict);
         }
-        let tree = git::snapshot(&repo, head)?;
+        let mut tree = git::snapshot(&repo, head)?;
         if view.0.dirty.is_empty() && !saved.upgrade {
             return Ok(head);
         }
+        tree.list(&repo, view.0.limits.rows, |name| {
+            saved.digests.contains_key(name)
+        })?;
         let base = View(self.db.0.versions.read().unwrap().base.clone());
         let parent = codec::Parent {
             id: &head.to_string(),
             view: &base,
-            manifest: &saved.manifest,
+            digests: (!saved.upgrade).then_some(&saved.digests),
         };
-        let files = codec::encode(self.keys.as_ref(), &view, Some(parent), |name, max| {
-            tree.file(&repo, name, max)
-        })?;
+        let (files, digests) =
+            codec::encode(self.keys.as_ref(), &view, Some(parent), |name, max| {
+                tree.file(&repo, name, max)
+            })?;
+        let (head, flushed) =
+            git::publish(&repo, Some(&tree), &files, &self.author, &saved.flushed)?;
         drop(saved);
-        let head = git::publish(&repo, Some(&tree), &files, &self.author)?;
         let mut saved = self.saved.write().unwrap();
         self.db.accept(view.0);
         *saved = Saved {
             head,
-            manifest: codec::take_manifest(files),
+            digests,
+            flushed,
             upgrade: false,
         };
         drop(saved);

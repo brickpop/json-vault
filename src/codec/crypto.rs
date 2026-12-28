@@ -5,7 +5,6 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
-use framing::decode;
 
 pub(super) type Secret = Zeroizing<[u8; 32]>;
 
@@ -25,40 +24,25 @@ pub(super) fn derive(password: Zeroizing<String>, salt: &str) -> Result<Secret> 
         .map_err(|_| Damaged)?;
     Ok(key)
 }
-pub(super) fn seal(key: &Secret, nonce: &str, data: &[u8], aad: &[u8]) -> Result<String> {
+pub(super) fn seal(key: &Secret, data: &[u8], aad: &[u8]) -> Result<String> {
+    let mut nonce = [0u8; 24];
+    fill(&mut nonce)?;
     let cipher = XChaCha20Poly1305::new((&**key).into());
     let encrypted = cipher
-        .encrypt(&decode::<24>(nonce)?.into(), Payload { msg: data, aad })
+        .encrypt(&nonce.into(), Payload { msg: data, aad })
         .map_err(|_| Damaged)?;
-    Ok(B64.encode(encrypted))
-}
-pub(super) fn decrypt(
-    key: &Secret,
-    nonce: &str,
-    data: &str,
-    aad: &[u8],
-) -> Result<Zeroizing<Vec<u8>>> {
-    let cipher = XChaCha20Poly1305::new((&**key).into());
-    let encrypted = B64.decode(data).map_err(|_| Damaged)?;
-    cipher
-        .decrypt(
-            &decode::<24>(nonce)?.into(),
-            Payload {
-                msg: &encrypted,
-                aad,
-            },
-        )
-        .map(Zeroizing::new)
-        .map_err(|_| Damaged)
+    Ok(B64.encode([nonce.as_slice(), &encrypted].concat()))
 }
 
-pub(super) fn unlock(password: Zeroizing<String>, vault: &str, slot: &Slot) -> Result<Secret> {
-    let derived = derive(password, &slot.2)?;
-    let raw =
-        decrypt(&derived, &slot.3, &slot.4, &wire::wrap_aad(vault, slot)).map_err(|_| Password)?;
-    drop(derived);
-    require(raw.len() == 32)?;
-    let mut key = Secret::default();
-    key.copy_from_slice(&raw);
-    Ok(key)
+pub(super) fn unpack(data: &str) -> Result<Vec<u8>> {
+    let raw = B64.decode(data).map_err(|_| Damaged)?;
+    require(raw.len() >= 40)?;
+    Ok(raw)
+}
+pub(super) fn decrypt(key: &Secret, raw: &[u8], aad: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let (nonce, msg) = raw.split_first_chunk::<24>().ok_or(Damaged)?;
+    XChaCha20Poly1305::new((&**key).into())
+        .decrypt(nonce.into(), Payload { msg, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| Damaged)
 }

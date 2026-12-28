@@ -1,4 +1,3 @@
-use super::{Kind, Shape};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -7,18 +6,16 @@ use std::fmt;
 pub(crate) enum Fault {
     Syntax,
     Duplicate,
-    Field,
     Limit,
 }
-pub(crate) fn decode(bytes: &[u8], manifest: bool, shape: Option<&Shape>) -> Result<Value, Fault> {
+pub(crate) fn decode(bytes: &[u8], manifest: bool) -> Result<Value, Fault> {
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     let mut budget = Budget {
         manifest,
-        remaining: if manifest { 1 + 5 + 2048 * 6 } else { 65536 },
+        remaining: if manifest { 1 + 5 + 6 + 2048 } else { 65536 },
         fault: Fault::Syntax,
     };
     let value = Node {
-        shape,
         index: 0,
         budget: &mut budget,
         depth: 1,
@@ -34,7 +31,6 @@ struct Budget {
     fault: Fault,
 }
 struct Node<'a> {
-    shape: Option<&'a Shape>,
     budget: &'a mut Budget,
     depth: usize,
     index: usize,
@@ -70,11 +66,18 @@ impl<'de> Visitor<'de> for Node<'_> {
     fn visit_i64<E: Error>(self, v: i64) -> Result<Value, E> {
         Ok(Value::from(v))
     }
+    fn visit_unit<E: Error>(self) -> Result<Value, E> {
+        if self.budget.manifest {
+            Ok(Value::Null)
+        } else {
+            Err(self.budget.reject(Fault::Syntax))
+        }
+    }
     fn visit_bool<E: Error>(self, v: bool) -> Result<Value, E> {
         Ok(Value::Bool(v))
     }
     fn visit_u64<E: Error>(self, v: u64) -> Result<Value, E> {
-        if !self.budget.manifest && v > i64::MAX as u64 {
+        if v > i64::MAX as u64 {
             return Err(self.budget.reject(Fault::Syntax));
         }
         Ok(Value::from(v))
@@ -85,19 +88,11 @@ impl<'de> Visitor<'de> for Node<'_> {
             if fields.contains_key(&key) {
                 return Err(self.budget.reject(Fault::Duplicate));
             }
-            if fields.len() >= 256 || key.len() > 256 {
+            let max = if self.budget.manifest { 2048 } else { 256 };
+            if fields.len() >= max || key.len() > 256 {
                 return Err(self.budget.reject(Fault::Limit));
             }
-            let shape = match self.shape.map(|s| &s.kind) {
-                Some(Kind::Object(schema)) => match schema.get(&key) {
-                    Some(child) => Some(child),
-                    None => return Err(self.budget.reject(Fault::Field)),
-                },
-                Some(_) => return Err(self.budget.reject(Fault::Field)),
-                None => None,
-            };
             let v = input.next_value_seed(Node {
-                shape,
                 index: 0,
                 budget: self.budget,
                 depth: self.depth + 1,
@@ -107,14 +102,8 @@ impl<'de> Visitor<'de> for Node<'_> {
         Ok(Value::Object(fields))
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Value, A::Error> {
-        let shape = match self.shape.map(|s| &s.kind) {
-            Some(Kind::Array(child)) => Some(child.as_ref()),
-            Some(_) => return Err(self.budget.reject(Fault::Field)),
-            None => None,
-        };
         let mut array = Vec::new();
         while let Some(value) = input.next_element_seed(Node {
-            shape,
             index: array.len(),
             budget: self.budget,
             depth: self.depth + 1,
@@ -123,4 +112,28 @@ impl<'de> Visitor<'de> for Node<'_> {
         }
         Ok(Value::Array(array))
     }
+}
+
+#[test]
+fn parser_limits() {
+    for (manifest, max) in [(true, 4), (false, 8)] {
+        for depth in [max, max + 1] {
+            let nested = format!("{}1{}", "[".repeat(depth - 1), "]".repeat(depth - 1));
+            assert_eq!(decode(nested.as_bytes(), manifest).is_ok(), depth == max);
+        }
+    }
+    for n in [65535, 65536] {
+        let input = super::encode(serde_json::json!(vec![1; n]));
+        assert_eq!(decode(&input, false).is_ok(), n == 65535);
+    }
+    for n in [2048, 2049] {
+        let fields = (0..n)
+            .map(|i| (format!("c{i}"), Value::Bool(true)))
+            .collect();
+        assert_eq!(
+            decode(&super::encode(Value::Object(fields)), true).is_ok(),
+            n == 2048
+        );
+    }
+    assert_eq!(decode(br#"{"id":1,"id":["#, false), Err(Fault::Duplicate));
 }

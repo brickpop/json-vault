@@ -1,4 +1,4 @@
-//! A complete set of flat files for one version.
+//! A complete set of files at most one folder deep for one version.
 pub(crate) type Files = std::collections::BTreeMap<String, Content>;
 
 pub(crate) enum Content {

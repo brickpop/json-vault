@@ -87,7 +87,7 @@ fn flat_files_only() {
             bytes.extend_from_slice(oid.as_bytes());
         }
         assert!(matches!(
-            parse_tree(&repo, &bytes, oid.kind()),
+            parse_tree(&repo, &bytes, oid.kind(), false),
             Err(Damaged)
         ));
     }
@@ -101,26 +101,34 @@ fn named_files_and_budget() {
         ("header".into(), Content::Bytes(vec![1])),
         ("payload".into(), Content::Bytes(vec![2, 3])),
     ]);
-    let first = publish(&repo, None, &files, &Author::default()).unwrap();
+    let (first, _) = publish(&repo, None, &files, &Author::default(), &Flushed::new()).unwrap();
     let tree = snapshot(&repo, first).unwrap();
     assert_eq!(tree.file(&repo, "header", 1).unwrap(), [1]);
-    assert_eq!(tree.files(&repo, "header", &[], 2), Err(Damaged));
-    let names = ["payload".to_string()];
-    assert_eq!(tree.files(&repo, "header", &names, 1), Err(Limits));
-    assert_eq!(
-        tree.files(&repo, "header", &names, 2).unwrap()["payload"],
-        [2, 3]
-    );
+    assert_eq!(tree.files(&repo, "header", 1), Err(Limits));
+    assert_eq!(tree.files(&repo, "header", 2).unwrap()["payload"], [2, 3]);
     let missing = Files::from([("missing".into(), Content::Unchanged)]);
     assert_eq!(
-        publish(&repo, Some(&tree), &missing, &Author::default()),
+        publish(
+            &repo,
+            Some(&tree),
+            &missing,
+            &Author::default(),
+            &Flushed::new()
+        ),
         Err(Damaged)
     );
     let changes = Files::from([
         ("header".into(), Content::Bytes(vec![4])),
         ("payload".into(), Content::Unchanged),
     ]);
-    let second = publish(&repo, Some(&tree), &changes, &Author::default()).unwrap();
+    let (second, _) = publish(
+        &repo,
+        Some(&tree),
+        &changes,
+        &Author::default(),
+        &Flushed::new(),
+    )
+    .unwrap();
     let next = snapshot(&repo, second).unwrap();
     assert_eq!(next.parent, Some(first));
     assert_eq!(next.file(&repo, "payload", 2).unwrap(), [2, 3]);
@@ -136,16 +144,28 @@ fn tree_bounds_before_blob_reads() {
     for i in 0..8000 {
         write!(bytes, "100644 {i:04}\0").unwrap();
         bytes.extend_from_slice(id.as_bytes());
+        if i == 2049 {
+            assert!(matches!(
+                parse_tree(&repo, &bytes, id.kind(), true),
+                Err(Limits)
+            ));
+        }
         if i == 2048 {
-            assert_eq!(parse_tree(&repo, &bytes, id.kind()).unwrap().len(), 2049);
+            assert_eq!(
+                parse_tree(&repo, &bytes, id.kind(), true).unwrap().len(),
+                2049
+            );
         }
     }
     assert!(bytes.len() < TREE);
-    assert!(matches!(parse_tree(&repo, &bytes, id.kind()), Err(Limits)));
+    assert!(matches!(
+        parse_tree(&repo, &bytes, id.kind(), true),
+        Err(Limits)
+    ));
     for len in [70, 71] {
         let mut bytes = format!("100644 {}\0", "a".repeat(len)).into_bytes();
         bytes.extend_from_slice(id.as_bytes());
-        let result = parse_tree(&repo, &bytes, id.kind());
+        let result = parse_tree(&repo, &bytes, id.kind(), true);
         if len == 70 {
             assert!(result.is_ok());
         } else {
@@ -199,5 +219,55 @@ fn tree_byte_limit_precedes_entry_checks() {
         );
         assert_eq!(READS.take(), [head, id]);
         tree.entries.last_mut().unwrap().filename.push(b'x');
+    }
+}
+
+#[test]
+fn folder_limits_before_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init(dir.path(), ObjectFormat::Sha256, TREE).unwrap();
+    let part = repo.write_blob(b"unused").unwrap().detach();
+    let mut folder = Tree {
+        entries: (0..256)
+            .map(|i| Entry {
+                filename: format!("{i:02x}.jsonl").into(),
+                mode: EntryKind::Blob.into(),
+                oid: part,
+            })
+            .collect(),
+    };
+    for extra in [0, 1] {
+        let id = repo.write_object(&folder).unwrap().detach();
+        assert_eq!(repo.find_header(id).unwrap().size(), 12288 + extra);
+        for (count, limit) in [(2048, crate::Limits::default().rows), (1, 255), (1, 256)] {
+            let mut tree = SnapshotTree {
+                head: CommitId(id),
+                parent: None,
+                entries: (0..count).map(|n| (format!("folder{n}/"), id)).collect(),
+            };
+            READS.take();
+            let result = tree.list(&repo, limit, |_| true);
+            assert_eq!(
+                result,
+                if extra == 0 && limit == 256 {
+                    Ok(())
+                } else {
+                    Err(Limits)
+                }
+            );
+            let reads = READS.take();
+            assert_eq!(
+                reads,
+                vec![
+                    id;
+                    if extra == 1 {
+                        1
+                    } else {
+                        count.min(limit / 256 + 1)
+                    }
+                ]
+            );
+        }
+        folder.entries.last_mut().unwrap().filename.push(b'x');
     }
 }

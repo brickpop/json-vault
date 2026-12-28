@@ -1,16 +1,9 @@
-mod assemble;
+//! One manifest and a sorted set of part files per version.
 mod crypto;
 mod files;
-mod framing;
-pub(crate) mod plain;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 mod upgrade;
-mod wire;
-
-use files::filename;
-pub(crate) use files::{HEADER, Layout, Parent, encode, take_manifest};
-
 use crate::{
     Database, DbSchema, Limits, State, VaultError, View,
     files::{Content, Files},
@@ -18,39 +11,16 @@ use crate::{
     validation::MIB,
 };
 use VaultError::*;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use crypto::{Secret, decrypt, seal, unpack};
+pub(crate) use files::{Digests, Parent, encode};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use upgrade::Load;
-pub(crate) const fn stored_limit(rows: usize, encrypted: bool) -> usize {
-    let bytes = crate::validation::DATABASE_BYTES;
-    if encrypted {
-        // Base64 ciphertext needs 4/3 of the document bytes. The exposed
-        // JSON IDs fit in one more copy. Allow 144 bytes per row for
-        // the tag, rounding, key ID, nonce and JSON framing.
-        7 * bytes / 3 + rows * 144
-    } else {
-        bytes + rows
-    }
-}
-use crypto::{Secret, fill};
-use wire::{Manifest, Slot};
 use zeroize::Zeroizing;
 
+pub(crate) const HEADER: &str = "manifest.json";
 pub(crate) const MANIFEST: usize = 512 * 1024;
-const SLOTS: usize = 2048;
-
-pub(crate) struct Image {
-    pub(crate) manifest: Vec<u8>,
-    blobs: Vec<Arc<Vec<u8>>>,
-}
-pub(super) fn version(manifest: &[u8]) -> Result<u32> {
-    bounded(manifest.len(), MANIFEST)?;
-    serde_json::from_slice::<serde_json::Value>(manifest)
-        .ok()
-        .and_then(|v| v["schema"].as_u64())
-        .and_then(|n| n.try_into().ok())
-        .ok_or(Damaged)
-}
 type Result<T> = std::result::Result<T, VaultError>;
 fn require(valid: bool) -> Result<()> {
     if valid { Ok(()) } else { Err(Damaged) }
@@ -62,8 +32,32 @@ fn bounded(size: usize, limit: usize) -> Result<()> {
         Ok(())
     }
 }
-fn credential(value: &str) -> Result<()> {
-    if (1..=1024).contains(&value.len()) {
+pub(crate) const fn stored_limit(rows: usize, encrypted: bool) -> usize {
+    let bytes = crate::validation::DATABASE_BYTES;
+    // The visible JSON ID fits within one copy of the encoded document.
+    if encrypted {
+        7 * bytes / 3 + 72 * rows
+    } else {
+        bytes + rows
+    }
+}
+fn bucket(id: &str) -> u8 {
+    Sha256::digest(id.as_bytes())[0]
+}
+fn decode<const N: usize>(s: &str) -> Result<[u8; N]> {
+    require(
+        s.len() == 2 * N
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+    )?;
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| Damaged)?;
+    }
+    Ok(out)
+}
+fn credential(password: &str) -> Result<()> {
+    if (1..=1024).contains(&password.len()) {
         Ok(())
     } else {
         Err(Password)
@@ -71,92 +65,133 @@ fn credential(value: &str) -> Result<()> {
 }
 
 pub(crate) struct Keys {
-    pub(crate) vault: [u8; 16],
-    slot: Slot,
+    vault: String,
+    salt: String,
+    sealed_key: String,
     key: Secret,
+}
+fn key_aad(vault: &str) -> Vec<u8> {
+    serialization::encode(json!(["key", 1, vault, 1]))
+}
+fn manifest_aad(m: &Value) -> Vec<u8> {
+    serialization::encode(json!(["manifest", m]))
 }
 impl Keys {
     pub(crate) fn new(password: Zeroizing<String>) -> Result<Self> {
         credential(&password)?;
-        let mut vault = [0; 16];
-        fill(&mut vault)?;
-        let mut slot = (
-            crypto::random::<16>()?,
-            1,
-            crypto::random::<16>()?,
-            String::new(),
-            String::new(),
-        );
+        let vault = crypto::random::<16>()?;
+        let salt = crypto::random::<16>()?;
         let mut key = Secret::default();
-        fill(key.as_mut())?;
-        slot.3 = crypto::random::<24>()?;
-        let derived = crypto::derive(password, &slot.2)?;
-        slot.4 = crypto::seal(
-            &derived,
-            &slot.3,
-            key.as_ref(),
-            &wire::wrap_aad(&hex(vault), &slot),
-        )?;
-        Ok(Self { vault, slot, key })
-    }
-}
-
-pub(crate) fn open(
-    password: Zeroizing<String>,
-    schema: DbSchema,
-    limits: Limits,
-    parent: Option<&str>,
-    files: &Image,
-) -> Result<(Database, Keys)> {
-    limits.validate()?;
-    credential(&password)?;
-    let mut m = wire::inspect(files, limits.rows)?;
-    let key = crypto::unlock(password, &m.vault, &m.slots[0])?;
-    m.verify(&key, parent, files)?;
-    let mut load = Load::new(schema, limits, m.schema, &m.binding)?;
-    for ((name, _), data) in m.files.iter().zip(&files.blobs) {
-        load.collection(name)?;
-        let mut previous = String::new();
-        for raw in wire::lines(data) {
-            let (id, _, _, nonce, data): wire::Envelope =
-                serde_json::from_slice(raw).map_err(|_| Damaged)?;
-            let payload = crypto::decrypt(&key, &nonce, &data, &m.row_aad(name, &id))?;
-            load.row(name, &payload, Some(&id), &mut previous)?;
-        }
-    }
-    Ok((
-        load.finish()?,
-        Keys {
-            vault: framing::decode(&m.vault)?,
-            slot: m.slots[0].clone(),
+        crypto::fill(key.as_mut())?;
+        let derived = crypto::derive(password, &salt)?;
+        let sealed_key = seal(&derived, key.as_ref(), &key_aad(&vault))?;
+        Ok(Self {
+            vault,
+            salt,
+            sealed_key,
             key,
-        },
-    ))
+        })
+    }
+    fn row_aad(&self, schema: u32, name: &str, id: &str) -> Vec<u8> {
+        serialization::encode(json!(["row", 1, self.vault, 1, schema, name, id]))
+    }
+    fn sign(&self, m: &mut Value, parent: Option<&str>) -> Result<()> {
+        m["encryption"] = json!({
+            "parent": parent,
+            "salt": self.salt,
+            "sealed_key": self.sealed_key,
+            "suite": 1,
+            "vault": self.vault
+        });
+        m["encryption"]["tag"] = json!(seal(&self.key, &[], &manifest_aad(m))?);
+        Ok(())
+    }
+    fn unlock(m: &mut Value, password: Zeroizing<String>, parent: Option<&str>) -> Result<Self> {
+        let e = m["encryption"].as_object_mut().ok_or(Damaged)?;
+        supported(e.get("suite").ok_or(Damaged)?)?;
+        require(e.len() == 6 && e.contains_key("parent"))?;
+        let tag = e.remove("tag").ok_or(Damaged)?;
+        let tag = unpack(tag.as_str().ok_or(Damaged)?)?;
+        let text = |field: &str| {
+            e.get(field)
+                .and_then(Value::as_str)
+                .map(String::from)
+                .ok_or(Damaged)
+        };
+        let vault = text("vault")?;
+        decode::<16>(&vault)?;
+        let salt = text("salt")?;
+        decode::<16>(&salt)?;
+        let sealed_key = text("sealed_key")?;
+        let raw = unpack(&sealed_key)?;
+        require(raw.len() == 72 && tag.len() == 40)?;
+        credential(&password)?;
+        let derived = crypto::derive(password, &salt)?;
+        let data = decrypt(&derived, &raw, &key_aad(&vault)).map_err(|_| Password)?;
+        let mut key = Secret::default();
+        key.copy_from_slice(&data);
+        decrypt(&key, &tag, &manifest_aad(m))?;
+        require(m["encryption"]["parent"] == json!(parent))?;
+        Ok(Self {
+            vault,
+            salt,
+            sealed_key,
+            key,
+        })
+    }
+}
+fn supported(v: &Value) -> Result<()> {
+    if v.as_i64().ok_or(Damaged)? != 1 {
+        Err(Unsupported)
+    } else {
+        Ok(())
+    }
 }
 
-fn inventory(raw: &[u8]) -> Result<(Vec<String>, bool)> {
-    bounded(raw.len(), MANIFEST)?;
-    #[derive(serde::Deserialize)]
-    struct Format {
-        format: u64,
-    }
-    let format = serde_json::from_slice::<Format>(raw)
-        .map_err(|_| Damaged)?
-        .format;
-    if !matches!(format, 1 | 2) {
-        return Err(Unsupported);
-    }
-    if format == 2 {
-        let m = framing::manifest(raw)?;
-        Ok((m.files.into_iter().map(|(name, _)| name).collect(), true))
-    } else {
-        let m = plain::manifest(raw)?;
-        let names = m["files"]
-            .as_array()
-            .ok_or(Damaged)?
-            .iter()
-            .map(|f| f["collection"].as_str().map(str::to_owned).ok_or(Damaged))
-            .collect::<Result<_>>()?;
-        Ok((names, false))
+pub(crate) struct Layout {
+    pub version: u32,
+    pub keys: Option<Keys>,
+    binding: String,
+    pub collections: BTreeMap<String, [u8; 32]>,
+}
+impl Layout {
+    pub fn new(
+        raw: &[u8],
+        password: Option<Zeroizing<String>>,
+        parent: Option<&str>,
+    ) -> Result<Self> {
+        bounded(raw.len(), MANIFEST)?;
+        let bytes = raw.strip_suffix(b"\n").ok_or(Damaged)?;
+        let mut m = serialization::canonical(bytes, true).map_err(|e| {
+            if e == serialization::parse::Fault::Limit {
+                VaultError::Limits
+            } else {
+                Damaged
+            }
+        })?;
+        supported(&m["format"])?;
+        let encrypted = m.get("encryption").is_some();
+        if encrypted != password.is_some() {
+            return Err(AccessMismatch);
+        }
+        let keys = password
+            .map(|p| Keys::unlock(&mut m, p, parent))
+            .transpose()?;
+        require(m.as_object().ok_or(Damaged)?.len() == 4 + usize::from(encrypted))?;
+        let version = u32::try_from(m["schema"].as_u64().ok_or(Damaged)?).map_err(|_| Damaged)?;
+        require(version > 0)?;
+        let binding = m["fingerprint"].as_str().ok_or(Damaged)?.to_owned();
+        decode::<32>(&binding)?;
+        let mut collections = BTreeMap::new();
+        for (name, digest) in m["collections"].as_object().ok_or(Damaged)? {
+            crate::schema::check_collection(name).map_err(|_| Damaged)?;
+            collections.insert(name.clone(), decode(digest.as_str().ok_or(Damaged)?)?);
+        }
+        Ok(Self {
+            version,
+            keys,
+            binding,
+            collections,
+        })
     }
 }

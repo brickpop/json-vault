@@ -84,9 +84,17 @@ fn create_clone_and_save() {
 fn shared_objects_keep_source_permissions() {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("v");
-    drop(create(&source));
+    let v = create(&source);
+    v.db()
+        .apply(
+            v.db().view().revision(),
+            vec![Edit::put("empty", json!({"id":"1"}))],
+        )
+        .unwrap();
+    v.save().unwrap();
+    drop(v);
     // Save will reuse this object, exercising both the walk and the flush.
-    let output = git(&source, &["rev-parse", "HEAD:empty.jsonl"]);
+    let output = git(&source, &["rev-parse", "HEAD:empty/6b.jsonl"]);
     let id = std::str::from_utf8(&output).unwrap().trim();
     let object = format!("objects/{}/{}", &id[..2], &id[2..]);
     let original = source.join(&object);

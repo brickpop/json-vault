@@ -63,8 +63,8 @@ pub(crate) fn fingerprint(schema: &crate::DbSchema) -> String {
     ]))))
 }
 
-pub(crate) fn canonical(bytes: &[u8], shape: Option<&Shape>) -> Result<Value, parse::Fault> {
-    let mut value = parse::decode(bytes, false, shape)?;
+pub(crate) fn canonical(bytes: &[u8], manifest: bool) -> Result<Value, parse::Fault> {
+    let mut value = parse::decode(bytes, manifest)?;
     value.sort_all_objects();
     let encoded = serde_json::to_vec(&value).map_err(|_| parse::Fault::Syntax)?;
     let encoded = zeroize::Zeroizing::new(encoded);
