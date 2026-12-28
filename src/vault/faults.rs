@@ -304,13 +304,24 @@ fn abandoned_lock_survives_without_publication() {
     check(&open(&p), "next");
 }
 
+// Exercise a linked temporary directory, as on macOS.
+fn sync_test_path(parent: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(".", parent.join("alias")).unwrap();
+        parent.join("alias/v")
+    }
+    #[cfg(not(unix))]
+    parent.join("v")
+}
+
 #[test]
 fn abandoned_loose_object_must_be_flushed() {
     let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("v");
+    let p = sync_test_path(tmp.path());
     let v = create(&p);
     edit(&v, "next");
-    let (repo, head) = open_repo(&p).unwrap();
+    let (repo, head) = open_repo(&v.path).unwrap();
     let id = repo
         .write_blob(b"{\"id\":\"a\",\"v\":\"next\"}\n")
         .unwrap()
@@ -331,14 +342,14 @@ fn abandoned_loose_object_must_be_flushed() {
 #[test]
 fn untouched_part_needs_no_flush_after_reopen() {
     let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("v");
+    let p = sync_test_path(tmp.path());
     let v = create(&p);
     v.db.apply(v.db.view().revision(), vec![put("b", "keep")])
         .unwrap();
     let head = v.save().unwrap();
     drop(v);
     let v = open(&p);
-    let (repo, _) = open_repo(&p).unwrap();
+    let (repo, _) = open_repo(&v.path).unwrap();
     let mut tree = git::snapshot(&repo, head).unwrap();
     tree.list(&repo, 1, |_| true).unwrap();
     let loose = git::loose(&repo, tree.id("items/3e.jsonl").unwrap());
