@@ -119,9 +119,6 @@ impl Collection {
 }
 
 impl Query {
-    pub(super) fn pinned_to(&self, live: &Snapshot) -> bool {
-        Arc::ptr_eq(&self.snapshot, live)
-    }
     /// Compare one indexed text, date, decimal or reference field by exact UTF-8 bytes.
     ///
     /// ```

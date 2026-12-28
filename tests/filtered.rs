@@ -18,7 +18,6 @@ fn unchanged(db: &Database, before: &View) -> Result<(), Error> {
     let expected = [first, second];
     for view in [before, &db.view()] {
         assert!(view.revision() == before.revision());
-        assert!(view.dirty_keys() == before.dirty_keys());
         let books = view.collection("books")?;
         for (id, book) in ["b1", "b2"].into_iter().zip(&expected) {
             assert!(books.get(id)?.as_ref() == Some(book));

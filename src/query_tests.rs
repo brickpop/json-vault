@@ -189,7 +189,7 @@ fn deep_callback_output_is_disposed_on_both_error_paths() {
         assert!(result.is_err_and(|e| e == error.unwrap_or(Error::Document)));
         assert_eq!(calls, 2);
         assert_eq!(db.view().revision(), version);
-        assert!(db.view().dirty_keys().is_empty());
+        assert!(db.view().0.dirty.is_empty());
         assert!(live.get("0").unwrap().unwrap()["title"] == "");
     }
     let retry = live
@@ -220,7 +220,7 @@ fn caught_panic_preserves_snapshot_and_writer_access() {
     });
     assert!(result.is_err());
     assert_eq!(version, db.view().revision());
-    assert!(db.view().dirty_keys().is_empty());
+    assert!(db.view().0.dirty.is_empty());
     assert!(live.get("0").unwrap().unwrap()["genre"] == "match");
     assert_eq!(
         live.find()

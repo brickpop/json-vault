@@ -3,22 +3,9 @@ mod common;
 use common::{catalog, rows};
 use json_vault::{Collection, Database, DbSchema, Document, Edit, Error, Model, Type, View};
 use serde_json::json;
-use std::collections::BTreeSet;
 
 fn by_author(books: &Collection, id: &str) -> Result<Vec<Document>, Error> {
     books.find().where_eq("authorId", id).collect()
-}
-
-fn check_dirty(view: &View, expected: &[(&str, &str)]) {
-    let keys = view.dirty_keys();
-    let actual: BTreeSet<_> = keys
-        .iter()
-        .map(|(name, id)| (name.as_str(), id.as_str()))
-        .collect();
-    assert!(
-        keys.len() == expected.len() && actual == expected.iter().copied().collect(),
-        "unexpected dirty keys"
-    );
 }
 
 fn check_baseline(view: &View) -> Result<(), Error> {
@@ -31,7 +18,6 @@ fn check_baseline(view: &View) -> Result<(), Error> {
     assert!(books.get("b2")?.as_ref() == Some(&second));
     assert!(by_author(&books, "a1")? == [first, second]);
     assert!(by_author(&books, "a2")?.is_empty());
-    check_dirty(view, &[]);
     Ok(())
 }
 
@@ -77,10 +63,6 @@ fn move_both_books_and_delete_the_author_together() -> Result<(), Error> {
     assert!(live.get("b2")?.as_ref() == Some(&second));
     assert!(by_author(&live, "a1")?.is_empty());
     assert!(by_author(&live, "a2")? == [first, second]);
-    check_dirty(
-        &fresh,
-        &[("authors", "a1"), ("books", "b1"), ("books", "b2")],
-    );
 
     assert!(original.revision() == base);
     check_baseline(&original)?;
@@ -120,7 +102,6 @@ fn resizing_only_a_title_crosses_the_selection_limit_both_ways() -> Result<(), E
         vec![Edit::replace("books", "b9", longer.clone())],
     )?;
     assert!(grown.changed == 1 && grown.revision != base);
-    check_dirty(&db.view(), &[("books", "b9")]);
     let hits = exact.collect()?;
     assert!(hits.len() == 9 && hits.last() == Some(&last));
     drop(hits);
@@ -137,7 +118,6 @@ fn resizing_only_a_title_crosses_the_selection_limit_both_ways() -> Result<(), E
     assert!(matches!(oversized.collect(), Err(Error::LimitExceeded)));
     let hits = select().collect()?;
     assert!(hits.len() == 9 && hits.last() == Some(&last));
-    check_dirty(&db.view(), &[]);
     assert!(matches!(db.apply(base, vec![]), Err(Error::Stale)));
     Ok(())
 }
@@ -160,7 +140,6 @@ fn unindexed_incoming_links_are_checked_in_the_final_state() -> Result<(), Error
     let rejected = db.apply(before.revision(), vec![Edit::delete("nodes", "root")]);
     assert!(matches!(rejected, Err(Error::Reference)));
     assert!(db.view().revision() == before.revision());
-    check_dirty(&db.view(), &[]);
     let deleted = db.apply(
         before.revision(),
         vec![Edit::delete("nodes", "root"), Edit::delete("nodes", "leaf")],
@@ -170,7 +149,6 @@ fn unindexed_incoming_links_are_checked_in_the_final_state() -> Result<(), Error
         assert!(nodes.get(id)?.is_none());
         assert!(before.collection("nodes")?.get(id)?.is_some());
     }
-    check_dirty(&db.view(), &[("nodes", "root"), ("nodes", "leaf")]);
     Ok(())
 }
 
@@ -204,7 +182,6 @@ fn put_uses_the_declared_key_and_rejects_repeated_targets() -> Result<(), Error>
         ));
         assert!(db.view().revision() == inserted.revision);
         assert!(titles.get("one")?.as_ref() == Some(&first));
-        check_dirty(&db.view(), &[("titles", "one")]);
     }
     let updated = db.apply(inserted.revision, vec![put()])?;
     assert!(updated.changed == 1 && titles.get("one")?.as_ref() == Some(&second));
@@ -218,7 +195,6 @@ fn put_uses_the_declared_key_and_rejects_repeated_targets() -> Result<(), Error>
     assert!(titles.find().where_eq("title", "Wind").collect()? == [second]);
     let removed = db.apply(updated.revision, vec![delete()])?;
     assert!(removed.changed == 1 && titles.get("one")?.is_none());
-    check_dirty(&db.view(), &[]);
     Ok(())
 }
 
@@ -298,7 +274,6 @@ fn even_no_ops_require_the_current_database_revision() -> Result<(), Error> {
     let fresh = db.view();
     assert!(fresh.revision() == outcome.revision);
     assert!(fresh.collection("books")?.get("b1")? == Some(changed));
-    check_dirty(&fresh, &[("books", "b1")]);
     check_baseline(&other.view())?;
     Ok(())
 }
@@ -337,7 +312,6 @@ fn replacement_can_reference_an_author_added_later_in_the_batch() -> Result<(), 
         assert!(books.get("b1")?.as_ref() == Some(&first));
         assert!(by_author(&books, "a1")?.as_slice() == std::slice::from_ref(&second));
         assert!(by_author(&books, "a3")?.as_slice() == std::slice::from_ref(&first));
-        check_dirty(&current, &[("authors", "a3"), ("books", "b1")]);
         Ok(())
     };
     check_move()?;

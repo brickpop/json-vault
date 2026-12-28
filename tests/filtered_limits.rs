@@ -6,7 +6,7 @@ use selection::{item, padded_rows, selection_db};
 fn unchanged(db: &Database, before: &View, expected: &Document) -> Result<(), Error> {
     let id = expected["id"].as_str().unwrap();
     for view in [before, &db.view()] {
-        assert!(view.revision() == before.revision() && view.dirty_keys().is_empty());
+        assert!(view.revision() == before.revision());
         let items = view.collection("items")?;
         assert!(items.get(id)?.as_ref() == Some(expected));
         let hits = items.find().where_eq("code", id).collect()?;

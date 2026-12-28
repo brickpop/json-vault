@@ -1,45 +1,20 @@
 //! In-memory JSON documents, indexed reads and atomic edits.
-#[cfg(any(
-    test,
-    feature = "client-codec",
-    all(
-        feature = "local-git",
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
-    )
-))]
-mod bytes;
-#[cfg(feature = "client-codec")]
-mod client;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "private codec has no disk caller yet")
+)]
+mod codec;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
-mod journal;
-mod session;
-pub use session::*;
 mod limits;
-#[cfg(any(
-    test,
-    feature = "client-codec",
-    all(
-        feature = "local-git",
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
-    )
-))]
-mod plain;
 mod query;
 #[cfg(test)]
 mod query_tests;
-#[cfg(test)]
-mod replay;
 mod schema;
-#[cfg(any(
-    test,
-    feature = "client-codec",
-    all(
-        feature = "local-git",
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
-    )
-))]
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "used by the private codec"))]
 mod serialization;
 #[cfg(test)]
 mod tests;
@@ -90,16 +65,7 @@ struct Table {
 type Key = (String, String);
 #[derive(Clone)]
 struct State {
-    #[cfg(all(target_os = "linux", feature = "client-codec"))]
-    origin: Arc<()>,
-    #[cfg(any(
-        test,
-        feature = "client-codec",
-        all(
-            feature = "local-git",
-            any(target_os = "linux", target_os = "macos", target_os = "windows")
-        )
-    ))]
+    #[cfg(not(target_arch = "wasm32"))]
     version: u32,
     limits: Limits,
     tables: BTreeMap<String, Table>,
@@ -174,40 +140,13 @@ impl Database {
 }
 
 impl State {
-    #[cfg(any(
-        all(any(test, target_os = "linux"), feature = "client-codec"),
-        all(
-            feature = "local-git",
-            any(target_os = "linux", target_os = "macos", target_os = "windows")
-        )
-    ))]
-    fn schema(&self) -> DbSchema {
-        DbSchema {
-            _version: self.version,
-            models: self
-                .tables
-                .iter()
-                .map(|(name, t)| (name.clone(), (*t.model).clone()))
-                .collect(),
-        }
-    }
-
     fn start(schema: DbSchema, limits: Limits, count: usize) -> Result<Self, Error> {
         limits.validate()?;
         if count > limits.rows {
             return Err(Error::LimitExceeded);
         }
         let mut state = State {
-            #[cfg(all(target_os = "linux", feature = "client-codec"))]
-            origin: Arc::new(()),
-            #[cfg(any(
-                test,
-                feature = "client-codec",
-                all(
-                    feature = "local-git",
-                    any(target_os = "linux", target_os = "macos", target_os = "windows")
-                )
-            ))]
+            #[cfg(not(target_arch = "wasm32"))]
             version: schema._version,
             limits,
             tables: BTreeMap::new(),
@@ -295,9 +234,6 @@ impl View {
     pub fn revision(&self) -> Revision {
         self.0.revision.clone()
     }
-    pub fn dirty_keys(&self) -> Vec<(String, String)> {
-        self.0.dirty.iter().cloned().collect()
-    }
 }
 impl Source {
     fn snapshot(&self) -> Snapshot {
@@ -322,26 +258,3 @@ impl Collection {
         Ok(self.0.snapshot().tables[&self.1].owned(id))
     }
 }
-
-#[cfg(all(
-    feature = "local-git",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-mod persistence;
-#[cfg(all(
-    feature = "local-git",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-pub use persistence::local_git;
-
-#[cfg(all(
-    test,
-    target_os = "linux",
-    feature = "client-codec",
-    feature = "local-git"
-))]
-#[path = "persistence/store/mod.rs"]
-mod proof;
-
-#[cfg(all(target_os = "linux", feature = "client-codec"))]
-pub mod store;

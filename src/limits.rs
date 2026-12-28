@@ -1,6 +1,6 @@
 use crate::{Error, validation::MIB};
 
-/// Trusted per-database policy for synthetic trials.
+/// Trusted per-database policy.
 /// Each setter replaces the previous setting. Construction checks the final values.
 #[must_use = "Keep the returned Limits or chain the setters. Each setter returns a new policy."]
 #[derive(Clone, Copy)]

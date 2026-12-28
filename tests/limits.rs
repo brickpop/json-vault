@@ -71,7 +71,7 @@ fn held_queries_keep_their_snapshot_and_instance_policy() -> Result<(), Error> {
     assert!(books.get("b1")?.as_ref() == Some(&expected[0]));
     let refused = selected().update_many(|_| panic!("over-limit selection ran a callback"));
     assert!(matches!(refused, Err(Error::LimitExceeded)));
-    assert!(small.view().revision() == before.revision() && small.view().dirty_keys().is_empty());
+    assert!(small.view().revision() == before.revision());
 
     let deleted = small.apply(before.revision(), vec![Edit::delete("books", "b2")])?;
     assert!(deleted.changed == 1 && deleted.revision != before.revision());
@@ -86,7 +86,6 @@ fn held_queries_keep_their_snapshot_and_instance_policy() -> Result<(), Error> {
     ));
     assert!(selected().collect()? == expected[..1]);
     assert!(all.find().where_eq("genre", "Thriller").collect()? == expected);
-    assert!(ordinary.view().dirty_keys().is_empty());
     Ok(())
 }
 
@@ -102,7 +101,7 @@ fn row_capacity_applies_to_the_final_catalog_in_either_order() -> Result<(), Err
         let insert = || Edit::put("authors", kim.clone());
         let rejected = db.apply(before.revision(), vec![insert()]);
         assert!(matches!(rejected, Err(Error::LimitExceeded)));
-        assert!(db.view().revision() == before.revision() && db.view().dirty_keys().is_empty());
+        assert!(db.view().revision() == before.revision());
         assert!(authors.get("a3")?.is_none());
         assert!(authors.get("a2")?.as_ref() == Some(&dev));
 
@@ -122,7 +121,6 @@ fn row_capacity_applies_to_the_final_catalog_in_either_order() -> Result<(), Err
             ],
         )?;
         assert!(restored.changed == 2 && restored.revision != before.revision());
-        assert!(db.view().dirty_keys().is_empty());
         assert!(authors.get("a2")? == Some(dev) && authors.get("a3")?.is_none());
     }
     Ok(())
@@ -149,7 +147,7 @@ fn custom_bytes_follow_the_pinned_index_after_a_title_resize() -> Result<(), Err
     );
     let refused = select().update_many(|_| panic!("byte limit must precede callbacks"));
     assert!(matches!(refused, Err(Error::LimitExceeded)));
-    assert!(db.view().revision() == before.revision() && db.view().dirty_keys().is_empty());
+    assert!(db.view().revision() == before.revision());
 
     second["title"] = json!("Win");
     let edit = db.apply(
@@ -183,7 +181,7 @@ fn filtered_output_charges_unchanged_books_at_the_custom_ceiling() -> Result<(),
     });
     assert!(matches!(result, Err(Error::LimitExceeded)) && calls == 2);
     for view in [&before, &db.view()] {
-        assert!(view.revision() == before.revision() && view.dirty_keys().is_empty());
+        assert!(view.revision() == before.revision());
         let books = view.collection("books")?;
         for (i, id) in ["b1", "b2"].into_iter().enumerate() {
             assert!(books.get(id)?.as_ref() == Some(&expected[i]));
@@ -222,7 +220,7 @@ fn row_and_match_overrides_survive_either_setter_order() -> Result<(), Error> {
         assert!(matches!(hits, Err(Error::LimitExceeded)));
 
         let fresh = db.view();
-        assert!(fresh.revision() == base && fresh.dirty_keys().is_empty());
+        assert!(fresh.revision() == base);
         assert!(fresh.collection("authors")?.get("a3")?.is_none());
         for (collection, expected) in rows() {
             let id = expected["id"].as_str().ok_or(Error::Document)?;

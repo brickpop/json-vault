@@ -1,8 +1,3 @@
-mod replay_flow;
-mod snapshot_flow;
-#[cfg(all(target_os = "linux", feature = "local-git", feature = "client-codec"))]
-mod store_flow;
-
 use super::*;
 use serde_json::json;
 
@@ -123,94 +118,6 @@ fn date_and_decimal_indexes_use_exact_strings() {
             vec![row]
         );
     }
-}
-
-#[test]
-fn new_types_have_distinct_schema_bindings() {
-    let binding = |field| {
-        let db = Database::memory(schema(field).unwrap(), vec![]).unwrap();
-        crate::serialization::binding(&db.0.snapshot())
-    };
-    let names = [Type::Text, Type::Boolean, Type::Date, Type::Decimal].map(binding);
-    for (i, first) in names.iter().enumerate() {
-        for second in &names[i + 1..] {
-            assert_ne!(first, second);
-        }
-    }
-}
-
-fn scalar_catalog() -> DbSchema {
-    DbSchema::new(1)
-        .add_model(
-            Model::closed("items")
-                .primary_key("id", Type::Text)
-                .required("flag", Type::Boolean)
-                .required("date", Type::Date)
-                .required("amount", Type::Decimal),
-        )
-        .build()
-        .unwrap()
-}
-
-fn scalar_row() -> Document {
-    json!({"id":"a","flag":true,"date":"2024-02-29","amount":"-12.50"})
-}
-
-#[test]
-fn plain_reopen_scalars_and_reject_bad_date() {
-    use crate::{
-        bytes::MemoryStage,
-        plain::{self, SnapshotError},
-    };
-    use sha2::{Digest, Sha256};
-
-    let db = Database::memory(scalar_catalog(), vec![("items", scalar_row())]).unwrap();
-    let files = plain::write(&db.view(), MemoryStage::new()).unwrap();
-    let reopened = plain::open(scalar_catalog(), Limits::default(), &files).unwrap();
-    assert_eq!(
-        reopened.collection("items").unwrap().get("a").unwrap(),
-        Some(scalar_row())
-    );
-
-    let mut invalid = crate::bytes::MemoryFiles {
-        manifest: files.manifest.clone(),
-        blobs: files.blobs.clone(),
-    };
-    let row = std::str::from_utf8(&invalid.blobs[0])
-        .unwrap()
-        .replace("2024-02-29", "2023-02-29");
-    invalid.blobs[0] = row.into_bytes();
-    let mut manifest: Document = serde_json::from_slice(&invalid.manifest).unwrap();
-    manifest["files"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(&invalid.blobs[0])));
-    invalid.manifest = crate::serialization::encode(manifest);
-    assert!(matches!(
-        plain::open(scalar_catalog(), Limits::default(), &invalid),
-        Err(SnapshotError::Validation(Error::Document))
-    ));
-}
-
-#[cfg(feature = "client-codec")]
-#[test]
-fn encrypted_reopen_scalars() {
-    crate::client::trace::fixed(|| {
-        let db = Database::memory(scalar_catalog(), vec![("items", scalar_row())]).unwrap();
-        let keys = crate::client::Genesis::new("scalar-test".into()).unwrap();
-        let vault = keys.id();
-        let candidate = keys.encode(&db.view(), |_, _| true).unwrap();
-        let (reopened, _) = crate::client::open(
-            vault,
-            "scalar-test".into(),
-            scalar_catalog(),
-            Limits::default(),
-            crate::client::Parent::Genesis,
-            candidate.files(),
-        )
-        .unwrap();
-        assert_eq!(
-            reopened.collection("items").unwrap().get("a").unwrap(),
-            Some(scalar_row())
-        );
-    });
 }
 
 #[test]
@@ -379,4 +286,29 @@ fn rejects_wide_arrays_and_objects() {
             Err(Error::Document)
         ));
     }
+}
+
+#[test]
+fn dirty_keys_follow_changes_against_the_baseline() {
+    let row = |id, v| json!({"id":id,"v":v});
+    let db = Database::memory(
+        schema(Type::Text).unwrap(),
+        vec![("items", row("a", "old")), ("items", row("b", "old"))],
+    )
+    .unwrap();
+    let apply = |edit, ids: &[&str]| {
+        db.apply(db.view().revision(), vec![edit]).unwrap();
+        assert_eq!(
+            db.view().0.dirty,
+            ids.iter()
+                .map(|id| ("items".into(), id.to_string()))
+                .collect()
+        );
+    };
+    apply(Edit::put("items", row("c", "new")), &["c"]);
+    apply(Edit::replace("items", "a", row("a", "new")), &["a", "c"]);
+    apply(Edit::delete("items", "b"), &["a", "b", "c"]);
+    apply(Edit::replace("items", "a", row("a", "old")), &["b", "c"]);
+    apply(Edit::put("items", row("b", "old")), &["c"]);
+    apply(Edit::delete("items", "c"), &[]);
 }

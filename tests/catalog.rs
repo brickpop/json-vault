@@ -3,7 +3,6 @@ mod common;
 use common::{catalog, rows};
 use json_vault::{Database, Edit, Error};
 use serde_json::json;
-use std::collections::BTreeSet;
 
 #[test]
 fn catalog_flow() -> Result<(), Error> {
@@ -31,7 +30,6 @@ fn catalog_flow() -> Result<(), Error> {
     );
     assert!(matches!(incomplete, Err(Error::Reference)));
     assert!(db.view().revision() == original.revision());
-    assert!(db.view().dirty_keys().is_empty());
     assert!(live.find().where_eq("authorId", "a1").collect()? == loaded);
     assert!(db.collection("authors")?.get("a1")?.as_ref() == Some(&ada));
 
@@ -52,12 +50,6 @@ fn catalog_flow() -> Result<(), Error> {
     let check_move = || -> Result<(), Error> {
         for view in [&before, &db.view()] {
             assert!(view.revision() == moved.revision);
-            let keys = view.dirty_keys();
-            let dirty: BTreeSet<_> = keys
-                .iter()
-                .map(|(name, id)| (name.as_str(), id.as_str()))
-                .collect();
-            assert!(dirty == BTreeSet::from([("authors", "a1"), ("books", "b1"), ("books", "b2")]));
             let authors = view.collection("authors")?;
             assert!(authors.get("a1")?.is_none());
             assert!(authors.get("a2")?.as_ref() == Some(&dev));

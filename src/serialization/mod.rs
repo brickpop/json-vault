@@ -56,7 +56,6 @@ pub(crate) fn canonical(bytes: &[u8], shape: Option<&Shape>) -> Result<Value, pa
     let mut value = parse::decode(bytes, shape.is_none(), shape)?;
     value.sort_all_objects();
     let encoded = serde_json::to_vec(&value).map_err(|_| parse::Fault::Syntax)?;
-    #[cfg(feature = "client-codec")]
     let encoded = zeroize::Zeroizing::new(encoded);
     if encoded.as_slice() != bytes {
         return Err(parse::Fault::Syntax);
