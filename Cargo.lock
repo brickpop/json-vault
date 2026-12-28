@@ -571,31 +571,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "json-vault-protocol"
-version = "0.1.0"
-dependencies = [
- "json-vault-storage",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "json-vault-receiver"
-version = "0.1.0"
-dependencies = [
- "base64",
- "chacha20poly1305",
- "ctutils",
- "flate2",
- "json-vault",
- "json-vault-git-engine",
- "json-vault-protocol",
- "json-vault-storage",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "json-vault-snapshot"
 version = "0.1.0"
 dependencies = [
