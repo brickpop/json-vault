@@ -29,8 +29,8 @@ Each fill repeats one hex byte. Continue the same sequence into the child.
 | 0a | 24 | Changed book b1 nonce |
 | 0b | 24 | Child manifest nonce |
 
-Genesis has no parents. The child uses 32 bytes of 07 as independent
-parent evidence. Both use authors.jsonl for authors. The matching
+Genesis has no parents. The child uses 32 bytes of 07 as its parent
+commit ID. Both use authors.jsonl for authors. The matching
 genesis.jsonl or child.jsonl holds books. The compact UTF-8 inputs
 below exclude the line feed. Only the child replaces Draft with Tides.
 

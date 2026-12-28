@@ -1,21 +1,27 @@
 mod assemble;
 mod crypto;
+mod files;
 mod framing;
 pub(crate) mod plain;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod upgrade;
 mod wire;
 
-use crate::{CommitId, VaultError};
+use files::filename;
+pub(crate) use files::{HEADER, Layout, Parent, encode, take_manifest};
+
 use crate::{
-    Database, DbSchema, Limits, State, View,
+    Database, DbSchema, Limits, State, VaultError, View,
+    files::{Content, Files},
     serialization::{self, hex},
     validation::MIB,
 };
 use VaultError::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use upgrade::Load;
-pub(crate) fn stored_limit(rows: usize, encrypted: bool) -> usize {
+pub(crate) const fn stored_limit(rows: usize, encrypted: bool) -> usize {
     let bytes = crate::validation::DATABASE_BYTES;
     if encrypted {
         // Base64 ciphertext needs 4/3 of the document bytes. The exposed
@@ -35,10 +41,11 @@ const SLOTS: usize = 2048;
 
 pub(crate) struct Image {
     pub(crate) manifest: Vec<u8>,
-    pub(crate) blobs: Vec<std::sync::Arc<Vec<u8>>>,
+    blobs: Vec<Arc<Vec<u8>>>,
 }
-pub(super) fn version(image: &Image) -> Result<u32> {
-    serde_json::from_slice::<serde_json::Value>(&image.manifest)
+pub(super) fn version(manifest: &[u8]) -> Result<u32> {
+    bounded(manifest.len(), MANIFEST)?;
+    serde_json::from_slice::<serde_json::Value>(manifest)
         .ok()
         .and_then(|v| v["schema"].as_u64())
         .and_then(|n| n.try_into().ok())
@@ -94,21 +101,11 @@ impl Keys {
     }
 }
 
-/// For a child, supply the parent ID, its unedited view and the exact
-/// image from the same successful open. Unchanged rows reuse those bytes.
-pub(crate) fn write(
-    keys: &Keys,
-    view: &View,
-    previous: Option<(CommitId, &View, &Image)>,
-) -> Result<Image> {
-    assemble::encode(keys, &view.0, previous)
-}
-
 pub(crate) fn open(
     password: Zeroizing<String>,
     schema: DbSchema,
     limits: Limits,
-    parent: Option<CommitId>,
+    parent: Option<&str>,
     files: &Image,
 ) -> Result<(Database, Keys)> {
     limits.validate()?;
@@ -137,7 +134,7 @@ pub(crate) fn open(
     ))
 }
 
-pub(crate) fn inventory(raw: &[u8]) -> Result<(Vec<String>, bool)> {
+fn inventory(raw: &[u8]) -> Result<(Vec<String>, bool)> {
     bounded(raw.len(), MANIFEST)?;
     #[derive(serde::Deserialize)]
     struct Format {

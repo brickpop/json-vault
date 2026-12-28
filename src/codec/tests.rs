@@ -1,14 +1,17 @@
 use super::*;
 use crate::{Document, Edit, Error, Model, Type};
 use serde_json::json;
-const EVIDENCE: CommitId = CommitId(gix::ObjectId::Sha256([7; 32]));
+
+// The child fixture’s parent commit ID. The codec compares it as text.
+const PARENT_ID: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+const OTHER_PARENT_ID: &str = "0808080808080808080808080808080808080808080808080808080808080808";
 const AUTHORS: &[u8] = include_bytes!("tests/authors.jsonl");
 
 fn password() -> Zeroizing<String> {
     Zeroizing::new("codec-fixture-only".into())
 }
 
-fn catalog() -> DbSchema {
+pub(crate) fn catalog() -> DbSchema {
     let books = Model::closed("books")
         .primary_key("id", Type::Text)
         .required("title", Type::Text)
@@ -82,7 +85,7 @@ fn vector(child: bool) -> Image {
 fn golden() {
     for (child, title) in [(false, "Draft"), (true, "Tides")] {
         let image = vector(child);
-        let parent = child.then_some(EVIDENCE);
+        let parent = child.then_some(PARENT_ID);
         let (db, _) = open(password(), catalog(), Limits::default(), parent, &image).unwrap();
         check(&db, &[book("b1", title), book("b2", "Waves")]);
     }
@@ -97,7 +100,7 @@ fn round_trip() {
     edit(&db, "b1", "Tides");
     let pinned = db.view();
     edit(&db, "b2", "Later");
-    let child = write(&keys, &pinned, Some((EVIDENCE, &saved, &first))).unwrap();
+    let child = write(&keys, &pinned, Some((PARENT_ID, &saved, &first))).unwrap();
     let lines = |image: &Image| {
         wire::lines(&image.blobs[1])
             .map(Vec::from)
@@ -114,7 +117,7 @@ fn round_trip() {
         password(),
         catalog(),
         Limits::default(),
-        Some(EVIDENCE),
+        Some(PARENT_ID),
         &child,
     )
     .unwrap();
@@ -133,7 +136,7 @@ fn round_trip() {
     let empty = write(
         &keys,
         &fresh.view(),
-        Some((CommitId(gix::ObjectId::Sha256([8; 32])), &before, &child)),
+        Some((OTHER_PARENT_ID, &before, &child)),
     )
     .unwrap();
     assert_eq!(empty.blobs.len(), 2);
@@ -142,7 +145,7 @@ fn round_trip() {
         password(),
         catalog(),
         Limits::default(),
-        Some(CommitId(gix::ObjectId::Sha256([8; 32]))),
+        Some(OTHER_PARENT_ID),
         &empty,
     )
     .unwrap();
@@ -163,27 +166,31 @@ fn reject_invalid_input() {
         open(password, catalog(), Limits::default(), parent, image)
     };
     assert!(matches!(
-        load(Zeroizing::new("wrong".into()), Some(EVIDENCE), &image),
+        load(Zeroizing::new("wrong".into()), Some(PARENT_ID), &image),
         Err(Password)
     ));
     assert!(matches!(load(password(), None, &image), Err(Damaged)));
+    assert!(matches!(
+        load(password(), Some(""), &vector(false)),
+        Err(Damaged)
+    ));
+    assert!(matches!(
+        load(password(), Some(PARENT_ID), &vector(false)),
+        Err(Damaged)
+    ));
     for invalid in [String::new(), "a".repeat(1025)] {
         assert!(matches!(
-            load(Zeroizing::new(invalid), Some(EVIDENCE), &image),
+            load(Zeroizing::new(invalid), Some(PARENT_ID), &image),
             Err(Password)
         ));
     }
     assert!(matches!(
-        load(
-            password(),
-            Some(CommitId(gix::ObjectId::Sha256([8; 32]))),
-            &image
-        ),
+        load(password(), Some(OTHER_PARENT_ID), &image),
         Err(Damaged)
     ));
     image.blobs[1] = vector(false).blobs.remove(1);
     assert!(matches!(
-        load(password(), Some(EVIDENCE), &image),
+        load(password(), Some(PARENT_ID), &image),
         Err(Damaged)
     ));
 }
@@ -282,7 +289,7 @@ fn open_child(image: &Image) -> Result<(Database, Keys)> {
         password(),
         catalog(),
         Limits::default(),
-        Some(EVIDENCE),
+        Some(PARENT_ID),
         image,
     )
 }
@@ -310,7 +317,7 @@ fn reject_misplaced_or_repeated_rows_under_a_valid_manifest() {
         image.manifest = wire::line(&m);
         wire::inspect(&image, 4)
             .unwrap()
-            .verify(&keys.key, Some(EVIDENCE), &image)
+            .verify(&keys.key, Some(PARENT_ID), &image)
             .unwrap();
         assert!(matches!(open_child(&image), Err(Damaged)));
     };
@@ -333,36 +340,20 @@ fn reject_misplaced_or_repeated_rows_under_a_valid_manifest() {
     reject(repeated);
 }
 
-#[test]
-fn upgrade_waits_for_the_last_row() {
-    use crate::{ObjectFormat, Options, Vault, git};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    let calls = Arc::new(AtomicUsize::new(0));
-    let schema = || {
-        let calls = calls.clone();
-        DbSchema::from(&catalog())
-            .version(2)
-            .change_rows("authors", move |_| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            })
-            .build()
+pub(crate) fn damaged_images(mut check: impl FnMut(Files, crate::Options, VaultError)) {
+    use crate::Options;
+    let mut reject = |image: &Image, options, expected| {
+        let mut files = Files::new();
+        files.insert(HEADER.into(), Content::Bytes(image.manifest.clone()));
+        for (name, data) in Layout::new(image.manifest.clone(), 3)
             .unwrap()
-    };
-    // Publish each damaged image as a real Git tree with valid object IDs.
-    let reject = |image: &Image, options: Options, expected| {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = git::init(dir.path(), ObjectFormat::Sha256).unwrap();
-        let head = git::publish(&repo, None, image, &options.author, &git::Reused::new()).unwrap();
-        drop(repo);
-        assert_eq!(
-            Vault::open(dir.path(), schema(), options).err(),
-            Some(expected)
-        );
-        assert_eq!(git::open(dir.path()).unwrap().1, head);
+            .names
+            .into_iter()
+            .zip(&image.blobs)
+        {
+            files.insert(name, Content::Bytes(data.as_ref().clone()));
+        }
+        check(files, options, expected);
     };
     let mut image = vector(false);
     let (_, keys) = open(password(), catalog(), Limits::default(), None, &image).unwrap();
@@ -394,7 +385,6 @@ fn upgrade_waits_for_the_last_row() {
     manifest["files"][1]["sha256"] = json!(wire::digest(data));
     plain.manifest = serialization::encode(manifest);
     reject(&plain, Options::plain(), Schema(Error::Document));
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 #[test]
 fn future_format() {
@@ -402,4 +392,96 @@ fn future_format() {
         inventory(br#"{"format":3,"future":true}"#),
         Err(Unsupported)
     ));
+}
+
+#[test]
+fn reuse_compares_with_the_supplied_parent() {
+    let local = source();
+    assert!(local.view().0.dirty.is_empty());
+    let image = vector(true);
+    let (parent, keys) = open_child(&image).unwrap();
+    let files = encode(
+        Some(&keys),
+        &local.view(),
+        Some(Parent {
+            id: OTHER_PARENT_ID,
+            view: &parent.view(),
+            manifest: &image.manifest,
+        }),
+        |name, limit| {
+            assert_eq!(name, "books.jsonl");
+            assert!(image.blobs[1].len() <= limit);
+            Ok(image.blobs[1].as_ref().clone())
+        },
+    )
+    .unwrap();
+    assert!(matches!(files["authors.jsonl"], Content::Unchanged));
+    let Content::Bytes(books) = &files["books.jsonl"] else {
+        panic!("different parent row reused")
+    };
+    let old: Vec<_> = wire::lines(&image.blobs[1]).collect();
+    let new: Vec<_> = wire::lines(books).collect();
+    assert_ne!(old[0], new[0]);
+    assert_eq!(old[1], new[1]);
+    let saved = materialize(files, Some(&image)).unwrap();
+    let (fresh, _) = open(
+        password(),
+        catalog(),
+        Limits::default(),
+        Some(OTHER_PARENT_ID),
+        &saved,
+    )
+    .unwrap();
+    check(&fresh, &[book("b1", "Draft"), book("b2", "Waves")]);
+}
+
+#[test]
+fn refuse_unlisted_file() {
+    let image = vector(false);
+    let layout = Layout::new(image.manifest.clone(), 3).unwrap();
+    let mut files = layout
+        .names
+        .iter()
+        .cloned()
+        .zip(image.blobs.iter().map(|b| b.as_ref().clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    files.insert("extra".into(), vec![]);
+    assert!(matches!(layout.image(files), Err(Damaged)));
+}
+
+pub(super) fn materialize(mut files: Files, previous: Option<&Image>) -> Result<Image> {
+    let Some(Content::Bytes(manifest)) = files.remove(HEADER) else {
+        return Err(Damaged);
+    };
+    let layout = Layout::new(manifest, 100_000)?;
+    let mut blobs = Vec::new();
+    for (i, name) in layout.names.iter().enumerate() {
+        blobs.push(match files.remove(name).ok_or(Damaged)? {
+            Content::Bytes(bytes) => bytes.into(),
+            Content::Unchanged => previous.unwrap().blobs[i].clone(),
+        });
+    }
+    require(files.is_empty())?;
+    Ok(Image {
+        manifest: layout.manifest,
+        blobs,
+    })
+}
+
+fn write(keys: &Keys, view: &View, previous: Option<(&str, &View, &Image)>) -> Result<Image> {
+    let parent = previous.map(|(id, view, image)| Parent {
+        id,
+        view,
+        manifest: &image.manifest,
+    });
+    let files = encode(Some(keys), view, parent, |name, _| {
+        let image = previous.unwrap().2;
+        let i = Layout::new(image.manifest.clone(), 100_000)?
+            .names
+            .iter()
+            .position(|n| n == name)
+            .unwrap();
+        Ok(image.blobs[i].as_ref().clone())
+    })?;
+    materialize(files, previous.map(|p| p.2))
 }

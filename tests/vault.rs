@@ -359,11 +359,12 @@ fn encrypted_tree_matches_manifest_and_parent() {
             email: "test@localhost".into(),
             time: gix::date::Time::now_utc(),
         };
-        for case in 0..5 {
+        for case in 0..6 {
             let mut files = original.clone();
-            let mut parent = lookup(first).id;
+            let mut parent = Some(lookup(first).id);
             match case {
-                0 => parent = lookup(genesis).id,
+                0 => parent = Some(lookup(genesis).id),
+                5 => parent = None,
                 1 => {
                     files.entries.remove(0);
                 }
@@ -382,7 +383,7 @@ fn encrypted_tree_matches_manifest_and_parent() {
             let commit = repo
                 .write_object(gix::objs::Commit {
                     tree: id.detach(),
-                    parents: [parent].into_iter().collect(),
+                    parents: parent.into_iter().collect(),
                     author: author.clone(),
                     committer: author.clone(),
                     message: "Save\n".into(),

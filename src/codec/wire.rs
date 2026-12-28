@@ -47,14 +47,14 @@ impl Manifest {
     pub(super) fn verify(
         &mut self,
         key: &Secret,
-        parent: Option<CommitId>,
+        parent: Option<&str>,
         files: &Image,
     ) -> Result<()> {
         let tag = self.tag.take().ok_or(Damaged)?;
         require(crypto::decrypt(key, &self.nonce, &tag, &self.tag_aad())?.is_empty())?;
         self.tag = Some(tag);
         require(
-            self.parents.iter().eq(parent.map(|p| p.to_string()).iter())
+            self.parents.iter().map(String::as_str).eq(parent)
                 && self.files.len() == files.blobs.len(),
         )?;
         for ((_, hash), file) in self.files.iter().zip(&files.blobs) {

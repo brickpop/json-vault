@@ -1,30 +1,44 @@
 //! Bare repositories only. All references and objects are handled by gix.
 use crate::{
-    Author, CommitId, ObjectFormat, VaultError,
-    codec::{self, Image},
+    Author, ObjectFormat, VaultError,
+    files::{Content, Files},
 };
 use VaultError::*;
 use gix::{
-    ObjectId, Repository,
+    ObjectId,
     objs::{
-        CommitRef, Kind, Tree, TreeRef,
+        CommitRef, Kind, Tree, TreeRefIter,
         tree::{Entry, EntryKind},
     },
     refs::transaction::{PreviousValue, RefEdit},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     fs::{self, File},
     io,
     path::Path,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod permissions;
+pub(crate) use gix::Repository;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommitId(pub(crate) ObjectId);
+impl fmt::Display for CommitId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 type Result<T> = std::result::Result<T, VaultError>;
 const MAIN: &str = "refs/heads/main";
 const LOCK: &str = "refs/heads/main.lock";
 const META: usize = 64 * 1024;
-fn options() -> gix::open::Options {
+const TREE: usize = 512 * 1024;
+const MAX_ENTRIES: usize = 2049;
+const MAX_NAME: usize = 70;
+fn options(max: usize) -> gix::open::Options {
     gix::open::Options::isolated()
         .open_path_as_is(true)
         .strict_config(true)
@@ -33,10 +47,7 @@ fn options() -> gix::open::Options {
             "core.logAllRefUpdates=false",
             "core.bare=true",
             "init.defaultBranch=main",
-            &format!(
-                "gitoxide.objects.allocLimit={}",
-                codec::stored_limit(1_000_000, true)
-            ),
+            &format!("gitoxide.objects.allocLimit={}", max),
         ])
 }
 fn check(path: &Path) -> Result<Option<fs::Metadata>> {
@@ -136,7 +147,7 @@ pub fn lock(path: &Path) -> Result<File> {
     permissions::restrict(&lock)?;
     Ok(lock)
 }
-pub fn init(path: &Path, format: ObjectFormat) -> Result<Repository> {
+pub fn init(path: &Path, format: ObjectFormat, max: usize) -> Result<Repository> {
     let hash = match format {
         ObjectFormat::Sha1 => gix::hash::Kind::Sha1,
         ObjectFormat::Sha256 => gix::hash::Kind::Sha256,
@@ -148,7 +159,7 @@ pub fn init(path: &Path, format: ObjectFormat) -> Result<Repository> {
             object_hash: Some(hash),
             ..Default::default()
         },
-        options(),
+        options(max),
     )
     .map_err(io_error)?
     .to_thread_local();
@@ -160,9 +171,9 @@ fn io_error(e: gix::Error) -> VaultError {
         .map(io::Error::kind)
         .unwrap_or(io::ErrorKind::Other))
 }
-pub fn open(path: &Path) -> Result<(Repository, CommitId)> {
+pub fn open(path: &Path, max: usize) -> Result<(Repository, CommitId)> {
     inspect(path)?;
-    let repo = options().open(path).map_err(|_| Unsupported)?;
+    let repo = options(max).open(path).map_err(|_| Unsupported)?;
     let head = repo
         .find_reference(MAIN)
         .map_err(|_| Damaged)?
@@ -171,7 +182,7 @@ pub fn open(path: &Path) -> Result<(Repository, CommitId)> {
         .detach();
     Ok((repo, CommitId(head)))
 }
-fn loose(repo: &Repository, id: ObjectId) -> std::path::PathBuf {
+pub(crate) fn loose(repo: &Repository, id: ObjectId) -> std::path::PathBuf {
     let hex = id.to_string();
     repo.git_dir()
         .join("objects")
@@ -179,7 +190,7 @@ fn loose(repo: &Repository, id: ObjectId) -> std::path::PathBuf {
         .join(&hex[2..])
 }
 #[cfg(test)]
-thread_local! {static READS:std::cell::RefCell<Vec<ObjectId>>=const{std::cell::RefCell::new(Vec::new())};}
+thread_local! {pub(crate) static READS:std::cell::RefCell<Vec<ObjectId>>=const{std::cell::RefCell::new(Vec::new())};}
 fn read(repo: &Repository, id: ObjectId, kind: Kind, max: usize) -> Result<Vec<u8>> {
     #[cfg(test)]
     READS.with_borrow_mut(|r| r.push(id));
@@ -201,8 +212,9 @@ fn read(repo: &Repository, id: ObjectId, kind: Kind, max: usize) -> Result<Vec<u
 }
 
 pub struct SnapshotTree {
+    head: CommitId,
     entries: BTreeMap<String, ObjectId>,
-    parent: Option<CommitId>,
+    pub parent: Option<CommitId>,
 }
 pub fn snapshot(repo: &Repository, head: CommitId) -> Result<SnapshotTree> {
     let data = read(repo, head.0, Kind::Commit, META)?;
@@ -210,15 +222,40 @@ pub fn snapshot(repo: &Repository, head: CommitId) -> Result<SnapshotTree> {
     if commit.parents.len() > 1 {
         return Err(Unsupported);
     }
-    let tree = read(repo, commit.tree(), Kind::Tree, codec::MANIFEST)?;
-    let tree = TreeRef::from_bytes(&tree, head.0.kind()).map_err(|_| Damaged)?;
+    let tree = read(repo, commit.tree(), Kind::Tree, TREE)?;
+    Ok(SnapshotTree {
+        head,
+        entries: parse_tree(repo, &tree, head.0.kind())?,
+        parent: commit.parents().next().map(CommitId),
+    })
+}
+
+fn flat_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || name.eq_ignore_ascii_case(".git")
+        || name.contains(['/', '\\', '\0'])
+    {
+        return Err(Damaged);
+    }
+    Ok(())
+}
+
+fn parse_tree(
+    repo: &Repository,
+    bytes: &[u8],
+    hash: gix::hash::Kind,
+) -> Result<BTreeMap<String, ObjectId>> {
+    let tree = TreeRefIter::from_bytes(bytes, hash);
     let mut entries = BTreeMap::new();
-    for entry in tree.entries {
+    for entry in tree {
+        let entry = entry.map_err(|_| Damaged)?;
+        if entries.len() == MAX_ENTRIES || entry.filename.len() > MAX_NAME {
+            return Err(Limits);
+        }
         let name = std::str::from_utf8(entry.filename).map_err(|_| Damaged)?;
+        flat_name(name)?;
         let id = entry.oid.to_owned();
-        let file = loose(repo, id);
-        check(file.parent().unwrap())?;
-        check(&file)?;
         if entry.mode != EntryKind::Blob.into()
             || entries
                 .last_key_value()
@@ -228,79 +265,47 @@ pub fn snapshot(repo: &Repository, head: CommitId) -> Result<SnapshotTree> {
             return Err(Damaged);
         }
     }
-    Ok(SnapshotTree {
-        entries,
-        parent: commit.parents().next().map(CommitId),
-    })
-}
-pub type Reused = BTreeMap<String, ObjectId>;
-impl SnapshotTree {
-    /// Select old encrypted lines only for collections being edited. Unchanged
-    /// slots carry no payload. Their verified Git IDs go directly into the tree.
-    pub fn select(
-        &self,
-        repo: &Repository,
-        manifest: &[u8],
-        view: &crate::View,
-        upgrade: bool,
-    ) -> Result<(Image, Reused)> {
-        let mut reused = Reused::new();
-        let mut blobs = Vec::new();
-        if !upgrade {
-            let changed: BTreeSet<_> = view.0.dirty.iter().map(|k| &k.0).collect();
-            let (names, encrypted) = codec::inventory(manifest)?;
-            let mut left = codec::stored_limit(view.0.limits.rows, encrypted);
-            for name in names {
-                let id = *self.entries.get(&format!("{name}.jsonl")).ok_or(Damaged)?;
-                let bytes = if !changed.contains(&name) {
-                    reused.insert(name, id);
-                    Vec::new()
-                } else if encrypted {
-                    let data = read(repo, id, Kind::Blob, left)?;
-                    left -= data.len();
-                    data
-                } else {
-                    Vec::new()
-                };
-                blobs.push(bytes.into());
-            }
-        }
-        Ok((
-            Image {
-                manifest: manifest.to_vec(),
-                blobs,
-            },
-            reused,
-        ))
+    // Refuse oversized trees before doing filesystem work for their entries.
+    for &id in entries.values() {
+        let file = loose(repo, id);
+        check(file.parent().unwrap())?;
+        check(&file)?;
     }
+    Ok(entries)
 }
 
-pub fn load(repo: &Repository, head: CommitId, rows: usize) -> Result<(Image, Option<CommitId>)> {
-    let SnapshotTree {
-        mut entries,
-        parent,
-    } = snapshot(repo, head)?;
-    let manifest = read(
-        repo,
-        entries.remove("manifest").ok_or(Damaged)?,
-        Kind::Blob,
-        codec::MANIFEST,
-    )?;
-    let (names, encrypted) = codec::inventory(&manifest)?;
-    if names.len() != entries.len() {
-        return Err(Damaged);
+impl SnapshotTree {
+    pub fn id(&self, name: &str) -> Result<ObjectId> {
+        self.entries.get(name).copied().ok_or(Damaged)
     }
-    let mut left = codec::stored_limit(rows, encrypted);
-    let mut blobs = Vec::new();
-    for name in names {
-        let id = entries
-            .remove(format!("{name}.jsonl").as_str())
-            .ok_or(Damaged)?;
-        let data = read(repo, id, Kind::Blob, left)?;
-        left -= data.len();
-        blobs.push(data.into());
+
+    pub fn file(&self, repo: &Repository, name: &str, max: usize) -> Result<Vec<u8>> {
+        read(repo, self.id(name)?, Kind::Blob, max)
     }
-    Ok((Image { manifest, blobs }, parent))
+
+    /// Check the entire name set before loading any of the remaining files.
+    pub fn files(
+        &self,
+        repo: &Repository,
+        first: &str,
+        names: &[String],
+        mut left: usize,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut expected: BTreeSet<_> = self.entries.keys().map(String::as_str).collect();
+        if !expected.remove(first)
+            || names.len() != expected.len()
+            || names.iter().any(|name| !expected.remove(name.as_str()))
+        {
+            return Err(Damaged);
+        }
+        let mut files = BTreeMap::new();
+        for name in names {
+            let data = self.file(repo, name, left)?;
+            left -= data.len();
+            files.insert(name.clone(), data);
+        }
+        Ok(files)
+    }
 }
 
 pub fn directory(path: &Path) -> Result<()> {
@@ -433,10 +438,9 @@ impl Publication<'_> {
 }
 pub fn publish(
     repo: &Repository,
-    prior: Option<CommitId>,
-    files: &Image,
+    prior: Option<&SnapshotTree>,
+    files: &Files,
     author: &Author,
-    reused: &Reused,
 ) -> Result<CommitId> {
     let mut publication = Publication {
         repo,
@@ -444,22 +448,17 @@ pub fn publish(
         flushed: BTreeSet::new(),
     };
     let mut entries = vec![];
-    let (names, _) = codec::inventory(&files.manifest)?;
-    for (name, data) in names.iter().zip(&files.blobs) {
+    for (name, data) in files {
+        flat_name(name)?;
         entries.push(Entry {
             mode: EntryKind::Blob.into(),
-            filename: format!("{name}.jsonl").into(),
-            oid: match reused.get(name) {
-                Some(id) => publication.flush(*id)?,
-                None => publication.store(Kind::Blob, data)?,
+            filename: name.as_str().into(),
+            oid: match data {
+                Content::Unchanged => publication.flush(prior.ok_or(Damaged)?.id(name)?)?,
+                Content::Bytes(bytes) => publication.store(Kind::Blob, bytes)?,
             },
         });
     }
-    entries.push(Entry {
-        mode: EntryKind::Blob.into(),
-        filename: "manifest".into(),
-        oid: publication.store(Kind::Blob, &files.manifest)?,
-    });
     entries.sort();
     #[cfg(test)]
     crate::vault::faults::hit("objects")?;
@@ -477,7 +476,7 @@ pub fn publish(
     };
     let commit = publication.object(gix::objs::Commit {
         tree,
-        parents: prior.into_iter().map(|id| id.0).collect(),
+        parents: prior.into_iter().map(|tree| tree.head.0).collect(),
         author: signature.clone(),
         committer: signature,
         encoding: None,
@@ -489,32 +488,25 @@ pub fn publish(
     // Finish all object and directory flushes before reading the graph back.
     // Includes objects that gix skipped because their IDs already existed.
     let verified = snapshot(repo, CommitId(commit))?;
-    if read(
-        repo,
-        *verified.entries.get("manifest").ok_or(Damaged)?,
-        Kind::Blob,
-        files.manifest.len(),
-    )? != files.manifest
-    {
+    if verified.parent != prior.map(|tree| tree.head) || verified.entries.len() != files.len() {
         return Err(Damaged);
     }
-    for (name, data) in names.iter().zip(&files.blobs) {
-        let id = *verified
-            .entries
-            .get(&format!("{name}.jsonl"))
-            .ok_or(Damaged)?;
-        if let Some(expected) = reused.get(name) {
-            if id != *expected {
-                return Err(Damaged);
+    for (name, data) in files {
+        match data {
+            Content::Unchanged => {
+                if verified.id(name)? != prior.ok_or(Damaged)?.id(name)? {
+                    return Err(Damaged);
+                }
             }
-            continue;
-        }
-        if read(repo, id, Kind::Blob, data.len())?.as_slice() != data.as_slice() {
-            return Err(Damaged);
+            Content::Bytes(bytes) => {
+                if verified.file(repo, name, bytes.len())? != *bytes {
+                    return Err(Damaged);
+                }
+            }
         }
     }
     let expected = match prior {
-        Some(head) => PreviousValue::MustExistAndMatch(head.0.into()),
+        Some(tree) => PreviousValue::MustExistAndMatch(tree.head.0.into()),
         None => PreviousValue::MustNotExist,
     };
     let edit = RefEdit::update(MAIN.try_into().unwrap(), commit, expected, "Save");
@@ -532,7 +524,7 @@ pub fn publish(
                 .find_reference(MAIN)
                 .ok()
                 .and_then(|r| r.try_id().map(|id| CommitId(id.detach())))
-                != prior
+                != prior.map(|tree| tree.head)
             {
                 Conflict
             } else {

@@ -82,25 +82,20 @@ fn changed_file(
 pub(super) fn encode(
     keys: &Keys,
     state: &State,
-    previous: Option<(CommitId, &View, &Image)>,
-) -> Result<Image> {
+    parent: Option<&str>,
+    base: Option<&Parent<'_>>,
+    changed: Option<&BTreeSet<&String>>,
+    mut read: impl FnMut(&str, usize) -> Result<Vec<u8>>,
+) -> Result<Files> {
     let binding = serialization::binding(state);
-    let parent = previous.map(|(id, _, _)| id.to_string());
-    let previous = previous.filter(|(_, _, image)| version(image) == Ok(state.version));
-    if let Some((_, base, files)) = previous
-        && (serialization::binding(&base.0) != binding || files.blobs.len() != state.tables.len())
-    {
-        return Err(Damaged);
-    }
-    let changed: std::collections::BTreeSet<_> = state.dirty.iter().map(|k| &k.0).collect();
-    let sizes = preflight(state, previous.map(|_| &changed))?;
+    let sizes = preflight(state, changed)?;
     let mut manifest = Manifest {
         format: 2,
         vault: hex(keys.vault),
         schema: state.version,
         binding,
         suite: 1,
-        parents: parent.into_iter().collect(),
+        parents: parent.into_iter().map(str::to_owned).collect(),
         slots: [keys.slot.clone()],
         files: state
             .tables
@@ -111,36 +106,38 @@ pub(super) fn encode(
         tag: Some("0".repeat(22)),
     };
     bounded(line(&manifest).len(), MANIFEST)?;
-    let old_manifest = previous
-        .map(|(_, _, image)| framing::manifest(&image.manifest))
-        .transpose()?;
-
-    let mut blobs = Vec::with_capacity(sizes.len());
+    let old_manifest = base.map(|p| framing::manifest(p.manifest)).transpose()?;
+    if let Some(old) = &old_manifest {
+        require(old.files.iter().map(|f| &f.0).eq(state.tables.keys()))?;
+    }
+    let mut left = stored_limit(state.limits.rows, true);
+    let mut files = Files::new();
     for (i, (name, table)) in state.tables.iter().enumerate() {
-        if let (Some((_, _, image)), Some(old)) = (previous, &old_manifest)
-            && !changed.contains(name)
-        {
-            manifest.files[i].1.clone_from(&old.files[i].1);
-            blobs.push(image.blobs[i].clone());
-            continue;
-        }
-        let old = if let (Some((_, view, files)), Some(old)) = (previous, &old_manifest) {
-            let data = files.blobs[i].as_slice();
-            // The manifest was authenticated at open. Check the reread bytes
-            // against it before any old line enters the new signed image.
-            require(old.files[i].0 == *name && digest(data) == old.files[i].1)?;
-            Some((&view.0.tables[name], data))
+        let path = filename(name);
+        let data;
+        let previous = if let (Some(p), Some(old)) = (base, &old_manifest) {
+            if changed.is_some_and(|set| !set.contains(name)) {
+                manifest.files[i].1.clone_from(&old.files[i].1);
+                files.insert(path, Content::Unchanged);
+                continue;
+            }
+            data = read(&path, left)?;
+            left = left.checked_sub(data.len()).ok_or(VaultError::Limits)?;
+            // Authenticate the reread bytes before reusing any sealed row.
+            require(digest(&data) == old.files[i].1)?;
+            Some((&p.view.0.tables[name], data.as_slice()))
         } else {
             None
         };
-        let file = changed_file(&manifest, &keys.key, name, table, old, sizes[i])?;
+        let file = changed_file(&manifest, &keys.key, name, table, previous, sizes[i])?;
         manifest.files[i].1 = digest(&file);
-        blobs.push(file.into());
+        files.insert(path, Content::Bytes(file));
     }
     manifest.sign(&keys.key)?;
     let manifest = line(&manifest);
     bounded(manifest.len(), MANIFEST)?;
-    Ok(Image { manifest, blobs })
+    files.insert(HEADER.into(), Content::Bytes(manifest));
+    Ok(files)
 }
 
 #[cfg(test)]

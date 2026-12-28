@@ -335,7 +335,7 @@ fn reused_flush_failure() {
     assert!(loose.is_file());
     FAIL_SYNC.set(Some(loose.clone()));
     assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
-    assert_eq!(git::open(&p).unwrap().1, h);
+    assert_eq!(open_repo(&p).unwrap().1, h);
     assert_eq!(v.changes().len(), 1);
     assert!(FAIL_SYNC.take().is_none());
     check(&v, "next");
@@ -354,7 +354,7 @@ fn reused_flush_failure() {
     for point in ["pack", "index", "pack-dir"] {
         at(point, || Err(Io(io::ErrorKind::StorageFull)));
         assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
-        assert_eq!(git::open(&p).unwrap().1, h);
+        assert_eq!(open_repo(&p).unwrap().1, h);
         assert_eq!(v.changes().len(), 1);
     }
     v.save().unwrap();

@@ -10,18 +10,21 @@ use wire::digest;
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn encode_view(view: &View, previous: Option<&Image>) -> Result<Image> {
+pub(super) fn encode_view(
+    view: &View,
+    previous: Option<&[u8]>,
+    changed: Option<&BTreeSet<&String>>,
+) -> Result<Files> {
     let state = &view.0;
-    let prior = previous.map(|p| manifest(&p.manifest)).transpose()?;
-    let changed: std::collections::BTreeSet<_> = state.dirty.iter().map(|k| &k.0).collect();
+    let prior = previous.map(manifest).transpose()?;
     let mut files = vec![];
-    let mut blobs = vec![];
+    let mut output = Files::new();
     for (i, (name, table)) in state.tables.iter().enumerate() {
-        if let (Some(m), Some(p)) = (&prior, previous)
+        if let (Some(m), Some(changed)) = (&prior, changed)
             && !changed.contains(name)
         {
             files.push(m["files"][i].clone());
-            blobs.push(p.blobs[i].clone());
+            output.insert(filename(name), Content::Unchanged);
             continue;
         }
         let mut data = vec![];
@@ -30,17 +33,18 @@ pub(crate) fn encode_view(view: &View, previous: Option<&Image>) -> Result<Image
             data.push(b'\n');
         }
         files.push(json!({"bytes":data.len(),"collection":name,"rows":table.rows.len(),"sha256":digest(&data)}));
-        blobs.push(data.into());
+        output.insert(filename(name), Content::Bytes(data));
     }
     let manifest = encode(
         json!({"binding":binding(state),"files":files,"format":1,"mode":"plain","schema":state.version}),
     );
     bounded(manifest.len(), MANIFEST)?;
-    Ok(Image { manifest, blobs })
+    output.insert(HEADER.into(), Content::Bytes(manifest));
+    Ok(output)
 }
 #[cfg(test)]
 pub fn write(view: &View) -> Result<Image> {
-    encode_view(view, None)
+    super::tests::materialize(encode_view(view, None, None)?, None)
 }
 
 pub(super) fn manifest(data: &[u8]) -> Result<Value> {

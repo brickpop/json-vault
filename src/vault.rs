@@ -69,13 +69,6 @@ impl Options {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CommitId(pub(crate) gix::ObjectId);
-impl fmt::Display for CommitId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
 #[derive(Debug, PartialEq, Eq)]
 pub enum Change {
     Put {
@@ -99,6 +92,7 @@ impl From<Change> for Edit {
     }
 }
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum VaultError {
     /// Another writer saved first. Reopen and reapply your changes.
     Conflict,
@@ -213,7 +207,7 @@ impl Database {
 }
 
 use crate::{
-    DbSchema, Revision, View,
+    CommitId, DbSchema, Revision, View,
     codec::{self, Keys},
     git,
 };
@@ -226,7 +220,15 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 pub(crate) mod faults;
 #[cfg(test)]
+mod storage;
+#[cfg(test)]
 mod upgrades;
+
+const MAX_OBJECT: usize = codec::stored_limit(1_000_000, true);
+
+fn open_repo(path: &Path) -> Result<(git::Repository, CommitId), VaultError> {
+    git::open(path, MAX_OBJECT)
+}
 
 struct Saved {
     head: CommitId,
@@ -284,10 +286,7 @@ impl Vault {
         }
         let db = Database::memory_with_limits(schema, vec![], options.limits)?;
         let keys = pass.map(Keys::new).transpose()?;
-        let image = match &keys {
-            Some(k) => codec::write(k, &db.view(), None)?,
-            None => codec::plain::encode_view(&db.view(), None)?,
-        };
+        let files = codec::encode(keys.as_ref(), &db.view(), None, |_, _| Err(Damaged))?;
         let mut staging = tempfile::Builder::new();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -295,8 +294,8 @@ impl Vault {
             staging.permissions(std::fs::Permissions::from_mode(0o700));
         }
         let tmp = staging.prefix(".vault-").tempdir_in(parent)?;
-        let repo = git::init(tmp.path(), format)?;
-        let head = git::publish(&repo, None, &image, &options.author, &git::Reused::new())?;
+        let repo = git::init(tmp.path(), format, MAX_OBJECT)?;
+        let head = git::publish(&repo, None, &files, &options.author)?;
         drop(repo);
         git::flush_tree(tmp.path())?;
         #[cfg(test)]
@@ -314,7 +313,7 @@ impl Vault {
             keys,
             saved: RwLock::new(Saved {
                 head,
-                manifest: image.manifest,
+                manifest: codec::take_manifest(files),
                 upgrade: false,
             }),
             operation: Mutex::new(()),
@@ -328,12 +327,18 @@ impl Vault {
         options.author.validate()?;
         options.limits.validate()?;
         let path = destination(path)?;
-        let (repo, head) = git::open(&path)?;
-        let (image, parent) = git::load(&repo, head, options.limits.rows)?;
-        let upgrade = codec::version(&image)? < schema.version;
-        let (db, keys) = match (pass, codec::inventory(&image.manifest)?.1) {
+        let (repo, head) = open_repo(&path)?;
+        let tree = git::snapshot(&repo, head)?;
+        let manifest = tree.file(&repo, codec::HEADER, codec::MANIFEST)?;
+        let layout = codec::Layout::new(manifest, options.limits.rows)?;
+        let encrypted = layout.encrypted;
+        let files = tree.files(&repo, codec::HEADER, layout.names(), layout.limit)?;
+        let image = layout.image(files)?;
+        let parent = tree.parent.map(|p| p.to_string());
+        let upgrade = codec::version(&image.manifest)? < schema.version;
+        let (db, keys) = match (pass, encrypted) {
             (Some(p), true) => {
-                let (db, k) = codec::open(p, schema, options.limits, parent, &image)?;
+                let (db, k) = codec::open(p, schema, options.limits, parent.as_deref(), &image)?;
                 (db, Some(k))
             }
             (None, false) => (codec::plain::open(schema, options.limits, &image)?, None),
@@ -381,7 +386,7 @@ impl Vault {
         let _op = crate::edit::reserve(&self.operation)?;
         let _lock = git::lock(&self.path)?;
         let view = self.db.view();
-        let (repo, head) = git::open(&self.path)?;
+        let (repo, head) = open_repo(&self.path)?;
         let saved = self.saved.read().unwrap();
         if saved.head != head {
             return Err(Conflict);
@@ -390,19 +395,22 @@ impl Vault {
         if view.0.dirty.is_empty() && !saved.upgrade {
             return Ok(head);
         }
-        let (previous, reused) = tree.select(&repo, &saved.manifest, &view, saved.upgrade)?;
         let base = View(self.db.0.versions.read().unwrap().base.clone());
-        let image = match &self.keys {
-            Some(keys) => codec::write(keys, &view, Some((head, &base, &previous)))?,
-            None => codec::plain::encode_view(&view, (!saved.upgrade).then_some(&previous))?,
+        let parent = codec::Parent {
+            id: &head.to_string(),
+            view: &base,
+            manifest: &saved.manifest,
         };
+        let files = codec::encode(self.keys.as_ref(), &view, Some(parent), |name, max| {
+            tree.file(&repo, name, max)
+        })?;
         drop(saved);
-        let head = git::publish(&repo, Some(head), &image, &self.author, &reused)?;
+        let head = git::publish(&repo, Some(&tree), &files, &self.author)?;
         let mut saved = self.saved.write().unwrap();
         self.db.accept(view.0);
         *saved = Saved {
             head,
-            manifest: image.manifest,
+            manifest: codec::take_manifest(files),
             upgrade: false,
         };
         drop(saved);
