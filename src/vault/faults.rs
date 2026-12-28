@@ -47,7 +47,12 @@ fn edit(v: &Vault, s: &str) {
 }
 fn check(v: &Vault, s: &str) {
     assert_eq!(
-        v.db.collection("items").unwrap().get("a").unwrap().unwrap()["v"],
+        v.db.view()
+            .collection("items")
+            .unwrap()
+            .get("a")
+            .unwrap()
+            .unwrap()["v"],
         s
     );
 }
@@ -101,17 +106,20 @@ fn callback_can_save() {
     let p = scratch.path().join("v");
     let v = create(&p);
     edit(&v, "A");
-    v.db.collection("items")
-        .unwrap()
-        .find()
-        .where_eq("v", "A")
-        .update_many(|row| {
+    v.db.update_many(
+        v.db.view()
+            .collection("items")
+            .unwrap()
+            .find()
+            .where_eq("v", "A"),
+        |row| {
             assert_eq!(v.discard(), Err(Busy));
             v.save().unwrap();
             row["v"] = "B".into();
             Ok(())
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     assert_eq!(v.changes().len(), 1);
     check(&open(&p), "A");
     v.save().unwrap();
@@ -134,16 +142,21 @@ fn concurrent_callback() {
         scope.spawn(move || {
             vault
                 .db
-                .collection("items")
-                .unwrap()
-                .find()
-                .where_eq("v", "A")
-                .update_many(|row| {
-                    start.send(()).unwrap();
-                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
-                    row["v"] = "B".into();
-                    Ok(())
-                })
+                .update_many(
+                    vault
+                        .db
+                        .view()
+                        .collection("items")
+                        .unwrap()
+                        .find()
+                        .where_eq("v", "A"),
+                    |row| {
+                        start.send(()).unwrap();
+                        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                        row["v"] = "B".into();
+                        Ok(())
+                    },
+                )
                 .unwrap()
         });
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -153,10 +166,7 @@ fn concurrent_callback() {
     });
     assert_eq!(
         v.changes(),
-        vec![Change::Put {
-            collection: "items".into(),
-            document: serde_json::json!({"id":"a","v":"B"}),
-        }]
+        vec![Edit::put("items", serde_json::json!({"id":"a","v":"B"}))]
     );
     check(&open(&p), "A");
     check(&v, "B");

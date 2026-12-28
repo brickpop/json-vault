@@ -1,4 +1,4 @@
-use crate::{Database, Document, Edit, Error, Snapshot, State};
+use crate::{Database, Edit, Error, Snapshot, State};
 use std::{fmt, io, sync::Arc};
 #[cfg(test)]
 mod tests;
@@ -18,9 +18,8 @@ impl fmt::Debug for Access {
     }
 }
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectFormat {
-    #[default]
     Sha256,
     Sha1,
 }
@@ -40,28 +39,6 @@ impl Options {
         Self {
             access: Access::Password(password),
             ..Self::plain()
-        }
-    }
-}
-#[derive(Debug, PartialEq, Eq)]
-pub enum Change {
-    Put {
-        collection: String,
-        document: Document,
-    },
-    Delete {
-        collection: String,
-        id: String,
-    },
-}
-impl From<Change> for Edit {
-    fn from(c: Change) -> Self {
-        match c {
-            Change::Put {
-                collection,
-                document,
-            } => Self::put(&collection, document),
-            Change::Delete { collection, id } => Self::delete(&collection, &id),
         }
     }
 }
@@ -140,19 +117,13 @@ impl From<io::Error> for VaultError {
     }
 }
 
-fn changes(state: &State) -> Vec<Change> {
+fn changes(state: &State) -> Vec<Edit> {
     state
         .dirty
         .iter()
         .map(|key| match state.document(key) {
-            Some(doc) => Change::Put {
-                collection: key.0.clone(),
-                document: doc.clone(),
-            },
-            None => Change::Delete {
-                collection: key.0.clone(),
-                id: key.1.clone(),
-            },
+            Some(doc) => Edit::put(&key.0, doc.clone()),
+            None => Edit::delete(&key.0, &key.1),
         })
         .collect()
 }
@@ -244,7 +215,7 @@ impl Vault {
     /// Create an empty vault at an unused path under an existing directory.
     /// On Linux and macOS the new root must belong to this user and have mode
     /// 0700. Creation refuses symlinks and special files in the vault.
-    /// SHA-256 is the default. Choose plain or password access explicitly.
+    /// SHA-256 is recommended. Choose plain or password access explicitly.
     pub fn create(
         path: &Path,
         schema: DbSchema,
@@ -342,7 +313,7 @@ impl Vault {
         &self.db
     }
     /// Net edits against this handle's saved base, excluding upgrades.
-    pub fn changes(&self) -> Vec<Change> {
+    pub fn changes(&self) -> Vec<Edit> {
         changes(&self.db.0.snapshot())
     }
     pub fn head(&self) -> CommitId {

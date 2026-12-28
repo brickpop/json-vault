@@ -5,8 +5,8 @@ use json_vault::{Database, Edit, Error, Query, View};
 use serde_json::json;
 
 #[track_caller]
-fn refused(query: Query, expected: Error) {
-    let result = query.update_many(|_| panic!("refused query ran a callback"));
+fn refused(db: &Database, query: Query, expected: Error) {
+    let result = db.update_many(query, |_| panic!("refused query ran a callback"));
     assert!(
         matches!(result, Err(error) if error == expected),
         "wrong refusal"
@@ -40,16 +40,22 @@ fn changing_the_filter_key_visits_only_the_original_matches() -> Result<(), Erro
     input.push(("books", other.clone()));
     let db = Database::memory(catalog()?, input)?;
     let before = db.view();
-    let live = db.collection("books")?;
-    let genre = |value| live.find().where_eq("genre", value);
+    let pinned = db.view().collection("books")?;
+    let genre = |value| {
+        db.view()
+            .collection("books")
+            .unwrap()
+            .find()
+            .where_eq("genre", value)
+    };
     let [(_, first), (_, second), _, _] = rows();
     let mut expected = [first, second];
     let mut calls = 0;
-    let outcome = genre("Thriller").update_many(|book| {
+    let outcome = db.update_many(genre("Thriller"), |book| {
         assert!(*book == expected[calls]);
         calls += 1;
         book["genre"] = json!("Mystery");
-        assert!(live.get("b1")?.as_ref() == Some(&expected[0]));
+        assert!(pinned.get("b1")?.as_ref() == Some(&expected[0]));
         assert!(genre("Thriller").collect()? == expected);
         assert!(genre("Mystery").collect()?.is_empty());
         assert!(db.view().revision() == before.revision());
@@ -70,9 +76,11 @@ fn changing_the_filter_key_visits_only_the_original_matches() -> Result<(), Erro
     }
     assert!(genre("Mystery").collect()? == expected);
     assert!(genre("Thriller").collect()?.is_empty());
-    assert!(live.get("b0")?.as_ref() == Some(&other));
+    assert!(pinned.get("b0")?.as_ref() == Some(&other));
     assert!(genre("History").collect()? == [other]);
-    let empty = genre("Thriller").update_many(|_| panic!("empty selection ran a callback"))?;
+    let empty = db.update_many(genre("Thriller"), |_| {
+        panic!("empty selection ran a callback")
+    })?;
     assert!(empty.changed == 0 && empty.revision == outcome.revision);
     Ok(())
 }
@@ -80,11 +88,15 @@ fn changing_the_filter_key_visits_only_the_original_matches() -> Result<(), Erro
 #[test]
 fn nested_busy_precedes_stale_and_propagation_aborts_the_batch() -> Result<(), Error> {
     let db = Database::memory(catalog()?, rows().into())?;
-    let books = db.collection("books")?;
+    let books = db.view().collection("books")?;
     let pinned = db.view().collection("books")?;
     let long = "x".repeat(257);
-    refused(pinned.find().where_eq("authorId", "a1"), Error::ReadOnly);
-    refused(pinned.find().where_eq(&long, ""), Error::ReadOnly);
+    assert_eq!(pinned.find().where_eq("authorId", "a1").collect()?.len(), 2);
+    refused(
+        &db,
+        pinned.find().where_eq(&long, ""),
+        Error::UnsupportedQuery,
+    );
     let stale = || books.find().where_eq(&long, "");
     let mut nested = Some(stale());
     let oversized = stale();
@@ -93,25 +105,28 @@ fn nested_busy_precedes_stale_and_propagation_aborts_the_batch() -> Result<(), E
     db.apply(db.view().revision(), vec![Edit::delete("authors", "a2")])?;
     let before = db.view();
     let mut calls = 0;
-    let result = books
-        .find()
-        .where_eq("genre", "Thriller")
-        .update_many(|book| {
+    let result = db.update_many(
+        db.view()
+            .collection("books")?
+            .find()
+            .where_eq("genre", "Thriller"),
+        |book| {
             calls += 1;
             book["genre"] = json!("Mystery");
             if calls == 2 {
-                refused(pinned.find(), Error::ReadOnly);
-                refused(nested.take().unwrap(), Error::Busy);
-                refused(books.find().where_eq("genre", "Thriller"), Error::Busy);
+                refused(&db, pinned.find(), Error::Busy);
+                refused(&db, nested.take().unwrap(), Error::Busy);
+                refused(&db, books.find().where_eq("genre", "Thriller"), Error::Busy);
                 db.apply(before.revision(), vec![])?;
             }
             Ok(())
-        });
+        },
+    );
     assert!(calls == 2 && matches!(result, Err(Error::Busy)));
-    refused(oversized, Error::Stale);
-    refused(unsupported, Error::Stale);
+    refused(&db, oversized, Error::Stale);
+    refused(&db, unsupported, Error::Stale);
     assert!(held.collect()? == pinned.find().where_eq("authorId", "a1").collect()?);
-    assert!(db.collection("authors")?.get("a2")?.is_none());
+    assert!(db.view().collection("authors")?.get("a2")?.is_none());
     unchanged(&db, &before)
 }
 
@@ -119,7 +134,7 @@ fn nested_busy_precedes_stale_and_propagation_aborts_the_batch() -> Result<(), E
 fn invalid_final_candidate_rejects_all_private_changes() -> Result<(), Error> {
     let db = Database::memory(catalog()?, rows().into())?;
     let before = db.view();
-    let books = db.collection("books")?;
+    let books = db.view().collection("books")?;
     for (field, value, error) in [
         ("id", Some("new"), Error::Document),
         ("id", None, Error::Document),
@@ -127,21 +142,18 @@ fn invalid_final_candidate_rejects_all_private_changes() -> Result<(), Error> {
         ("authorId", Some("absent"), Error::Reference),
     ] {
         let mut calls = 0;
-        let result = books
-            .find()
-            .where_eq("genre", "Thriller")
-            .update_many(|book| {
-                book["genre"] = json!("Mystery");
-                calls += 1;
-                if calls == 2 {
-                    if let Some(value) = value {
-                        book[field] = json!(value);
-                    } else {
-                        book.as_object_mut().unwrap().remove(field);
-                    }
+        let result = db.update_many(books.find().where_eq("genre", "Thriller"), |book| {
+            book["genre"] = json!("Mystery");
+            calls += 1;
+            if calls == 2 {
+                if let Some(value) = value {
+                    book[field] = json!(value);
+                } else {
+                    book.as_object_mut().unwrap().remove(field);
                 }
-                Ok(())
-            });
+            }
+            Ok(())
+        });
         assert!(calls == 2 && matches!(result,Err(e) if e == error));
         unchanged(&db, &before)?;
     }
@@ -149,44 +161,19 @@ fn invalid_final_candidate_rejects_all_private_changes() -> Result<(), Error> {
 }
 
 #[test]
-fn predicate_limits_precede_shape_and_reference_errors() -> Result<(), Error> {
-    let db = Database::memory(catalog()?, rows().into())?;
-    let books = db.collection("books")?;
-    let before = db.view();
-    let long = "é".repeat(128) + "x";
-    let huge = "x".repeat((1 << 20) + 1);
-    let valid = || books.find().where_eq("genre", "Thriller");
-    refused(books.find(), Error::UnsupportedQuery);
-    refused(
-        books.find().where_eq("missing", &long),
-        Error::UnsupportedQuery,
-    );
-    refused(
-        books.find().where_eq("authorId", &long),
-        Error::LimitExceeded,
-    );
-    refused(books.find().where_eq("authorId", ""), Error::InvalidBound);
-    refused(valid().where_eq("authorId", &long), Error::UnsupportedQuery);
-    for (field, value) in [("genre", huge.as_str()), (long.as_str(), "x")] {
-        refused(
-            books
-                .find()
-                .where_eq(field, value)
-                .where_eq("genre", "Thriller"),
-            Error::LimitExceeded,
-        );
-        refused(valid().where_eq(field, value), Error::LimitExceeded);
-        refused(
-            valid().where_eq("authorId", "a1").where_eq(field, value),
-            Error::LimitExceeded,
-        );
-    }
-    for value in [long.as_str(), &huge[1..]] {
-        let outcome = books
-            .find()
-            .where_eq("genre", value)
-            .update_many(|_| panic!("unexpected match"))?;
-        assert!(outcome.changed == 0 && outcome.revision == before.revision());
-    }
-    unchanged(&db, &before)
+fn foreign_query_is_stale_before_callback() -> Result<(), Error> {
+    let first = Database::memory(catalog()?, rows().into())?;
+    let second = Database::memory(catalog()?, rows().into())?;
+    let query = first
+        .view()
+        .collection("books")?
+        .find()
+        .where_eq("genre", "Thriller");
+    let base = second.view().revision();
+    assert!(matches!(
+        second.update_many(query, |_| panic!("foreign query ran a callback")),
+        Err(Error::Stale)
+    ));
+    assert_eq!(second.view().revision(), base);
+    Ok(())
 }

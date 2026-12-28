@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) const NAME: usize = 256;
-const DECLARATIONS: usize = 4096;
 const NODES: usize = 4096;
 const WIDTH: usize = 256;
 const DEPTH: usize = 8;
@@ -193,7 +192,6 @@ pub struct DbSchema {
 pub struct Builder {
     schema: Result<DbSchema, Error>,
     nodes: usize,
-    declarations: usize,
 }
 impl DbSchema {
     /// Start a new chain at a positive version, normally 1.
@@ -212,7 +210,6 @@ impl DbSchema {
                 })
             },
             nodes: 0,
-            declarations: 0,
         }
     }
 }
@@ -222,8 +219,7 @@ impl Builder {
         self.schema = self.schema.and_then(|mut db| {
             let model = model.0?;
             self.nodes += model.root.nodes;
-            self.declarations += model.references.len() + model.indexes.len();
-            if self.nodes > NODES || self.declarations > DECLARATIONS {
+            if self.nodes > NODES {
                 return Err(LimitExceeded);
             }
             if Arc::make_mut(&mut db.models)
@@ -277,4 +273,4 @@ mod chain;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use chain::Migration;
 
-pub use chain::{ModelChanges, Predecessor, Restatement, Version};
+pub use chain::{ModelChanges, Predecessor, Version};

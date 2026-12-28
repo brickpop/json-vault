@@ -1,11 +1,7 @@
 //! Canonical JSON documents and trusted schema identity shared by both profiles.
-use crate::{
-    State,
-    schema::{Kind, Shape},
-};
+use crate::schema::{Kind, Shape};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-pub(crate) mod parse;
 
 pub(crate) fn encode(mut value: Value) -> Vec<u8> {
     value.sort_all_objects();
@@ -32,10 +28,6 @@ fn shape(s: &Shape) -> Value {
         }
     }
 }
-pub(crate) fn binding(state: &State) -> String {
-    state.binding.clone()
-}
-
 pub(crate) fn fingerprint(schema: &crate::DbSchema) -> String {
     let models: Vec<_> = schema
         .models
@@ -63,13 +55,13 @@ pub(crate) fn fingerprint(schema: &crate::DbSchema) -> String {
     ]))))
 }
 
-pub(crate) fn canonical(bytes: &[u8], manifest: bool) -> Result<Value, parse::Fault> {
-    let mut value = parse::decode(bytes, manifest)?;
+pub(crate) fn canonical(bytes: &[u8]) -> Result<Value, ()> {
+    let mut value: Value = serde_json::from_slice(bytes).map_err(|_| ())?;
     value.sort_all_objects();
-    let encoded = serde_json::to_vec(&value).map_err(|_| parse::Fault::Syntax)?;
+    let encoded = serde_json::to_vec(&value).map_err(|_| ())?;
     let encoded = zeroize::Zeroizing::new(encoded);
     if encoded.as_slice() != bytes {
-        return Err(parse::Fault::Syntax);
+        return Err(());
     }
     Ok(value)
 }

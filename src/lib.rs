@@ -1,4 +1,5 @@
 //! In-memory JSON documents, indexed reads, atomic edits and native Git vaults.
+#![doc = include_str!("../examples.md")]
 #[cfg(not(target_arch = "wasm32"))]
 mod codec;
 mod edit;
@@ -24,12 +25,12 @@ mod vault;
 #[cfg(not(target_arch = "wasm32"))]
 pub use git::CommitId;
 #[cfg(not(target_arch = "wasm32"))]
-pub use vault::{Access, Change, ObjectFormat, Options, Vault, VaultError};
+pub use vault::{Access, ObjectFormat, Options, Vault, VaultError};
 
 pub use edit::{Edit, Outcome, Revision};
 pub use limits::Limits;
 pub use query::{Query, Rows};
-pub use schema::{Builder, DbSchema, Model, ModelChanges, Predecessor, Restatement, Type, Version};
+pub use schema::{Builder, DbSchema, Model, ModelChanges, Predecessor, Type, Version};
 use schema::{Definition, NAME};
 pub use serde_json::Value as Document;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -47,11 +48,9 @@ pub enum Error {
     LimitExceeded,
     InvalidLimits,
     UnsupportedQuery,
-    InvalidBound,
     Stale,
     Busy,
     Missing,
-    ReadOnly,
     /// Trusted, static application label. Never include a document value.
     Callback(&'static str),
 }
@@ -66,11 +65,9 @@ impl std::fmt::Display for Error {
             Self::LimitExceeded => "Limit exceeded",
             Self::InvalidLimits => "Invalid limits",
             Self::UnsupportedQuery => "Unsupported query",
-            Self::InvalidBound => "Invalid query bound",
             Self::Stale => "Stale revision",
             Self::Busy => "Writer busy",
             Self::Missing => "Row missing",
-            Self::ReadOnly => "Read-only view",
             Self::Callback(label) => label,
         })
     }
@@ -119,11 +116,7 @@ impl Shared {
 
 pub struct Database(Arc<Shared>);
 pub struct View(Snapshot);
-enum Source {
-    Live(Arc<Shared>),
-    Pinned(Snapshot),
-}
-pub struct Collection(Source, String);
+pub struct Collection(Snapshot, String);
 
 fn check_id(id: &str) -> Result<(), Error> {
     if id.len() > NAME {
@@ -138,8 +131,7 @@ fn check_id(id: &str) -> Result<(), Error> {
 impl Database {
     /// Validate typed values before publishing any rows. Raw JSON parsing
     /// and duplicate object member detection belong to the input adapter.
-    /// Takes an already materialized finite batch. An error still requires
-    /// visiting the remaining values to dispose of them without recursion.
+    /// Takes an already materialized finite batch.
     pub fn memory(schema: DbSchema, rows: Vec<(&str, Document)>) -> Result<Self, Error> {
         Self::memory_with_limits(schema, rows, Limits::default())
     }
@@ -148,24 +140,12 @@ impl Database {
     /// Invalid settings return Error::InvalidLimits before row validation.
     pub fn memory_with_limits(
         schema: DbSchema,
-        mut rows: Vec<(&str, Document)>,
-        limits: Limits,
-    ) -> Result<Self, Error> {
-        Self::load(schema, &mut rows, limits).inspect_err(|_| {
-            for (_, row) in rows {
-                validation::discard(row);
-            }
-        })
-    }
-
-    fn load(
-        schema: DbSchema,
-        rows: &mut [(&str, Document)],
+        rows: Vec<(&str, Document)>,
         limits: Limits,
     ) -> Result<Self, Error> {
         let mut state = State::start(schema, limits, rows.len())?;
-        for (collection, row) in rows {
-            state.insert(collection, row)?;
+        for (collection, mut row) in rows {
+            state.insert(collection, &mut row)?;
         }
         Self::finish(state)
     }
@@ -258,9 +238,6 @@ impl Database {
     pub fn view(&self) -> View {
         View(self.0.snapshot())
     }
-    pub fn collection(&self, name: &str) -> Result<Collection, Error> {
-        Collection::open(Source::Live(self.0.clone()), name)
-    }
 }
 impl Row {
     fn text(&self, key: &str) -> &str {
@@ -269,32 +246,24 @@ impl Row {
 }
 impl View {
     pub fn collection(&self, name: &str) -> Result<Collection, Error> {
-        Collection::open(Source::Pinned(self.0.clone()), name)
+        Collection::open(self.0.clone(), name)
     }
     pub fn revision(&self) -> Revision {
         self.0.revision.clone()
     }
 }
-impl Source {
-    fn snapshot(&self) -> Snapshot {
-        match self {
-            Self::Live(shared) => shared.snapshot(),
-            Self::Pinned(state) => state.clone(),
-        }
-    }
-}
 impl Collection {
-    fn open(source: Source, name: &str) -> Result<Self, Error> {
+    fn open(snapshot: Snapshot, name: &str) -> Result<Self, Error> {
         if name.len() > NAME {
             return Err(Error::LimitExceeded);
         }
-        if !source.snapshot().tables.contains_key(name) {
+        if !snapshot.tables.contains_key(name) {
             return Err(Error::Collection);
         }
-        Ok(Self(source, name.to_owned()))
+        Ok(Self(snapshot, name.to_owned()))
     }
     pub fn get(&self, id: &str) -> Result<Option<Document>, Error> {
         check_id(id)?;
-        Ok(self.0.snapshot().tables[&self.1].owned(id))
+        Ok(self.0.tables[&self.1].owned(id))
     }
 }

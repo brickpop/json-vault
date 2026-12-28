@@ -212,7 +212,7 @@ fn folder_limits_before_parts() {
     for extra in [0, 1] {
         let id = repo.write_object(&folder).unwrap().detach();
         assert_eq!(repo.find_header(id).unwrap().size(), 12288 + extra);
-        for (count, limit) in [(2048, 100_000), (1, 255), (1, 256)] {
+        for (count, limit) in [(2048, 1_000), (1, 255), (1, 256)] {
             let mut tree = SnapshotTree {
                 head: CommitId(id),
                 parent: None,

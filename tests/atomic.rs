@@ -26,7 +26,7 @@ fn move_both_books_and_delete_the_author_together() -> Result<(), Error> {
     let db = Database::memory(catalog()?, rows().into())?;
     let original = db.view();
     let base = original.revision();
-    let live = db.collection("books")?;
+    let held = db.view().collection("books")?;
     let books = original.collection("books")?;
     let mut first = books.get("b1")?.ok_or(Error::Missing)?;
     let mut second = books.get("b2")?.ok_or(Error::Missing)?;
@@ -36,7 +36,7 @@ fn move_both_books_and_delete_the_author_together() -> Result<(), Error> {
     let incomplete = db.apply(
         base.clone(),
         vec![
-            Edit::replace("books", "b1", first.clone()),
+            Edit::put("books", first.clone()),
             Edit::delete("authors", "a1"),
         ],
     );
@@ -45,24 +45,25 @@ fn move_both_books_and_delete_the_author_together() -> Result<(), Error> {
     assert!(unchanged.revision() == base);
     check_baseline(&unchanged)?;
 
-    let pinned = live.find().where_eq("authorId", "a1");
+    let pinned = held.find().where_eq("authorId", "a1");
     // Delete first so only the complete candidate has valid references.
     let moved = db.apply(
         base.clone(),
         vec![
             Edit::delete("authors", "a1"),
-            Edit::replace("books", "b2", second.clone()),
-            Edit::replace("books", "b1", first.clone()),
+            Edit::put("books", second.clone()),
+            Edit::put("books", first.clone()),
         ],
     )?;
     let fresh = db.view();
     assert!(moved.changed == 3 && moved.revision != base);
     assert!(fresh.revision() == moved.revision);
     assert!(fresh.collection("authors")?.get("a1")?.is_none());
-    assert!(live.get("b1")?.as_ref() == Some(&first));
-    assert!(live.get("b2")?.as_ref() == Some(&second));
-    assert!(by_author(&live, "a1")?.is_empty());
-    assert!(by_author(&live, "a2")? == [first, second]);
+    let current = fresh.collection("books")?;
+    assert!(current.get("b1")?.as_ref() == Some(&first));
+    assert!(current.get("b2")?.as_ref() == Some(&second));
+    assert!(by_author(&current, "a1")?.is_empty());
+    assert!(by_author(&current, "a2")? == [first, second]);
 
     assert!(original.revision() == base);
     check_baseline(&original)?;
@@ -85,9 +86,19 @@ fn resizing_only_a_title_crosses_the_selection_limit_both_ways() -> Result<(), E
         book["title"] = Document::String("x".repeat(bytes - book.to_string().len()));
         input.push(("books", book));
     }
-    let db = Database::memory(catalog()?, input)?;
-    let books = db.collection("books")?;
-    let select = || books.find().where_eq("genre", "Thriller");
+    let db = Database::memory_with_limits(
+        catalog()?,
+        input,
+        json_vault::Limits::default().max_selection_bytes(8 * (1 << 20)),
+    )?;
+    let books = db.view().collection("books")?;
+    let select = || {
+        db.view()
+            .collection("books")
+            .unwrap()
+            .find()
+            .where_eq("genre", "Thriller")
+    };
     let base = db.view().revision();
     let last = books.get("b9")?.ok_or(Error::Missing)?;
     let mut longer = last.clone();
@@ -97,21 +108,18 @@ fn resizing_only_a_title_crosses_the_selection_limit_both_ways() -> Result<(), E
     ));
 
     let exact = select();
-    let grown = db.apply(
-        base.clone(),
-        vec![Edit::replace("books", "b9", longer.clone())],
-    )?;
+    let grown = db.apply(base.clone(), vec![Edit::put("books", longer.clone())])?;
     assert!(grown.changed == 1 && grown.revision != base);
     let hits = exact.collect()?;
     assert!(hits.len() == 9 && hits.last() == Some(&last));
     drop(hits);
     assert!(matches!(select().collect(), Err(Error::LimitExceeded)));
-    assert!(books.get("b9")?.as_ref() == Some(&longer));
+    assert!(db.view().collection("books")?.get("b9")?.as_ref() == Some(&longer));
 
     let oversized = select();
     let restored = db.apply(
         grown.revision.clone(),
-        vec![Edit::replace("books", "b9", last.clone())],
+        vec![Edit::put("books", last.clone())],
     )?;
     assert!(restored.changed == 1 && restored.revision != grown.revision);
     assert!(restored.revision != base && restored.revision == db.view().revision());
@@ -136,7 +144,6 @@ fn unindexed_incoming_links_are_checked_in_the_final_state() -> Result<(), Error
         ],
     )?;
     let before = db.view();
-    let nodes = db.collection("nodes")?;
     let rejected = db.apply(before.revision(), vec![Edit::delete("nodes", "root")]);
     assert!(matches!(rejected, Err(Error::Reference)));
     assert!(db.view().revision() == before.revision());
@@ -146,7 +153,7 @@ fn unindexed_incoming_links_are_checked_in_the_final_state() -> Result<(), Error
     )?;
     assert!(deleted.changed == 2 && deleted.revision == db.view().revision());
     for id in ["root", "leaf"] {
-        assert!(nodes.get(id)?.is_none());
+        assert!(db.view().collection("nodes")?.get(id)?.is_none());
         assert!(before.collection("nodes")?.get(id)?.is_some());
     }
     Ok(())
@@ -160,20 +167,20 @@ fn put_uses_the_declared_key_and_rejects_repeated_targets() -> Result<(), Error>
         .index("title");
     let schema = DbSchema::new(1).add_model(model).build()?;
     let db = Database::memory(schema, vec![])?;
-    let titles = db.collection("titles")?;
+    let titles = || db.view().collection("titles").unwrap();
     let first = json!({"isbn":"one", "title":"Tides"});
     let second = json!({"isbn":"one", "title":"Wind"});
     let inserted = db.apply(
         db.view().revision(),
         vec![Edit::put("titles", first.clone())],
     )?;
-    assert!(inserted.changed == 1 && titles.get("one")?.as_ref() == Some(&first));
+    assert!(inserted.changed == 1 && titles().get("one")?.as_ref() == Some(&first));
     let put = || Edit::put("titles", second.clone());
-    let replace = || Edit::replace("titles", "one", second.clone());
+    let update = || Edit::update("titles", "one", json!({"title":"Wind"}));
     let delete = || Edit::delete("titles", "one");
     for edits in [
-        vec![put(), replace()],
-        vec![replace(), delete()],
+        vec![put(), update()],
+        vec![update(), delete()],
         vec![delete(), put()],
     ] {
         assert!(matches!(
@@ -181,20 +188,20 @@ fn put_uses_the_declared_key_and_rejects_repeated_targets() -> Result<(), Error>
             Err(Error::Duplicate)
         ));
         assert!(db.view().revision() == inserted.revision);
-        assert!(titles.get("one")?.as_ref() == Some(&first));
+        assert!(titles().get("one")?.as_ref() == Some(&first));
     }
     let updated = db.apply(inserted.revision, vec![put()])?;
-    assert!(updated.changed == 1 && titles.get("one")?.as_ref() == Some(&second));
+    assert!(updated.changed == 1 && titles().get("one")?.as_ref() == Some(&second));
     assert!(
-        titles
+        titles()
             .find()
             .where_eq("title", "Tides")
             .collect()?
             .is_empty()
     );
-    assert!(titles.find().where_eq("title", "Wind").collect()? == [second]);
+    assert!(titles().find().where_eq("title", "Wind").collect()? == [second]);
     let removed = db.apply(updated.revision, vec![delete()])?;
-    assert!(removed.changed == 1 && titles.get("one")?.is_none());
+    assert!(removed.changed == 1 && titles().get("one")?.is_none());
     Ok(())
 }
 
@@ -207,17 +214,17 @@ fn invalid_final_edits_leave_both_collections_clean() -> Result<(), Error> {
     extra_root["extra"] = json!(true);
     let mut extra_nested = book.clone();
     extra_nested["edition"]["extra"] = json!(true);
-    let mismatch = Edit::replace("books", "b2", book.clone());
+    let mismatch = Edit::update("books", "b2", json!({"id":"b1"}));
     book["id"] = json!("b3");
-    let missing = Edit::replace("books", "b3", book.clone());
+    let missing = Edit::update("books", "b3", json!({"title":"missing"}));
     book.as_object_mut().unwrap().remove("id");
     let no_key = Edit::put("books", book);
     for (edit, expected) in [
         (mismatch, Error::Document),
         (missing, Error::Missing),
         (no_key, Error::Document),
-        (Edit::replace("books", "b1", extra_root), Error::Document),
-        (Edit::replace("books", "b1", extra_nested), Error::Document),
+        (Edit::put("books", extra_root), Error::Document),
+        (Edit::put("books", extra_nested), Error::Document),
     ] {
         let added = Edit::put("authors", json!({"id":"a3", "name":"New"}));
         let result = db.apply(before.revision(), vec![added, edit]);
@@ -250,7 +257,7 @@ fn even_no_ops_require_the_current_database_revision() -> Result<(), Error> {
         vec![
             absent(),
             Edit::put("books", first.clone()),
-            Edit::replace("books", "b2", second.clone()),
+            Edit::put("books", second.clone()),
         ],
     ] {
         let outcome = db.apply(base.clone(), edits)?;
@@ -266,7 +273,7 @@ fn even_no_ops_require_the_current_database_revision() -> Result<(), Error> {
         vec![
             absent(),
             Edit::put("books", changed.clone()),
-            Edit::replace("books", "b2", second),
+            Edit::put("books", second),
         ],
     )?;
     assert!(outcome.changed == 1 && outcome.revision != base);
@@ -283,11 +290,11 @@ fn replacement_can_reference_an_author_added_later_in_the_batch() -> Result<(), 
     let db = Database::memory(catalog()?, rows().into())?;
     let original = db.view();
     let base = original.revision();
-    let books = db.collection("books")?;
-    let authors = db.collection("authors")?;
+    let books = db.view().collection("books")?;
+    let authors = db.view().collection("authors")?;
     let [(_, mut first), (_, second), _, _] = rows();
     first["authorId"] = json!("a3");
-    let replace = || Edit::replace("books", "b1", first.clone());
+    let replace = || Edit::put("books", first.clone());
 
     let rejected = db.apply(base.clone(), vec![replace()]);
     assert!(matches!(rejected, Err(Error::Reference)));
@@ -308,6 +315,8 @@ fn replacement_can_reference_an_author_added_later_in_the_batch() -> Result<(), 
     let check_move = || -> Result<(), Error> {
         let current = db.view();
         assert!(current.revision() == moved.revision);
+        let authors = current.collection("authors")?;
+        let books = current.collection("books")?;
         assert!(authors.get("a3")?.as_ref() == Some(&author));
         assert!(books.get("b1")?.as_ref() == Some(&first));
         assert!(by_author(&books, "a1")?.as_slice() == std::slice::from_ref(&second));
@@ -319,5 +328,77 @@ fn replacement_can_reference_an_author_added_later_in_the_batch() -> Result<(), 
     assert!(matches!(deletion, Err(Error::Reference)));
     check_move()?;
     check_baseline(&original)?;
+    Ok(())
+}
+
+#[test]
+fn update_sets_top_level_fields_and_validates_the_whole_row() -> Result<(), Error> {
+    let db = Database::memory(catalog()?, rows().into())?;
+    let original = db.view();
+    let book = original
+        .collection("books")?
+        .get("b1")?
+        .ok_or(Error::Missing)?;
+
+    for fields in [
+        json!({"edition":{"year":2026}}),
+        json!({"id":"b2"}),
+        json!({"extra":true}),
+        json!(null),
+    ] {
+        assert!(matches!(
+            db.apply(
+                original.revision(),
+                vec![Edit::update("books", "b1", fields)]
+            ),
+            Err(Error::Document)
+        ));
+        assert_eq!(db.view().revision(), original.revision());
+    }
+    assert!(matches!(
+        db.apply(
+            original.revision(),
+            vec![Edit::update("books", "absent", json!({"stock":1}))]
+        ),
+        Err(Error::Missing)
+    ));
+
+    let changed = db.apply(
+        original.revision(),
+        vec![Edit::update(
+            "books",
+            "b1",
+            json!({"stock":4,"edition":{"year":2026,"languages":["de"]}}),
+        )],
+    )?;
+    assert_eq!(changed.changed, 1);
+    let mut expected = book.clone();
+    expected["stock"] = json!(4);
+    expected["edition"] = json!({"year":2026,"languages":["de"]});
+    assert_eq!(db.view().collection("books")?.get("b1")?, Some(expected));
+    assert_eq!(original.collection("books")?.get("b1")?, Some(book));
+    let unchanged = db.apply(
+        changed.revision.clone(),
+        vec![Edit::update("books", "b1", json!({}))],
+    )?;
+    assert_eq!(unchanged.changed, 0);
+    assert_eq!(unchanged.revision, changed.revision);
+    Ok(())
+}
+
+#[test]
+fn duplicate_target_precedes_missing_update_and_long_collection_is_unknown() -> Result<(), Error> {
+    let db = Database::memory(catalog()?, rows().into())?;
+    let base = db.view().revision();
+    let result = db.apply(base.clone(), vec![
+        Edit::put("books", json!({"id":"b3","authorId":"a1","title":"x","genre":"g","stock":1,"edition":{"year":2024,"languages":["en"]}})),
+        Edit::update("books", "b3", json!({"title":"y"})),
+    ]);
+    assert!(matches!(result, Err(Error::Duplicate)));
+    assert_eq!(db.view().revision(), base);
+    assert!(matches!(
+        db.apply(base, vec![Edit::delete(&"x".repeat(257), "b1")]),
+        Err(Error::Collection)
+    ));
     Ok(())
 }

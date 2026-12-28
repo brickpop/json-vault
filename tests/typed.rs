@@ -55,11 +55,12 @@ fn structs_round_trip_through_edits_reads_and_queries() -> Result<(), Error> {
         Some(first)
     );
     assert_eq!(
-        db.collection("invoices")?.get_as::<Invoice>("b")?,
+        db.view().collection("invoices")?.get_as::<Invoice>("b")?,
         Some(second)
     );
     assert!(
-        db.collection("invoices")?
+        db.view()
+            .collection("invoices")?
             .get_as::<Invoice>("missing")?
             .is_none()
     );
@@ -96,7 +97,12 @@ fn schema_validation_still_rejects_an_incomplete_struct() -> Result<(), Error> {
         Err(Error::Document)
     ));
     assert_eq!(db.view().revision(), revision);
-    assert!(db.collection("invoices")?.get_as::<Invoice>("a")?.is_none());
+    assert!(
+        db.view()
+            .collection("invoices")?
+            .get_as::<Invoice>("a")?
+            .is_none()
+    );
     Ok(())
 }
 

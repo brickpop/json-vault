@@ -60,6 +60,7 @@ impl Layout {
         mut files: BTreeMap<String, Vec<u8>>,
     ) -> Result<(Database, Digests)> {
         let mut load = Load::new(schema, limits, self.version, &self.binding)?;
+        require(self.collections.keys().eq(load.state.tables.keys()))?;
         let mut digests = Digests::new();
         for (path, bytes) in &files {
             let (name, n) = split(path)?;
@@ -71,7 +72,6 @@ impl Layout {
         for (name, expected) in &self.collections {
             let parts = digests.entry(name.clone()).or_default();
             require(digest(parts) == *expected)?;
-            load.collection(name)?;
             for &n in parts.keys() {
                 let bytes = files.remove(&path(name, n)).ok_or(Damaged)?;
                 let mut previous = String::new();

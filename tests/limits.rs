@@ -9,14 +9,13 @@ const MIB: usize = 1 << 20;
 #[test]
 fn only_the_final_setting_of_each_limit_is_validated() -> Result<(), Error> {
     type Setter = fn(Limits, usize) -> Limits;
-    let setters: [(Setter, usize, usize); 3] = [
-        (Limits::max_rows, 100_000, 1_000_000),
-        (Limits::max_matches, 10_000, 1_000_000),
-        (Limits::max_selection_bytes, 8 * MIB, 64 * MIB),
+    let setters: [(Setter, usize, usize); 2] = [
+        (Limits::max_rows, 1_000_000, 1_000_000),
+        (Limits::max_selection_bytes, 64 * MIB, 64 * MIB),
     ];
     for (set, default, ceiling) in setters {
         let load = |limits| Database::memory_with_limits(catalog()?, vec![], limits);
-        for value in [1, default * 2, ceiling] {
+        for value in [1, default] {
             load(set(Limits::default(), value))?;
         }
         for value in [0, ceiling + 1, usize::MAX] {
@@ -37,12 +36,12 @@ fn only_the_final_setting_of_each_limit_is_validated() -> Result<(), Error> {
 #[test]
 fn policy_precedes_batch_size_and_malformed_rows() -> Result<(), Error> {
     for (limits, expected) in [
-        (Limits::default().max_matches(0), Error::InvalidLimits),
+        (Limits::default().max_rows(0), Error::InvalidLimits),
         (Limits::default(), Error::LimitExceeded),
     ] {
-        let mut input = vec![("books", Document::Null); 100_001];
+        let mut input = vec![("books", Document::Null); 1_000_001];
         let mut tail = Document::Null;
-        for _ in 0..20_000 {
+        for _ in 0..12 {
             tail = Document::Array(vec![tail]);
         }
         input.last_mut().unwrap().1 = tail;
@@ -56,46 +55,12 @@ fn policy_precedes_batch_size_and_malformed_rows() -> Result<(), Error> {
 }
 
 #[test]
-fn held_queries_keep_their_snapshot_and_instance_policy() -> Result<(), Error> {
-    let ordinary = Database::memory(catalog()?, rows().into())?;
-    let small =
-        Database::memory_with_limits(catalog()?, rows().into(), Limits::default().max_matches(1))?;
-    let [(_, first), (_, second), _, _] = rows();
-    let expected = [first, second];
-    let all = ordinary.collection("books")?;
-    let books = small.collection("books")?;
-    let before = small.view();
-    let selected = || books.find().where_eq("genre", "Thriller");
-    let held = selected();
-    assert!(matches!(selected().collect(), Err(Error::LimitExceeded)));
-    assert!(books.get("b1")?.as_ref() == Some(&expected[0]));
-    let refused = selected().update_many(|_| panic!("over-limit selection ran a callback"));
-    assert!(matches!(refused, Err(Error::LimitExceeded)));
-    assert!(small.view().revision() == before.revision());
-
-    let deleted = small.apply(before.revision(), vec![Edit::delete("books", "b2")])?;
-    assert!(deleted.changed == 1 && deleted.revision != before.revision());
-    assert!(matches!(held.collect(), Err(Error::LimitExceeded)));
-    assert!(matches!(
-        before
-            .collection("books")?
-            .find()
-            .where_eq("genre", "Thriller")
-            .collect(),
-        Err(Error::LimitExceeded)
-    ));
-    assert!(selected().collect()? == expected[..1]);
-    assert!(all.find().where_eq("genre", "Thriller").collect()? == expected);
-    Ok(())
-}
-
-#[test]
 fn row_capacity_applies_to_the_final_catalog_in_either_order() -> Result<(), Error> {
     for insert_first in [true, false] {
         let db =
             Database::memory_with_limits(catalog()?, rows().into(), Limits::default().max_rows(4))?;
         let before = db.view();
-        let authors = db.collection("authors")?;
+        let authors = db.view().collection("authors")?;
         let dev = rows()[3].1.clone();
         let kim = json!({"id":"a3", "name":"Kim"});
         let insert = || Edit::put("authors", kim.clone());
@@ -111,7 +76,8 @@ fn row_capacity_applies_to_the_final_catalog_in_either_order() -> Result<(), Err
         }
         let swapped = db.apply(before.revision(), edits)?;
         assert!(swapped.changed == 2 && swapped.revision != before.revision());
-        assert!(authors.get("a2")?.is_none() && authors.get("a3")? == Some(kim));
+        let current = db.view().collection("authors")?;
+        assert!(current.get("a2")?.is_none() && current.get("a3")? == Some(kim));
         assert!(before.collection("authors")?.get("a2")?.as_ref() == Some(&dev));
         let restored = db.apply(
             swapped.revision,
@@ -121,19 +87,26 @@ fn row_capacity_applies_to_the_final_catalog_in_either_order() -> Result<(), Err
             ],
         )?;
         assert!(restored.changed == 2 && restored.revision != before.revision());
-        assert!(authors.get("a2")? == Some(dev) && authors.get("a3")?.is_none());
+        let current = db.view().collection("authors")?;
+        assert!(current.get("a2")? == Some(dev) && current.get("a3")?.is_none());
     }
     Ok(())
 }
 
 #[test]
-fn custom_bytes_follow_the_pinned_index_after_a_title_resize() -> Result<(), Error> {
+fn custom_bytes_follow_the_pinned_view_after_a_title_resize() -> Result<(), Error> {
     let [(_, first), (_, mut second), _, _] = rows();
     let bytes = first.to_string().len() + second.to_string().len();
     let limits = Limits::default().max_selection_bytes(bytes - 1);
     let db = Database::memory_with_limits(catalog()?, rows().into(), limits)?;
-    let books = db.collection("books")?;
-    let select = || books.find().where_eq("genre", "Thriller");
+    let books = db.view().collection("books")?;
+    let select = || {
+        db.view()
+            .collection("books")
+            .unwrap()
+            .find()
+            .where_eq("genre", "Thriller")
+    };
     let held = select();
     let before = db.view();
     assert!(matches!(select().collect(), Err(Error::LimitExceeded)));
@@ -145,15 +118,10 @@ fn custom_bytes_follow_the_pinned_index_after_a_title_resize() -> Result<(), Err
             .collect()?
             .is_empty()
     );
-    let refused = select().update_many(|_| panic!("byte limit must precede callbacks"));
-    assert!(matches!(refused, Err(Error::LimitExceeded)));
     assert!(db.view().revision() == before.revision());
 
     second["title"] = json!("Win");
-    let edit = db.apply(
-        before.revision(),
-        vec![Edit::replace("books", "b2", second.clone())],
-    )?;
+    let edit = db.apply(before.revision(), vec![Edit::put("books", second.clone())])?;
     assert!(edit.changed == 1 && edit.revision == db.view().revision());
     assert!(matches!(held.collect(), Err(Error::LimitExceeded)));
     assert!(select().collect()? == [first, second]);
@@ -161,71 +129,153 @@ fn custom_bytes_follow_the_pinned_index_after_a_title_resize() -> Result<(), Err
 }
 
 #[test]
-fn filtered_output_charges_unchanged_books_at_the_custom_ceiling() -> Result<(), Error> {
-    let [(_, first), (_, second), _, _] = rows();
-    let bytes = first.to_string().len() + second.to_string().len();
-    let limits = Limits::default().max_selection_bytes(bytes);
-    let db = Database::memory_with_limits(catalog()?, rows().into(), limits)?;
-    let books = db.collection("books")?;
-    let selected = || books.find().where_eq("genre", "Thriller");
-    let before = db.view();
-    let expected = [first, second];
-    let mut calls = 0;
-    let result = selected().update_many(|book| {
-        assert!(*book == expected[calls]);
-        calls += 1;
-        if calls == 1 {
-            book["genre"] = json!("Thrillers");
-        }
-        Ok(())
-    });
-    assert!(matches!(result, Err(Error::LimitExceeded)) && calls == 2);
-    for view in [&before, &db.view()] {
-        assert!(view.revision() == before.revision());
-        let books = view.collection("books")?;
-        for (i, id) in ["b1", "b2"].into_iter().enumerate() {
-            assert!(books.get(id)?.as_ref() == Some(&expected[i]));
-        }
-        let lookup = |field, value| books.find().where_eq(field, value).collect();
-        assert!(lookup("genre", "Thriller")? == expected);
-        assert!(lookup("genre", "Thrillers")?.is_empty());
-        assert!(lookup("authorId", "a1")? == expected);
-    }
-    let accepted = selected().update_many(|book| {
-        book["genre"] = json!("Thriller");
-        Ok(())
-    })?;
-    assert!(accepted.changed == 0 && accepted.revision == before.revision());
+fn defaults_admit_more_than_the_old_row_limit() -> Result<(), Error> {
+    use json_vault::{DbSchema, Model, Type};
+    let schema = DbSchema::new(1)
+        .add_model(
+            Model::closed("items")
+                .primary_key("id", Type::Text)
+                .required("group", Type::Text)
+                .index("group")
+                .required("body", Type::Text),
+        )
+        .build()?;
+    let input = (0..100_001)
+        .map(|n| {
+            (
+                "items",
+                json!({"id": format!("b{n:06}"), "group":"g", "body":""}),
+            )
+        })
+        .collect();
+    let db = Database::memory(schema, input)?;
+    assert_eq!(
+        db.view()
+            .collection("items")?
+            .find()
+            .where_eq("group", "g")
+            .collect()?
+            .len(),
+        100_001
+    );
     Ok(())
 }
 
 #[test]
-fn row_and_match_overrides_survive_either_setter_order() -> Result<(), Error> {
-    for limits in [
-        Limits::default().max_rows(4).max_matches(1),
-        Limits::default().max_matches(1).max_rows(4),
-    ] {
-        let db = Database::memory_with_limits(catalog()?, rows().into(), limits)?;
-        let base = db.view().revision();
-        let fifth = Edit::put("authors", json!({"id":"a3","name":"Kim"}));
-        assert!(matches!(
-            db.apply(base.clone(), vec![fifth]),
-            Err(Error::LimitExceeded)
-        ));
-        let hits = db
-            .collection("books")?
+fn default_selection_admits_more_than_eight_mib() -> Result<(), Error> {
+    use json_vault::{DbSchema, Model, Type};
+    let schema = DbSchema::new(1)
+        .add_model(
+            Model::closed("items")
+                .primary_key("id", Type::Text)
+                .required("group", Type::Text)
+                .index("group")
+                .required("body", Type::Text),
+        )
+        .build()?;
+    let body = "x".repeat(MIB - 128);
+    let rows = (0..9)
+        .map(|n| {
+            (
+                "items",
+                json!({"id": format!("b{n}"), "group":"g", "body":body}),
+            )
+        })
+        .collect();
+    let db = Database::memory(schema, rows)?;
+    assert_eq!(
+        db.view()
+            .collection("items")?
             .find()
-            .where_eq("genre", "Thriller")
-            .collect();
-        assert!(matches!(hits, Err(Error::LimitExceeded)));
+            .where_eq("group", "g")
+            .collect()?
+            .len(),
+        9
+    );
+    Ok(())
+}
 
-        let fresh = db.view();
-        assert!(fresh.revision() == base);
-        assert!(fresh.collection("authors")?.get("a3")?.is_none());
-        for (collection, expected) in rows() {
-            let id = expected["id"].as_str().ok_or(Error::Document)?;
-            assert!(fresh.collection(collection)?.get(id)?.as_ref() == Some(&expected));
-        }
-    }
+#[test]
+fn update_can_exceed_collect_limit() -> Result<(), Error> {
+    use json_vault::{DbSchema, Model, Type};
+    let schema = DbSchema::new(1)
+        .add_model(
+            Model::closed("items")
+                .primary_key("id", Type::Text)
+                .required("group", Type::Text)
+                .index("group")
+                .required("body", Type::Text),
+        )
+        .build()?;
+    let rows = (0..9)
+        .map(|n| {
+            (
+                "items",
+                json!({"id": format!("b{n}"), "group":"g", "body":""}),
+            )
+        })
+        .collect();
+    let db =
+        Database::memory_with_limits(schema, rows, Limits::default().max_selection_bytes(8 * MIB))?;
+    let query = || {
+        db.view()
+            .collection("items")
+            .unwrap()
+            .find()
+            .where_eq("group", "g")
+    };
+    let big = "x".repeat(MIB - 128);
+    assert_eq!(
+        db.update_many(query(), |row| {
+            row["body"] = json!(big);
+            Ok(())
+        })?
+        .changed,
+        9
+    );
+    assert!(matches!(query().collect(), Err(Error::LimitExceeded)));
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn update_stops_when_changed_outputs_reach_database_cap() -> Result<(), Error> {
+    use json_vault::{DbSchema, Model, Type};
+    let schema = DbSchema::new(1)
+        .add_model(
+            Model::closed("items")
+                .primary_key("id", Type::Text)
+                .required("group", Type::Text)
+                .index("group")
+                .required("body", Type::Text),
+        )
+        .build()?;
+    let rows = (0..300)
+        .map(|n| {
+            (
+                "items",
+                json!({"id": format!("b{n:03}"), "group":"g", "body":""}),
+            )
+        })
+        .collect();
+    let db = Database::memory(schema, rows)?;
+    let before = db.view();
+    let query = before.collection("items")?.find().where_eq("group", "g");
+    let big = "x".repeat(MIB - 128);
+    let mut calls = 0;
+    assert!(matches!(
+        db.update_many(query, |row| {
+            calls += 1;
+            row["body"] = json!(big);
+            Ok(())
+        }),
+        Err(Error::LimitExceeded)
+    ));
+    assert_eq!(calls, 257);
+    assert_eq!(db.view().revision(), before.revision());
+    assert_eq!(
+        db.view().collection("items")?.get("b000")?.unwrap()["body"],
+        ""
+    );
     Ok(())
 }

@@ -162,13 +162,7 @@ impl Layout {
     ) -> Result<Self> {
         bounded(raw.len(), MANIFEST)?;
         let bytes = raw.strip_suffix(b"\n").ok_or(Damaged)?;
-        let mut m = serialization::canonical(bytes, true).map_err(|e| {
-            if e == serialization::parse::Fault::Limit {
-                VaultError::Limits
-            } else {
-                Damaged
-            }
-        })?;
+        let mut m = serialization::canonical(bytes).map_err(|_| Damaged)?;
         supported(&m["format"])?;
         let encrypted = m.get("encryption").is_some();
         if encrypted != password.is_some() {

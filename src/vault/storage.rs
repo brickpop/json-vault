@@ -35,6 +35,7 @@ fn corrupt_existing_object() {
     assert!(
         fresh
             .db()
+            .view()
             .collection("items")
             .unwrap()
             .get("a")
@@ -194,6 +195,7 @@ fn encrypted_part_reuse_and_upgrades() {
         for (id, value) in [("451", "same"), ("a", "edit"), ("b", "B")] {
             assert_eq!(
                 v.db()
+                    .view()
                     .collection("manifest")
                     .unwrap()
                     .get(id)

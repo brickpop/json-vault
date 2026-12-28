@@ -104,7 +104,14 @@ fn text_repository(root: &Path) -> crate::Vault {
     let copy = root.join("copy");
     let v = Vault::open(&copy, text(), Options::plain()).unwrap();
     let id = "a21";
-    let mut row = v.db().collection("a-b").unwrap().get(id).unwrap().unwrap();
+    let mut row = v
+        .db()
+        .view()
+        .collection("a-b")
+        .unwrap()
+        .get(id)
+        .unwrap()
+        .unwrap();
     row["n"] = json!(1);
     v.db()
         .apply(v.db().view().revision(), vec![Edit::put("a-b", row)])
@@ -119,6 +126,7 @@ fn git_directory_order() {
     let v = text_repository(tmp.path());
     assert_eq!(
         v.db()
+            .view()
             .collection("a-b")
             .unwrap()
             .get("a21")
@@ -126,7 +134,15 @@ fn git_directory_order() {
             .unwrap()["n"],
         1
     );
-    assert!(v.db().collection("a").unwrap().get("x").unwrap().is_some());
+    assert!(
+        v.db()
+            .view()
+            .collection("a")
+            .unwrap()
+            .get("x")
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]

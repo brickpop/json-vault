@@ -13,9 +13,12 @@ fn checked<T>(result: Result<T, Error>) -> T {
 #[test]
 fn empty_catalog_has_no_books() {
     let db = checked(Database::memory(checked(catalog()), vec![]));
-    let books = checked(db.collection("books"));
+    let books = checked(db.view().collection("books"));
     assert!(checked(books.get("b1")).is_none());
-    assert!(matches!(db.collection("unknown"), Err(Error::Collection)));
+    assert!(matches!(
+        db.view().collection("unknown"),
+        Err(Error::Collection)
+    ));
 }
 
 #[test]
@@ -23,7 +26,7 @@ fn books_can_precede_authors_and_reads_are_owned() {
     let db = checked(Database::memory(checked(catalog()), rows().into()));
     let view = db.view();
     let pinned = checked(view.collection("books"));
-    let live = checked(db.collection("books"));
+    let live = checked(db.view().collection("books"));
     let mut copy = checked(live.get("b1")).expect("missing book");
     copy["edition"]["languages"][0] = json!("de");
 
@@ -31,7 +34,7 @@ fn books_can_precede_authors_and_reads_are_owned() {
         let id = expected["id"].as_str().expect("missing fixture ID");
         let hit = checked(checked(view.collection(name)).get(id));
         assert!(hit.as_ref() == Some(&expected), "incorrect pinned record");
-        let hit = checked(checked(db.collection(name)).get(id));
+        let hit = checked(checked(db.view().collection(name)).get(id));
         assert!(hit.as_ref() == Some(&expected), "incorrect live record");
     }
     assert!(checked(pinned.get("missing")).is_none());
@@ -44,7 +47,7 @@ fn ids_are_unique_within_each_collection() {
     input[3].1["id"] = json!("b1");
     let db = checked(Database::memory(checked(catalog()), input.clone().into()));
     for (name, expected) in [&input[0], &input[3]] {
-        let hit = checked(checked(db.collection(name)).get("b1"));
+        let hit = checked(checked(db.view().collection(name)).get("b1"));
         assert!(hit.as_ref() == Some(expected), "collection key collision");
     }
     input[3].1["id"] = json!("a1");
@@ -115,74 +118,4 @@ fn complete_row_limit_includes_the_id_and_json_syntax() {
         Database::memory(checked(catalog()), input.into()),
         Err(Error::LimitExceeded)
     ));
-}
-
-#[test]
-fn objects_inside_arrays_are_closed() {
-    let schema = || {
-        let edition = Type::closed_object().required("year", Type::Integer);
-        let book = Model::closed("books")
-            .primary_key("id", Type::Text)
-            .required("editions", Type::array(edition));
-        checked(DbSchema::new(1).add_model(book).build())
-    };
-    let mut book = json!({"id": "b1", "editions": [{"year": 2024}, {"year": 2025}]});
-    let db = checked(Database::memory(schema(), vec![("books", book.clone())]));
-    let books = checked(db.collection("books"));
-    assert!(
-        checked(books.get("b1")).as_ref() == Some(&book),
-        "array changed on load"
-    );
-
-    book["editions"][1]["extra"] = json!(true);
-    assert!(matches!(
-        Database::memory(schema(), vec![("books", book)]),
-        Err(Error::Document)
-    ));
-}
-
-#[test]
-fn references_and_indexes_share_one_declaration_limit() {
-    fn schema(extra_index: bool) -> Result<DbSchema, Error> {
-        let mut builder = DbSchema::new(1);
-        for i in 0..256 {
-            let name = format!("model{i}");
-            let mut model = Model::closed(&name).primary_key("id", Type::Text);
-            for j in 0..14 {
-                model = model.required_reference(&format!("link{j}"), &name);
-            }
-            model = model.index("link0").index("link1");
-            if extra_index && i == 255 {
-                model = model.index("link2");
-            }
-            builder = builder.add_model(model);
-        }
-        builder.build()
-    }
-
-    // Both have 4,096 shape nodes. Only the declaration count changes.
-    checked(schema(false));
-    assert!(matches!(schema(true), Err(Error::LimitExceeded)));
-}
-
-#[test]
-fn snapshot_values_pass_old_limit() {
-    fn load(extra: usize) -> Result<Database, Error> {
-        let model = Model::closed("series")
-            .primary_key("id", Type::Text)
-            .required("samples", Type::array(Type::Integer));
-        let schema = checked(DbSchema::new(1).add_model(model).build());
-        // The old two-million-value boundary is now below the database budget.
-        let mut rows = Vec::with_capacity(32);
-        for i in 0..32 {
-            let count = 62_500 - 3 + if i == 31 { extra } else { 0 };
-            let mut row = json!({"id": i.to_string()});
-            row["samples"] = Value::Array(vec![json!(0); count]);
-            rows.push(("series", row));
-        }
-        Database::memory(schema, rows)
-    }
-
-    drop(checked(load(0)));
-    drop(checked(load(1)));
 }

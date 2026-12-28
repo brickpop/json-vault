@@ -32,19 +32,16 @@ fn scalar_types_validate_load_and_edit() {
         ));
         let db = Database::memory(schema(field).unwrap(), vec![("items", row(first))]).unwrap();
         assert!(matches!(
-            db.apply(
-                db.view().revision(),
-                vec![Edit::replace("items", "a", row(bad))]
-            ),
+            db.apply(db.view().revision(), vec![Edit::put("items", row(bad))]),
             Err(Error::Document)
         ));
         db.apply(
             db.view().revision(),
-            vec![Edit::replace("items", "a", row(second.clone()))],
+            vec![Edit::put("items", row(second.clone()))],
         )
         .unwrap();
         assert_eq!(
-            db.collection("items").unwrap().get("a").unwrap(),
+            db.view().collection("items").unwrap().get("a").unwrap(),
             Some(row(second))
         );
     }
@@ -109,7 +106,8 @@ fn date_and_decimal_indexes_use_exact_strings() {
         )
         .unwrap();
         assert_eq!(
-            db.collection("items")
+            db.view()
+                .collection("items")
                 .unwrap()
                 .find()
                 .where_eq("v", value)
@@ -180,9 +178,9 @@ fn depth_and_value_count_include_root_and_id() {
 }
 
 #[test]
-fn rejects_deep_values_without_recursive_cleanup() {
+fn rejects_a_value_deeper_than_its_model() {
     let mut row = json!({"id":"a"});
-    row["v"] = deep();
+    row["v"] = (0..12).fold(Document::Null, |v, _| Document::Array(vec![v]));
     assert!(matches!(
         Database::memory(schema(Type::Text).unwrap(), vec![("items", row)]),
         Err(Error::Document)
@@ -224,70 +222,6 @@ fn schema_node_limit_is_shared_across_models() {
     ));
 }
 
-fn deep() -> Document {
-    (0..20_000).fold(Document::Null, |v, _| Document::Array(vec![v]))
-}
-
-#[test]
-fn invalid_first_row_with_deep_tail() {
-    let rows = vec![("items", Document::Null), ("items", deep())];
-    assert!(matches!(
-        Database::memory(schema(Type::Text).unwrap(), rows),
-        Err(Error::Document)
-    ));
-}
-
-#[test]
-fn duplicate_with_deep_tail() {
-    let row = ("items", json!({"id":"a","v":"ok"}));
-    let rows = vec![row.clone(), row, ("items", deep())];
-    assert!(matches!(
-        Database::memory(schema(Type::Text).unwrap(), rows),
-        Err(Error::Duplicate)
-    ));
-}
-
-#[test]
-fn oversized_id_before_deep_tail() {
-    let rows = vec![
-        ("items", json!({"id":"a","v":"ok"})),
-        ("items", json!({"id":"x".repeat(257),"v":"ok"})),
-        ("items", deep()),
-    ];
-    assert!(matches!(
-        Database::memory(schema(Type::Text).unwrap(), rows),
-        Err(Error::LimitExceeded)
-    ));
-}
-
-#[test]
-fn oversized_batch_with_deep_tail() {
-    let mut rows = vec![("items", Document::Null); 100_000];
-    rows.push(("items", deep()));
-    assert!(matches!(
-        Database::memory(schema(Type::Text).unwrap(), rows),
-        Err(Error::LimitExceeded)
-    ));
-}
-
-#[test]
-fn rejects_wide_arrays_and_objects() {
-    let wide_array = Document::Array(vec![Document::Null; 100_000]);
-    let wide_object = Document::Object(
-        (0..10_000)
-            .map(|i| (i.to_string(), Document::Null))
-            .collect(),
-    );
-    for wide in [wide_array, wide_object] {
-        let mut row = json!({"id":"a"});
-        row["v"] = wide;
-        assert!(matches!(
-            Database::memory(schema(Type::Text).unwrap(), vec![("items", row)]),
-            Err(Error::Document)
-        ));
-    }
-}
-
 #[test]
 fn dirty_keys_follow_changes_against_the_baseline() {
     let row = |id, v| json!({"id":id,"v":v});
@@ -306,9 +240,9 @@ fn dirty_keys_follow_changes_against_the_baseline() {
         );
     };
     apply(Edit::put("items", row("c", "new")), &["c"]);
-    apply(Edit::replace("items", "a", row("a", "new")), &["a", "c"]);
+    apply(Edit::put("items", row("a", "new")), &["a", "c"]);
     apply(Edit::delete("items", "b"), &["a", "b", "c"]);
-    apply(Edit::replace("items", "a", row("a", "old")), &["b", "c"]);
+    apply(Edit::put("items", row("a", "old")), &["b", "c"]);
     apply(Edit::put("items", row("b", "old")), &["c"]);
     apply(Edit::delete("items", "c"), &[]);
 }

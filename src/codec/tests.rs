@@ -93,13 +93,23 @@ fn vectors() {
         let db = load(fixture(&format!("notes-{mode}")), notes(), encrypted, None).unwrap();
         for (id, value) in [("n1", "Buy bread"), ("n2", "Call Ada")] {
             assert_eq!(
-                db.collection("notes").unwrap().get(id).unwrap().unwrap(),
+                db.view()
+                    .collection("notes")
+                    .unwrap()
+                    .get(id)
+                    .unwrap()
+                    .unwrap(),
                 json!({"id":id,"text":value})
             );
         }
         let db = load(fixture(&format!("text-{mode}")), text(), encrypted, None).unwrap();
         assert_eq!(
-            db.collection("a").unwrap().get("x").unwrap().unwrap(),
+            db.view()
+                .collection("a")
+                .unwrap()
+                .get("x")
+                .unwrap()
+                .unwrap(),
             json!({"id":"x"})
         );
         for id in ["q\"\\é", "a21", "a21!", "～201", "😀541"] {
@@ -109,7 +119,12 @@ fn vectors() {
                 ("", "", i64::MIN)
             };
             assert_eq!(
-                db.collection("a-b").unwrap().get(id).unwrap().unwrap(),
+                db.view()
+                    .collection("a-b")
+                    .unwrap()
+                    .get(id)
+                    .unwrap()
+                    .unwrap(),
                 json!({"schlüssel":id,"～":s,"😀":t,"n":n,"o":{"a":1,"b":2}})
             );
         }
@@ -120,7 +135,8 @@ fn vectors() {
     ] {
         let db = load(fixture(name), catalog(), true, parent.as_deref()).unwrap();
         assert_eq!(
-            db.collection("authors")
+            db.view()
+                .collection("authors")
                 .unwrap()
                 .get("a1")
                 .unwrap()
@@ -129,7 +145,12 @@ fn vectors() {
         );
         for (id, title) in [("b1", title), ("b2", "Waves")] {
             assert_eq!(
-                db.collection("books").unwrap().get(id).unwrap().unwrap(),
+                db.view()
+                    .collection("books")
+                    .unwrap()
+                    .get(id)
+                    .unwrap()
+                    .unwrap(),
                 json!({"id":id,"title":title,"authorId":"a1"})
             );
         }
@@ -142,6 +163,7 @@ fn vectors() {
     assert_eq!(
         load(files.clone(), schema, false, None)
             .unwrap()
+            .view()
             .collection("pairs")
             .unwrap()
             .get("x")
@@ -177,14 +199,19 @@ fn refused() {
         } else {
             text()
         };
+        let expected = if matches!(name.as_str(), "number-decimal" | "number-too-large") {
+            Schema(Error::Document)
+        } else {
+            Damaged
+        };
         assert_eq!(
             load(files, schema, name.starts_with("encrypted-"), None).err(),
-            Some(Damaged),
+            Some(expected),
             "{name}"
         );
         count += 1;
     }
-    assert_eq!(count, 35);
+    assert_eq!(count, 40);
 }
 
 fn encode_files(db: &Database, keys: Option<&Keys>) -> Blobs {
@@ -227,7 +254,7 @@ fn complete_manifest_collection_limit() {
         files.insert(HEADER.into(), bytes);
         assert_eq!(
             load(files, schema.clone(), access.is_some(), None).err(),
-            Some(VaultError::Limits)
+            Some(Damaged)
         );
     }
 }
@@ -261,6 +288,7 @@ fn same_documents_and_limits() {
         assert_eq!(
             load(files, notes(), encrypted, None)
                 .unwrap()
+                .view()
                 .collection("notes")
                 .unwrap()
                 .get(&id)
@@ -414,7 +442,7 @@ fn new_types_have_distinct_schema_bindings() {
             vec![],
         )
         .unwrap();
-        crate::serialization::binding(&db.0.snapshot())
+        db.0.snapshot().binding.clone()
     };
     let names = [Type::Text, Type::Boolean, Type::Date, Type::Decimal].map(binding);
     for (i, first) in names.iter().enumerate() {
@@ -447,7 +475,7 @@ fn scalar_documents() {
     for k in [None, Some(&keys)] {
         let db = load(encode_files(&db, k), scalar_catalog(), k.is_some(), None).unwrap();
         assert_eq!(
-            db.collection("items").unwrap().get("a").unwrap(),
+            db.view().collection("items").unwrap().get("a").unwrap(),
             Some(scalar_row())
         );
     }
@@ -521,5 +549,30 @@ fn stored_document_boundaries() {
                 Some(VaultError::Limits)
             );
         }
+    }
+}
+
+#[test]
+fn loader_requires_exact_collection_names() {
+    let schema = catalog();
+    let db = Database::memory(schema.clone(), vec![]).unwrap();
+    let files = encode_files(&db, None);
+    assert!(load(files.clone(), schema.clone(), false, None).is_ok());
+    for extra in [false, true] {
+        let mut changed = files.clone();
+        let mut manifest: Value = serde_json::from_slice(&changed[HEADER]).unwrap();
+        if extra {
+            manifest["collections"]["extra"] = json!(hex(Sha256::digest([])));
+        } else {
+            manifest["collections"]
+                .as_object_mut()
+                .unwrap()
+                .remove("books");
+        }
+        changed.insert(HEADER.into(), line(manifest));
+        assert_eq!(
+            load(changed, schema.clone(), false, None).err(),
+            Some(Damaged)
+        );
     }
 }

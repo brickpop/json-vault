@@ -68,7 +68,7 @@ fn list_and_page_in_id_order() -> Result<(), Error> {
 #[test]
 fn cursor_count_and_exhaustion() -> Result<(), Error> {
     let db = database();
-    let items = db.collection("items")?;
+    let items = db.view().collection("items")?;
     assert_eq!(items.find().iter()?.count(), 5);
     assert_eq!(items.find().after("b").iter()?.count(), 3);
     let mut cursor = items.find().iter()?;
@@ -90,7 +90,7 @@ struct Item {
 fn a_deleted_cursor_and_typed_page() -> Result<(), Error> {
     let db = database();
     db.apply(db.view().revision(), vec![Edit::delete("items", "c")])?;
-    let items = db.collection("items")?;
+    let items = db.view().collection("items")?;
     assert_eq!(ids(items.find().after("c").collect()?), ["d", "e"]);
     let page: Vec<Item> = items
         .find()
@@ -112,32 +112,21 @@ fn a_deleted_cursor_and_typed_page() -> Result<(), Error> {
 }
 
 #[test]
-fn invalid_bounds_and_repeated_options_are_refused() -> Result<(), Error> {
+fn empty_bound_starts_at_beginning_and_repeated_options_are_refused() -> Result<(), Error> {
     let db = database();
-    let items = db.collection("items")?;
-    assert!(matches!(
-        items.find().after("").iter(),
-        Err(Error::InvalidBound)
-    ));
-    assert!(matches!(
-        items.find().after(&"x".repeat(257)).iter(),
-        Err(Error::LimitExceeded)
-    ));
-    assert!(matches!(
-        items.find().after(&"x".repeat(257)).after("a").iter(),
-        Err(Error::LimitExceeded)
-    ));
-    assert!(matches!(
-        items.find().where_eq("missing", "x").iter(),
-        Err(Error::UnsupportedQuery)
-    ));
+    let items = db.view().collection("items")?;
+    assert_eq!(
+        ids(items.find().after("").collect()?),
+        ["a", "b", "c", "d", "e"]
+    );
+    assert!(items.find().after(&"x".repeat(257)).collect()?.is_empty());
     assert!(matches!(
         items.find().after("a").after("b").collect(),
         Err(Error::UnsupportedQuery)
     ));
     for query in [items.find(), items.find().where_eq("group", "x").after("a")] {
         assert!(matches!(
-            query.update_many(|_| panic!("paging ran a write callback")),
+            db.update_many(query, |_| panic!("paging ran a write callback")),
             Err(Error::UnsupportedQuery)
         ));
     }
@@ -151,11 +140,9 @@ fn bounded_collect_refuses_a_whole_oversized_result() -> Result<(), Error> {
     let db = Database::memory_with_limits(
         schema(),
         rows.into_iter().map(|row| ("items", row)).collect(),
-        Limits::default()
-            .max_matches(2)
-            .max_selection_bytes(one_row_bytes),
+        Limits::default().max_selection_bytes(one_row_bytes),
     )?;
-    let items = db.collection("items")?;
+    let items = db.view().collection("items")?;
     assert!(matches!(items.find().collect(), Err(Error::LimitExceeded)));
     assert!(matches!(
         items.find().where_eq("group", "x").collect(),
@@ -167,25 +154,6 @@ fn bounded_collect_refuses_a_whole_oversized_result() -> Result<(), Error> {
         ["c"]
     );
 
-    let db = Database::memory_with_limits(
-        schema(),
-        [row("a", "x"), row("b", "x"), row("c", "x")]
-            .into_iter()
-            .map(|row| ("items", row))
-            .collect(),
-        Limits::default().max_matches(2),
-    )?;
-    let items = db.collection("items")?;
-    assert!(matches!(items.find().collect(), Err(Error::LimitExceeded)));
-    assert_eq!(
-        ids(items
-            .find()
-            .where_eq("group", "x")
-            .iter()?
-            .take(2)
-            .collect()),
-        ["a", "b"]
-    );
     Ok(())
 }
 
@@ -193,6 +161,7 @@ fn bounded_collect_refuses_a_whole_oversized_result() -> Result<(), Error> {
 fn held_cursor_keeps_its_snapshot_during_an_edit() -> Result<(), Error> {
     let db = database();
     let cursor = db
+        .view()
         .collection("items")?
         .find()
         .where_eq("group", "x")
@@ -204,6 +173,7 @@ fn held_cursor_keeps_its_snapshot_during_an_edit() -> Result<(), Error> {
     assert_eq!(ids(cursor.collect()), ["a", "b", "d"]);
     assert_eq!(
         ids(db
+            .view()
             .collection("items")?
             .find()
             .where_eq("group", "x")

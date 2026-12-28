@@ -10,17 +10,13 @@ pub(crate) struct Migration {
     pub rows: BTreeMap<String, Vec<Transform>>,
 }
 
-/// A complete replacement declaration with explicit renames.
-pub struct Restatement {
+/// Changes from a named predecessor.
+pub struct Version {
     previous: DbSchema,
     n: u32,
     added: Vec<Model>,
     migration: Migration,
     duplicate: bool,
-}
-/// Changes from a named predecessor.
-pub struct Version {
-    changes: Restatement,
     removed: Vec<String>,
     edits: BTreeMap<String, ModelChanges>,
 }
@@ -124,17 +120,8 @@ impl ModelChanges {
     }
 }
 
-impl Restatement {
-    /// Validate the complete replacement against its predecessor.
-    pub fn build(self) -> Result<DbSchema, Error> {
-        Version {
-            changes: self,
-            removed: vec![],
-            edits: BTreeMap::new(),
-        }
-        .apply(true)
-    }
-    /// Declare a complete model for this version.
+impl Version {
+    /// Add a new empty collection.
     pub fn add_model(mut self, m: Model) -> Self {
         self.added.push(m);
         self
@@ -175,31 +162,6 @@ impl Restatement {
     }
 }
 impl Version {
-    /// Add a new empty collection.
-    pub fn add_model(mut self, m: Model) -> Self {
-        self.changes = self.changes.add_model(m);
-        self
-    }
-    /// Rename a collection and redirect its references.
-    pub fn rename_model(mut self, old: &str, new: &str) -> Self {
-        self.changes = self.changes.rename_model(old, new);
-        self
-    }
-    /// Rename a top-level field and its index using the new collection name.
-    pub fn rename_field(mut self, c: &str, old: &str, new: &str) -> Self {
-        self.changes = self.changes.rename_field(c, old, new);
-        self
-    }
-    /// Convert known values and reject the rest. Preserve the ID and change only
-    /// the row. Open can still fail after this function returns.
-    pub fn change_rows(
-        mut self,
-        c: &str,
-        f: impl Fn(&mut Document) -> Result<(), Error> + Send + Sync + 'static,
-    ) -> Self {
-        self.changes = self.changes.change_rows(c, f);
-        self
-    }
     /// Remove an existing collection and its rows.
     pub fn drop_model(mut self, c: &str) -> Self {
         self.removed.push(c.into());
@@ -233,40 +195,28 @@ impl Predecessor {
     /// ```
     pub fn version(self, n: u32) -> Version {
         Version {
-            changes: self.restate(n),
-            removed: vec![],
-            edits: BTreeMap::new(),
-        }
-    }
-    /// List complete models. Omitted fields and collections are removed.
-    ///
-    /// ```compile_fail
-    /// use json_vault::DbSchema;
-    /// fn invalid(v1:&DbSchema){DbSchema::from(v1).restate(2).drop_model("books");}
-    /// ```
-    pub fn restate(self, n: u32) -> Restatement {
-        Restatement {
             previous: self.0,
             n,
             added: vec![],
             migration: Migration::default(),
             duplicate: false,
+            removed: vec![],
+            edits: BTreeMap::new(),
         }
     }
 }
 impl Version {
     /// Validate all changes and keep the predecessor for opening older vaults.
     pub fn build(self) -> Result<DbSchema, Error> {
-        self.apply(false)
-    }
-    fn apply(self, full: bool) -> Result<DbSchema, Error> {
-        let Restatement {
+        let Self {
             previous,
             n,
             added,
             migration,
             duplicate,
-        } = self.changes;
+            removed,
+            edits,
+        } = self;
         if n <= previous.version || duplicate {
             return Err(Schema);
         }
@@ -313,23 +263,21 @@ impl Version {
         for m in added {
             let model = m.0?;
             if migration.models.contains_key(&model.collection)
-                || (!full && aligned.contains_key(&model.collection))
+                || aligned.contains_key(&model.collection)
             {
                 return Err(Schema);
             }
             next = next.add_model(Model(Ok(model)));
         }
-        if !full {
-            let mut kept = aligned.clone();
-            for c in self.removed {
-                kept.remove(&c).ok_or(Schema)?;
-            }
-            for (c, changes) in self.edits {
-                changes.apply(kept.get_mut(&c).ok_or(Schema)?)?;
-            }
-            for m in kept.into_values() {
-                next = next.add_model(Model(Ok(m)))
-            }
+        let mut kept = aligned.clone();
+        for c in removed {
+            kept.remove(&c).ok_or(Schema)?;
+        }
+        for (c, changes) in edits {
+            changes.apply(kept.get_mut(&c).ok_or(Schema)?)?;
+        }
+        for m in kept.into_values() {
+            next = next.add_model(Model(Ok(m)))
         }
         let next = next.finish(Some((previous, migration)))?;
         let migration = &next.previous.as_ref().unwrap().1;

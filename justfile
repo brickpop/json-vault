@@ -1,11 +1,7 @@
 # List the available tasks
 [group('project')]
-default:
+help:
     @just --list --unsorted
-
-# List the available tasks
-[group('project')]
-help: default
 
 # Check formatting and lint native and WebAssembly targets
 [group('project')]

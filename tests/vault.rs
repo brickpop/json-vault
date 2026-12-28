@@ -38,6 +38,7 @@ fn put(v: &Vault, s: &str) {
 }
 fn get(v: &Vault) -> String {
     v.db()
+        .view()
         .collection("books")
         .unwrap()
         .get("1")
@@ -94,6 +95,7 @@ fn round_trip() {
             assert!(
                 empty
                     .db()
+                    .view()
                     .collection("books")
                     .unwrap()
                     .get("1")
@@ -131,13 +133,10 @@ fn conflict_reapply_and_missing_delete() {
     let fresh = Vault::open(&p, schema(), Options::plain()).unwrap();
     let changes = v.changes();
     assert_eq!(changes.len(), 2 * count);
-    assert_eq!(
-        apply(&fresh, changes.into_iter().map(Into::into).collect()),
-        2 * count - 1
-    );
+    assert_eq!(apply(&fresh, changes), 2 * count - 1);
     fresh.save().unwrap();
     let db = Vault::open(&p, schema(), Options::plain()).unwrap();
-    let books = db.db().collection("books").unwrap();
+    let books = db.db().view().collection("books").unwrap();
     for i in 0..count {
         assert!(books.get(&format!("a{i}")).unwrap().is_none());
         assert!(books.get(&format!("b{i}")).unwrap().is_some());
@@ -248,6 +247,7 @@ fn maximum_collections() {
             Vault::open(&p, schema(), opts())
                 .unwrap()
                 .db()
+                .view()
                 .collection(&collection)
                 .unwrap()
                 .get("1")
@@ -475,3 +475,56 @@ fn error_source_preserves_app_label() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "vault/permissions.rs"]
 mod permissions;
+
+#[test]
+fn conflict_edits_can_be_inspected_and_selected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let vault = Vault::create(&path, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    vault
+        .db()
+        .apply(
+            vault.db().view().revision(),
+            vec![
+                Edit::put("books", json!({"id":"1","v":"A"})),
+                Edit::put("books", json!({"id":"2","v":"B"})),
+            ],
+        )
+        .unwrap();
+    vault.save().unwrap();
+    let latest = Vault::open(&path, schema(), Options::plain()).unwrap();
+    let update = Edit::update("books", "1", json!({"v":"new"}));
+    assert!(matches!(&update, Edit::Update { collection, id, fields }
+        if collection == "books" && id == "1" && fields == &json!({"v":"new"})));
+    vault
+        .db()
+        .apply(
+            vault.db().view().revision(),
+            vec![update, Edit::delete("books", "2")],
+        )
+        .unwrap();
+    let changes = vault.changes();
+    assert!(changes.iter().any(|edit| matches!(edit, Edit::Put { collection, document } if collection == "books" && document == &json!({"id":"1","v":"new"}))));
+    assert!(changes.iter().any(
+        |edit| matches!(edit, Edit::Delete { collection, id } if collection == "books" && id == "2")
+    ));
+    let selected = changes
+        .into_iter()
+        .filter(|edit| matches!(edit, Edit::Delete { .. }))
+        .collect();
+    latest
+        .db()
+        .apply(latest.db().view().revision(), selected)
+        .unwrap();
+    assert_eq!(get(&latest), "A");
+    assert!(
+        latest
+            .db()
+            .view()
+            .collection("books")
+            .unwrap()
+            .get("2")
+            .unwrap()
+            .is_none()
+    );
+}

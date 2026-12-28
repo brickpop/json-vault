@@ -1,8 +1,4 @@
-use crate::{
-    Database, Document, Error, Key, Row, State, check_id,
-    schema::NAME,
-    validation::{self, Budget, charge},
-};
+use crate::{Database, Document, Error, Key, Row, State, check_id, validation::Budget};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, TryLockError},
@@ -28,73 +24,54 @@ pub struct Outcome {
     pub revision: Revision,
 }
 
-/// The target ID is explicit for replace and delete. Put derives it from
-/// the model's primary key. Name errors are deferred until admission.
-pub struct Edit {
-    collection: Result<String, Error>,
-    target: Option<Result<String, Error>>,
-    document: Option<Document>,
-}
-
-fn bounded(value: &str) -> Result<String, Error> {
-    if value.len() > NAME {
-        return Err(Error::LimitExceeded);
-    }
-    Ok(value.to_owned())
+/// A replayable row edit. Put replaces a whole row; Update sets top-level
+/// fields; Delete removes a row. Matching the variants exposes conflict edits.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Edit {
+    Put {
+        collection: String,
+        document: Document,
+    },
+    Update {
+        collection: String,
+        id: String,
+        fields: Document,
+    },
+    Delete {
+        collection: String,
+        id: String,
+    },
 }
 impl Edit {
-    // Own the private copy before calling out. Drop also covers a callback
-    // error or unwind with an arbitrarily deep replacement.
-    pub(super) fn transform(
-        collection: &str,
-        id: &str,
-        document: Document,
-        callback: impl FnOnce(&mut Document) -> Result<(), Error>,
-    ) -> Result<Self, Error> {
-        let mut edit = Self::replace(collection, id, document);
-        callback(edit.document.as_mut().unwrap())?;
-        Ok(edit)
-    }
-
+    /// Insert a row or replace the whole row with the same primary key.
     pub fn put(collection: &str, document: Document) -> Self {
-        Self {
-            collection: bounded(collection),
-            target: None,
-            document: Some(document),
+        Self::Put {
+            collection: collection.into(),
+            document,
         }
     }
-    pub fn replace(collection: &str, id: &str, document: Document) -> Self {
-        Self {
-            collection: bounded(collection),
-            target: Some(bounded(id)),
-            document: Some(document),
+    /// Set top-level fields on an existing row. A nested object replaces its whole field.
+    pub fn update(collection: &str, id: &str, fields: Document) -> Self {
+        Self::Update {
+            collection: collection.into(),
+            id: id.into(),
+            fields,
         }
     }
     pub fn delete(collection: &str, id: &str) -> Self {
-        Self {
-            collection: bounded(collection),
-            target: Some(bounded(id)),
-            document: None,
+        Self::Delete {
+            collection: collection.into(),
+            id: id.into(),
         }
     }
 }
-impl Drop for Edit {
-    fn drop(&mut self) {
-        if let Some(value) = self.document.take() {
-            validation::discard(value);
-        }
-    }
-}
-
 pub(super) type Changes = BTreeMap<Key, Option<Arc<Row>>>;
 
 impl Database {
     /// Publish all changes against one current revision. A stale or foreign
     /// token fails even for an empty batch. Missing deletes are no-ops.
     pub fn apply(&self, base: Revision, edits: Vec<Edit>) -> Result<Outcome, Error> {
-        self.write(base, |current| {
-            current.prepare(edits.into_iter().map(Ok), None)
-        })
+        self.write(base, |current| current.prepare(edits.into_iter().map(Ok)))
     }
 
     pub(super) fn write(
@@ -157,12 +134,6 @@ impl State {
     }
 
     fn stage(&self, changes: &Changes, budget: Budget) -> Result<State, Error> {
-        #[cfg(test)]
-        work(|w| {
-            w.tables += self.tables.len();
-            w.index_handles += self.tables.values().map(|t| t.indexes.len()).sum::<usize>();
-            w.dirty += self.dirty.len();
-        });
         let mut next = self.clone();
         next.budget = budget;
         for ((collection, id), new) in changes {
@@ -170,10 +141,6 @@ impl State {
             let table = next.tables.get_mut(collection).unwrap();
             let key: Arc<str> = Arc::from(id.as_str());
             table.update_indexes(&key, old.map(AsRef::as_ref), new.as_deref());
-            #[cfg(test)]
-            if Arc::strong_count(&table.rows) > 1 {
-                work(|w| w.row_keys += table.rows.len());
-            }
             let rows = Arc::make_mut(&mut table.rows);
             if let Some(row) = new {
                 rows.insert(key, row.clone());
@@ -188,38 +155,52 @@ impl State {
 
     pub(super) fn prepare(
         &self,
-        edits: impl ExactSizeIterator<Item = Result<Edit, Error>>,
-        output_limit: Option<usize>,
+        edits: impl Iterator<Item = Result<Edit, Error>>,
     ) -> Result<(Changes, Budget), Error> {
         let mut seen = BTreeSet::new();
         let mut changes = Changes::new();
         let mut budget = self.budget;
-        let mut output = 0;
+        let mut output = Budget::default();
         for edit in edits {
-            let mut edit = edit?;
-            let name = edit.collection.as_deref().map_err(|e| *e)?;
-            let table = self.tables.get(name).ok_or(Error::Collection)?;
-            let id = match &edit.target {
-                Some(target) => target.as_deref().map_err(|e| *e)?,
-                None => edit
-                    .document
-                    .as_ref()
-                    .unwrap()
+            let edit = edit?;
+            let name = match &edit {
+                Edit::Put { collection, .. }
+                | Edit::Update { collection, .. }
+                | Edit::Delete { collection, .. } => collection.clone(),
+            };
+            let table = self.tables.get(&name).ok_or(Error::Collection)?;
+            let id = match &edit {
+                Edit::Put { document, .. } => document
                     .get(&table.model.id)
                     .and_then(Document::as_str)
                     .ok_or(Error::Document)?,
-            };
-            check_id(id)?;
-            let old = table.rows.get(id);
-            if edit.target.is_some()
-                && let Some(doc) = &edit.document
-                && doc.get(&table.model.id).and_then(Document::as_str) != Some(id)
-            {
-                return Err(Error::Document);
+                Edit::Update { id, .. } | Edit::Delete { id, .. } => id,
             }
-            // Equality against a validated row cannot descend beyond its shape.
-            let same = old.map(|r| &r.document) == edit.document.as_ref();
-            let cost = match (&edit.document, old) {
+            .to_owned();
+            check_id(&id)?;
+            let key = (name, id.clone());
+            if !seen.insert(key.clone()) {
+                return Err(Error::Duplicate);
+            }
+            let old = table.rows.get(id.as_str());
+            let document = match edit {
+                Edit::Put { document, .. } => Some(document),
+                Edit::Update { fields, .. } => {
+                    let old = old.ok_or(Error::Missing)?;
+                    let Document::Object(fields) = fields else {
+                        return Err(Error::Document);
+                    };
+                    let mut merged = old.document.clone();
+                    merged.as_object_mut().unwrap().extend(fields);
+                    if merged.get(&table.model.id).and_then(Document::as_str) != Some(id.as_str()) {
+                        return Err(Error::Document);
+                    }
+                    Some(merged)
+                }
+                Edit::Delete { .. } => None,
+            };
+            let same = old.map(|r| &r.document) == document.as_ref();
+            let cost = match (&document, old) {
                 (Some(_), Some(row)) if same => row.cost,
                 (Some(doc), _) => {
                     let mut cost = Budget::default();
@@ -228,33 +209,22 @@ impl State {
                 }
                 (None, _) => Budget::default(),
             };
-            if let Some(limit) = output_limit {
-                charge(&mut output, cost.encoded, limit)?;
-            }
-            let key = (name.to_owned(), id.to_owned());
-            if !seen.insert(key.clone()) {
-                return Err(Error::Duplicate);
-            }
-            if edit.target.is_some() && edit.document.is_some() && old.is_none() {
-                return Err(Error::Missing);
-            }
             if same {
                 continue;
             }
             if let Some(row) = old {
                 budget.remove(row.cost);
             }
+            if document.is_some() {
+                output.add(cost, self.limits.rows)?;
+            }
             changes.insert(
                 key,
-                edit.document
-                    .take()
-                    .map(|document| Arc::new(Row { document, cost })),
+                document.map(|document| Arc::new(Row { document, cost })),
             );
         }
         // Check the final aggregate independent of delete/insert order.
-        for row in changes.values().flatten() {
-            budget.add(row.cost, self.limits.rows)?;
-        }
+        budget.add(output, self.limits.rows)?;
         Ok((changes, budget))
     }
 
@@ -269,13 +239,6 @@ impl State {
                     continue;
                 }
                 let dest = self.tables.get_mut(target).unwrap();
-                #[cfg(test)]
-                work(|w| {
-                    w.links += 1;
-                    if Arc::strong_count(&dest.incoming) > 1 {
-                        w.incoming_keys += dest.incoming.len();
-                    }
-                });
                 let counts = Arc::make_mut(&mut dest.incoming);
                 if let Some(key) = from {
                     let n = counts.get_mut(key).unwrap();
@@ -298,26 +261,4 @@ impl State {
         }
         Ok(())
     }
-}
-
-#[cfg(test)]
-#[derive(Default, Debug)]
-pub(crate) struct Work {
-    pub validations: usize,
-    pub copies: usize,
-    pub tables: usize,
-    pub index_handles: usize,
-    pub dirty: usize,
-    pub row_keys: usize,
-    pub index_fields: usize,
-    pub bucket_keys: usize,
-    pub member_ids: usize,
-    pub links: usize,
-    pub incoming_keys: usize,
-}
-#[cfg(test)]
-thread_local! {pub(crate) static WORK:std::cell::RefCell<Work>=std::cell::RefCell::default();}
-#[cfg(test)]
-pub(crate) fn work(f: impl FnOnce(&mut Work)) {
-    WORK.with_borrow_mut(f)
 }

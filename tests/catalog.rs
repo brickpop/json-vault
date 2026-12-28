@@ -10,8 +10,14 @@ fn catalog_flow() -> Result<(), Error> {
     let db = Database::memory(catalog()?, rows().into())?;
     let original = db.view();
     let books = original.collection("books")?;
-    let live = db.collection("books")?;
-    let thrillers = || live.find().where_eq("genre", "Thriller");
+    let live = db.view().collection("books")?;
+    let thrillers = || {
+        db.view()
+            .collection("books")
+            .unwrap()
+            .find()
+            .where_eq("genre", "Thriller")
+    };
     let selected = thrillers();
     let by_ada = live.find().where_eq("authorId", "a1");
     assert!(books.get("b1")?.as_ref() == Some(&first));
@@ -24,20 +30,20 @@ fn catalog_flow() -> Result<(), Error> {
     let incomplete = db.apply(
         original.revision(),
         vec![
-            Edit::replace("books", "b1", first.clone()),
+            Edit::put("books", first.clone()),
             Edit::delete("authors", "a1"),
         ],
     );
     assert!(matches!(incomplete, Err(Error::Reference)));
     assert!(db.view().revision() == original.revision());
     assert!(live.find().where_eq("authorId", "a1").collect()? == loaded);
-    assert!(db.collection("authors")?.get("a1")?.as_ref() == Some(&ada));
+    assert!(db.view().collection("authors")?.get("a1")?.as_ref() == Some(&ada));
 
     let moved = db.apply(
         original.revision(),
         vec![
-            Edit::replace("books", "b1", first.clone()),
-            Edit::replace("books", "b2", second.clone()),
+            Edit::put("books", first.clone()),
+            Edit::put("books", second.clone()),
             Edit::delete("authors", "a1"),
         ],
     )?;
@@ -67,14 +73,14 @@ fn catalog_flow() -> Result<(), Error> {
     };
     check_move()?;
     let mut calls = 0;
-    let stale = selected.update_many(|_| {
+    let stale = db.update_many(selected, |_| {
         calls += 1;
         Ok(())
     });
     assert!(matches!(stale, Err(Error::Stale)) && calls == 0);
     check_move()?;
 
-    let sale = thrillers().update_many(|book| {
+    let sale = db.update_many(thrillers(), |book| {
         assert!(*book == expected[calls]);
         calls += 1;
         let stock = book["stock"]
@@ -91,7 +97,7 @@ fn catalog_flow() -> Result<(), Error> {
 
     // Change the first book’s genre privately, then fail on the second book.
     calls = 0;
-    let reclassify = thrillers().update_many(|book| {
+    let reclassify = db.update_many(thrillers(), |book| {
         assert!(*book == expected[calls]);
         calls += 1;
         if book["id"] == "b2" {
@@ -104,7 +110,7 @@ fn catalog_flow() -> Result<(), Error> {
     check_move()?;
 
     let restock = || {
-        thrillers().update_many(|book| {
+        db.update_many(thrillers(), |book| {
             book["stock"] = json!(4);
             Ok(())
         })
@@ -117,7 +123,7 @@ fn catalog_flow() -> Result<(), Error> {
     for (i, id) in ["b1", "b2"].into_iter().enumerate() {
         assert!(held.get(id)?.as_ref() == Some(&expected[i]));
         updated[i]["stock"] = json!(4);
-        assert!(live.get(id)?.as_ref() == Some(&updated[i]));
+        assert!(db.view().collection("books")?.get(id)?.as_ref() == Some(&updated[i]));
     }
     assert!(thrillers().collect()? == updated);
     let repeated = restock()?;

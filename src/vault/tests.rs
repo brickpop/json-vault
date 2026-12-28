@@ -32,14 +32,8 @@ fn pin_and_live_union() {
     assert_eq!(
         changes(&db.0.snapshot()),
         vec![
-            Change::Put {
-                collection: "items".into(),
-                document: json!({"id":"a","v":"A"})
-            },
-            Change::Put {
-                collection: "items".into(),
-                document: json!({"id":"c","v":"live"})
-            },
+            Edit::put("items", json!({"id":"a","v":"A"})),
+            Edit::put("items", json!({"id":"c","v":"live"})),
         ]
     );
     db.apply(
@@ -51,13 +45,7 @@ fn pin_and_live_union() {
         ],
     )
     .unwrap();
-    assert_eq!(
-        changes(&db.0.snapshot()),
-        vec![Change::Delete {
-            collection: "items".into(),
-            id: "b".into()
-        }]
-    );
+    assert_eq!(changes(&db.0.snapshot()), vec![Edit::delete("items", "b")]);
 }
 
 #[test]
@@ -65,21 +53,21 @@ fn edit_publishes_against_the_new_base() {
     let db = Database::memory(schema(), vec![]).unwrap();
     db.apply(db.view().revision(), vec![put("a", "A"), put("b", "B")])
         .unwrap();
-    db.collection("items")
-        .unwrap()
-        .find()
-        .where_eq("v", "A")
-        .update_many(|row| {
+    db.update_many(
+        db.view()
+            .collection("items")
+            .unwrap()
+            .find()
+            .where_eq("v", "A"),
+        |row| {
             db.accept(db.0.snapshot());
             row["v"] = json!("edited");
             Ok(())
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     assert_eq!(
         changes(&db.0.snapshot()),
-        vec![Change::Put {
-            collection: "items".into(),
-            document: json!({"id":"a","v":"edited"})
-        }]
+        vec![Edit::put("items", json!({"id":"a","v":"edited"}))]
     );
 }

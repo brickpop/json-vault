@@ -29,7 +29,7 @@ The codec turns rows into files and back; Git storage handles the disk. `Vault` 
 
 A desktop app embeds the library and chooses a local path. Back up with `git clone --bare --no-hardlinks books.git backup.git`, or push the vault to a Git host yourself. The host repository must use the vault's object format, SHA-256 or SHA-1. On GitHub, choose the format when creating the repository; [SHA-256 is in public preview](https://blog.github.com/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/), and the format cannot change later.
 
-If another process saved first, `save` returns `Conflict`. Keep the original vault open and read its `changes()`; open the latest vault separately, compare the rows, then reapply the edits you want. Close all apps using the vault before `git gc`, fetch, pull or another Git write. A pull that creates a merge commit is not safe.
+If another process saved first, `save` returns `Conflict`. Keep the original vault open and read its `changes()`, which reports net whole-row puts and deletions even after partial updates; open the latest vault separately, compare the rows, then reapply the edits you want. Close all apps using the vault before `git gc`, fetch, pull or another Git write. A pull that creates a merge commit is not safe.
 
 ## Planned sync server
 
@@ -53,8 +53,10 @@ In a working copy of a plain vault with a nonempty `books` collection, rebuild i
 cat books/*.jsonl | jq -Rrs 'split("\n") | map(select(length > 0)) | sort_by(fromjson.id)[]'
 ```
 
-## Quick start
+## Where a vault can live
 
-From this checkout, run `cargo run --example quickstart -- /path/to/private/books.git` with a new path in an existing private directory. The [example](examples/quickstart/native.rs) creates an encrypted vault, edits it, saves, and reopens it. Replace its sample password before storing real data. For an app beside this checkout, add `json-vault = { path = "../json-vault" }` and `serde_json = "1"` under `[dependencies]`.
+On macOS and Linux, `create` and `open` require a vault folder owned by the current user and set its permissions to `0700`. If that change cannot be made, opening fails. A vault on read-only media opens only if its folder is already owned by you and set to `0700`; a folder owned by another user is refused. Links and special files inside a vault are refused. On Windows, the library does not change permissions; keep the vault in your private profile folder.
 
-For details, see the [database API](src/lib.rs), [queries](src/query.rs), [schema](src/schema.rs), [schema upgrade example](examples/quickstart/schema.rs), [vault API](src/vault.rs) and [file codec](src/codec/files.rs). Run `cargo doc --open` for the public Rust API. Install stable Rust, rustfmt, Clippy, a native linker, Git with SHA-256 support, Node.js and `just`; add the WASM target with `rustup target add wasm32-unknown-unknown`. Then run `just check`, `just test` and `just build`.
+## Start using it
+
+See the [Rust examples](examples.md) for a complete create, edit, save and reopen flow and a schema upgrade. The code blocks compile in the documentation test suite. For API details, see [database](src/lib.rs), [queries](src/query.rs), [schema](src/schema.rs), [vault](src/vault.rs) and [file codec](src/codec/files.rs). Run `cargo doc --open` for the public Rust API. Install stable Rust, rustfmt, Clippy, a native linker, Git with SHA-256 support, Node.js and `just`; add the WASM target with `rustup target add wasm32-unknown-unknown`. Then run `just check`, `just test` and `just build`.
