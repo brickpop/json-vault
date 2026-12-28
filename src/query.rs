@@ -2,16 +2,23 @@ use crate::{Collection, Document, Error, Snapshot, Table, schema::NAME, validati
 use crate::{Database, Edit, Outcome, Row, Source};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    ops::Bound::{Excluded, Unbounded},
+    sync::{Arc, LazyLock},
 };
 
 #[derive(Default, Clone)]
 pub(super) struct Bucket {
-    ids: Arc<BTreeSet<Arc<str>>>,
+    ids: IdSet,
     bytes: usize,
 }
 type Buckets = BTreeMap<Arc<str>, Bucket>;
 pub(super) type Indexes = BTreeMap<String, Arc<Buckets>>;
+type IdSet = Arc<BTreeSet<Arc<str>>>;
+
+struct IndexHit<'a> {
+    ids: &'a IdSet,
+    bytes: usize,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -102,6 +109,16 @@ pub struct Query {
     snapshot: Snapshot,
     collection: String,
     predicate: Result<Option<(String, String)>, Error>,
+    after: Result<Option<String>, Error>,
+}
+
+/// A lazy, pinned cursor over owned rows in ID order.
+pub struct Rows {
+    snapshot: Snapshot,
+    collection: String,
+    index: Option<IdSet>,
+    last: Option<String>,
+    done: bool,
 }
 
 impl Collection {
@@ -114,11 +131,26 @@ impl Collection {
             snapshot: self.0.snapshot(),
             collection: self.1.clone(),
             predicate: Ok(None),
+            after: Ok(None),
         }
     }
 }
 
 impl Query {
+    /// Start after this ID, whether or not that row still exists.
+    pub fn after(mut self, id: &str) -> Self {
+        self.after = if id.len() > NAME || self.after == Err(Error::LimitExceeded) {
+            Err(Error::LimitExceeded)
+        } else if id.is_empty() {
+            Err(Error::InvalidBound)
+        } else if self.after.is_ok_and(|value| value.is_none()) {
+            Ok(Some(id.to_owned()))
+        } else {
+            Err(Error::UnsupportedQuery)
+        };
+        self
+    }
+
     /// Compare one indexed text, date, decimal or reference field by exact UTF-8 bytes.
     ///
     /// ```
@@ -146,13 +178,50 @@ impl Query {
         self
     }
 
-    /// Return owned documents in ascending ID order or reject the entire selection.
+    /// Return owned documents in ascending ID order or reject the entire result.
+    /// Without a filter, list the collection. A result over the configured
+    /// count or byte limit returns no documents. Use `iter` for large lists.
     pub fn collect(self) -> Result<Vec<Document>, Error> {
-        let table = &self.snapshot.tables[&self.collection];
-        Ok(self
-            .matches()?
-            .map(|id| table.owned(id).expect("indexed row"))
+        let rows = self.iter()?;
+        let table = &rows.snapshot.tables[&rows.collection];
+        let limits = rows.snapshot.limits;
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        for id in rows.ids() {
+            if page.len() == limits.matches {
+                return Err(Error::LimitExceeded);
+            }
+            let row = table.rows.get(id).expect("selected row");
+            bytes = bytes
+                .checked_add(row.cost.encoded)
+                .ok_or(Error::LimitExceeded)?;
+            if bytes > limits.selection_bytes {
+                return Err(Error::LimitExceeded);
+            }
+            page.push(id);
+        }
+        Ok(page
+            .into_iter()
+            .map(|id| {
+                #[cfg(test)]
+                count(Visit::Entry);
+                table.owned(id).expect("selected row")
+            })
             .collect())
+    }
+
+    /// Return a lazy cursor with no result limit. Rust's `skip` and `take`
+    /// select pages; holding the cursor retains its pinned snapshot.
+    pub fn iter(self) -> Result<Rows, Error> {
+        let last = self.after.as_ref().map_err(|e| *e)?.clone();
+        let index = self.index_ids()?.map(|hit| hit.ids.clone());
+        Ok(Rows {
+            snapshot: self.snapshot,
+            collection: self.collection,
+            index,
+            last,
+            done: false,
+        })
     }
 
     /// Transform private copies in ID order and publish all changes together.
@@ -171,6 +240,9 @@ impl Query {
         &self,
         mut callback: impl FnMut(&mut Document) -> Result<(), Error>,
     ) -> Result<(crate::edit::Changes, crate::validation::Budget), Error> {
+        if self.after != Ok(None) {
+            return Err(Error::UnsupportedQuery);
+        }
         let table = &self.snapshot.tables[&self.collection];
         // The pinned index keeps membership fixed while the shared
         // preparation loop checks each output before requesting another.
@@ -182,13 +254,10 @@ impl Query {
             .prepare(edits, Some(self.snapshot.limits.selection_bytes))
     }
 
-    fn matches(&self) -> Result<impl ExactSizeIterator<Item = &str>, Error> {
-        let (field, value) = self
-            .predicate
-            .as_ref()
-            .map_err(|e| *e)?
-            .as_ref()
-            .ok_or(Error::UnsupportedQuery)?;
+    fn index_ids(&self) -> Result<Option<IndexHit<'_>>, Error> {
+        let Some((field, value)) = self.predicate.as_ref().map_err(|e| *e)? else {
+            return Ok(None);
+        };
         let table = &self.snapshot.tables[&self.collection];
         if !table.model.indexes.contains(field) {
             return Err(Error::UnsupportedQuery);
@@ -203,22 +272,73 @@ impl Query {
         }
         #[cfg(test)]
         count(Visit::Lookup);
-        static EMPTY: BTreeSet<Arc<str>> = BTreeSet::new();
+        static EMPTY: LazyLock<IdSet> = LazyLock::new(|| Arc::new(BTreeSet::new()));
+        Ok(Some(match table.indexes[field].get(value.as_str()) {
+            None => IndexHit {
+                ids: LazyLock::force(&EMPTY),
+                bytes: 0,
+            },
+            Some(bucket) => IndexHit {
+                ids: &bucket.ids,
+                bytes: bucket.bytes,
+            },
+        }))
+    }
+
+    fn matches(&self) -> Result<impl ExactSizeIterator<Item = &str>, Error> {
+        let hit = self.index_ids()?.ok_or(Error::UnsupportedQuery)?;
         let limits = self.snapshot.limits;
-        let ids = match table.indexes[field].get(value.as_str()) {
-            None => &EMPTY,
-            Some(bucket)
-                if bucket.ids.len() > limits.matches || bucket.bytes > limits.selection_bytes =>
-            {
-                return Err(Error::LimitExceeded);
-            }
-            Some(bucket) => bucket.ids.as_ref(),
-        };
-        Ok(ids.iter().map(|id| {
+        if hit.ids.len() > limits.matches || hit.bytes > limits.selection_bytes {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(hit.ids.iter().map(|id| {
             #[cfg(test)]
             count(Visit::Entry);
             id.as_ref()
         }))
+    }
+}
+
+impl Rows {
+    fn ids(&self) -> impl Iterator<Item = &str> {
+        let start = self.last.as_deref().map_or(Unbounded, Excluded);
+        let indexed = self
+            .index
+            .as_ref()
+            .filter(|_| !self.done)
+            .into_iter()
+            .flat_map(move |ids| ids.range::<str, _>((start, Unbounded)).map(AsRef::as_ref));
+        let all = (self.index.is_none() && !self.done)
+            .then(|| &self.snapshot.tables[&self.collection].rows)
+            .into_iter()
+            .flat_map(move |rows| {
+                rows.range::<str, _>((start, Unbounded))
+                    .map(|(id, _)| id.as_ref())
+            });
+        indexed.chain(all)
+    }
+}
+
+impl Iterator for Rows {
+    type Item = Document;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.nth(0)
+    }
+
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let Some(id) = self.ids().nth(n).map(str::to_owned) else {
+            self.done = true;
+            return None;
+        };
+        self.last = Some(id.clone());
+        #[cfg(test)]
+        count(Visit::Entry);
+        self.snapshot.tables[&self.collection].owned(&id)
+    }
+
+    fn count(self) -> usize {
+        self.ids().count()
     }
 }
 

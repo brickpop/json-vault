@@ -24,7 +24,7 @@ pub use vault::{Access, Author, Change, CommitId, ObjectFormat, Options, Vault, 
 
 pub use edit::{Edit, Outcome, Revision};
 pub use limits::Limits;
-pub use query::Query;
+pub use query::{Query, Rows};
 pub use schema::{Builder, DbSchema, Model, ModelChanges, Predecessor, Restatement, Type, Version};
 use schema::{Definition, NAME};
 pub use serde_json::Value as Document;

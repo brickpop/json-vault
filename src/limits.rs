@@ -27,13 +27,14 @@ impl Limits {
         self
     }
 
-    /// Maximum matching IDs in one indexed selection.
+    /// Maximum rows in `collect`, `collect_as` and `update_many`; not `iter`.
     pub fn max_matches(mut self, matches: usize) -> Self {
         self.matches = matches;
         self
     }
 
-    /// Compact JSON bytes per selection and independently per filtered output batch.
+    /// Compact JSON bytes selected by `collect`, `collect_as` or `update_many`,
+    /// and separately of rows written by `update_many`. `iter` has no limit.
     pub fn max_selection_bytes(mut self, bytes: usize) -> Self {
         self.selection_bytes = bytes;
         self

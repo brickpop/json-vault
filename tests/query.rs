@@ -77,10 +77,8 @@ fn equality_uses_exact_utf8_bytes() -> Result<(), Error> {
 fn unsupported_predicates_never_return_rows() -> Result<(), Error> {
     let db = Database::memory(catalog()?, rows().into())?;
     let books = db.collection("books")?;
-    assert!(matches!(
-        books.find().collect(),
-        Err(Error::UnsupportedQuery)
-    ));
+    let all = books.find().collect()?;
+    assert_eq!(all.len(), 2);
     for field in ["unknown", "title", "stock", "edition", "edition.year", "id"] {
         assert!(matches!(
             select(&books, field, "b1"),

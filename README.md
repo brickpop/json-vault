@@ -313,7 +313,7 @@ The first lookup returns *Tides*. Changing the copy has no effect until
 a write succeeds. Calling `find()` pins its source revision without locking
 out writers. Collecting a held query later still reads that revision.
 
-### Indexed reads available now
+### Read and page collections
 
 This helper is a separate example for either target. Keep its imports
 separate from the catalog walkthrough.
@@ -332,32 +332,46 @@ A view stays pinned. Either query keeps its snapshot alive after the
 database and collection handles drop.
 A missing value returns an empty vector.
 
+`find().collect()` returns all matching rows in ID order, even without a filter,
+or `LimitExceeded` with no partial result. For consistent pages, start with
+`let view = db.view(); let books = view.collection("books")?;`. The first page is
+`books.find().iter()?.take(50).collect::<Vec<_>>()`. The next page is
+`books.find().after(last_id).iter()?.take(50).collect::<Vec<_>>()`.
+Rust's `skip` can jump to an offset before `take`. `iter()` has no result
+limit and yields owned rows lazily. Its `count()` counts IDs without copying
+documents. A held cursor keeps its pinned version in memory and does not see
+later edits. Take all pages from one `db.view()` to keep them consistent.
+
 ### Query limits
 
-Use one `where_eq` on a required top-level field with a single-field index.
+For indexed filtering, use one `where_eq` on a required top-level field with a
+single-field index.
 Here `authorId` compares a reference ID and `genre` compares ordinary text.
 Compare decoded strings by unsigned UTF-8 bytes without case folding or
 normalization. Reads and callbacks follow ascending ID order by those same
 bytes, so *Tides* comes before *Wind*.
 
-The method takes strings only. Other argument types fail to compile.
-At `collect()`, argument errors take precedence in this order.
-
-1. Any field name above 256 UTF-8 bytes or value above 1 MiB returns
-   `LimitExceeded`, including on a second or later filter.
-2. Missing or repeated filters and unsupported fields return
-   `UnsupportedQuery`. There is no fallback scan.
-3. For an indexed reference, an empty ID returns `InvalidBound` and an
-   ID above 256 UTF-8 bytes returns `LimitExceeded`. Ordinary text may be empty.
+`where_eq` takes strings only. Other argument types fail to compile.
+`collect()` and `iter()` validate the filter and cursor before returning rows.
+An absent filter lists every row. A repeated filter or an unsupported field
+returns `UnsupportedQuery`; there is no fallback scan for unsupported fields.
+A field name above 256 UTF-8 bytes or value above 1 MiB returns
+`LimitExceeded`, including on a repeated filter. For an indexed reference,
+an empty ID returns `InvalidBound` and an ID above 256 UTF-8 bytes returns
+`LimitExceeded`. Ordinary text may be empty. `after("")` returns
+`InvalidBound`, an `after` ID above 256 bytes returns `LimitExceeded`, and a
+repeated valid `after` returns `UnsupportedQuery`.
 
 The loader builds ordered ID lists for each indexed value. Each list
 tracks the total compact JSON size of its complete rows including IDs,
-excluding array framing. Exceeding either configured selection limit
-returns `LimitExceeded` before reading or copying any document.
+excluding array framing. Exceeding either configured selection limit in
+`collect()` returns `LimitExceeded` before copying any document. `iter()`
+has no selection limit; use Rust's `skip` and `take` to choose a page.
 
-`update_many` checks the same selection limits, then applies the byte limit
-again to all outputs including unchanged documents. Each output must still fit 1 MiB.
-Sorting, skip, limit and other comparisons are deferred.
+`update_many` requires a filter and refuses `after`. It checks the same
+selection limits, then applies the byte limit again to all outputs including
+unchanged documents. Each output must still fit 1 MiB. Sorting beyond ID
+order and other comparisons are deferred.
 
 ### Move both books and remove their former author
 

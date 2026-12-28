@@ -36,7 +36,6 @@ fn refusals_do_not_seek_an_index() {
     let books = books(1, 0).collection("books").unwrap();
     let repeat = "é".repeat(524_289);
     for (q, error) in [
-        (books.find(), Error::UnsupportedQuery),
         (books.find().where_eq("title", "x"), Error::UnsupportedQuery),
         (books.find().where_eq("parent", ""), Error::InvalidBound),
         (
@@ -84,6 +83,74 @@ fn only_matching_ids_are_read() {
             .is_empty()
     );
     visits([1, 0, 0, 0]);
+}
+
+#[test]
+fn paging_skips_ids_without_reading_or_copying_rows() {
+    let rows = books(3, 0)
+        .collection("books")
+        .unwrap()
+        .find()
+        .where_eq("genre", "match")
+        .after("0")
+        .iter()
+        .unwrap()
+        .skip(1)
+        .take(1)
+        .collect::<Vec<_>>();
+    assert_eq!(rows[0]["id"], "2");
+    visits([1, 1, 1, 1]);
+}
+
+#[test]
+fn a_page_can_fit_when_the_whole_index_bucket_does_not() {
+    let db = books(10_001, 0);
+    let rows = db
+        .collection("books")
+        .unwrap()
+        .find()
+        .where_eq("genre", "match")
+        .iter()
+        .unwrap()
+        .take(50)
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 50);
+    visits([1, 50, 50, 50]);
+}
+
+#[test]
+fn counting_a_cursor_does_not_read_or_copy_rows() {
+    let db = books(3, 0);
+    let all = db
+        .collection("books")
+        .unwrap()
+        .find()
+        .iter()
+        .unwrap()
+        .count();
+    assert_eq!(all, 33);
+    visits([0; 4]);
+    let count = db
+        .collection("books")
+        .unwrap()
+        .find()
+        .where_eq("genre", "match")
+        .iter()
+        .unwrap()
+        .count();
+    assert_eq!(count, 3);
+    visits([1, 0, 0, 0]);
+    let mut cursor = db
+        .collection("books")
+        .unwrap()
+        .find()
+        .where_eq("genre", "match")
+        .after("0")
+        .iter()
+        .unwrap();
+    assert_eq!(cursor.next().unwrap()["id"], "1");
+    assert_eq!(cursor.count(), 1);
+    visits([1, 1, 1, 1]);
 }
 
 #[test]
