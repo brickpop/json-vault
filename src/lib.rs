@@ -18,6 +18,7 @@ mod schema;
 mod serialization;
 #[cfg(test)]
 mod tests;
+mod typed;
 mod validation;
 
 pub use edit::{Edit, Outcome, Revision};
