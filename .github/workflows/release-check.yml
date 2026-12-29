@@ -29,6 +29,8 @@ jobs:
           tar -xzf "$tool/audit.tgz" -C "$tool" --strip-components=1 "$release/cargo-audit"
           PATH="$tool:$PATH" cargo audit
       - run: rustup target add wasm32-unknown-unknown
+      - if: runner.os != 'Windows'
+        run: rustup target add aarch64-apple-darwin
       - run: just check
       - run: just test
       - run: just features=remote check test

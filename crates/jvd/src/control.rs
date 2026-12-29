@@ -4,8 +4,8 @@ use json_vault::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -133,89 +133,160 @@ pub fn init(state: &Path) -> Result<()> {
         Options::plain(),
         ObjectFormat::Sha256,
     )?;
+    let root = state.canonicalize()?;
+    File::open(&root)?.sync_all()?;
+    #[cfg(debug_assertions)]
+    if std::env::var_os("JVD_TEST_FAIL_INIT_SYNC").is_some() {
+        return Err("state parent sync failed".into());
+    }
+    File::open(root.parent().ok_or("state needs a parent")?)?.sync_all()?;
     Ok(())
 }
-pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<()> {
-    valid_name(name)?;
-    let state = self::state(state)?;
-    let format = match format {
-        "sha256" => "sha256",
-        "sha1" => "sha1",
-        _ => return Err("invalid object format".into()),
-    };
-    if known(&open(&state)?, name)? {
-        return Err("vault already exists".into());
-    }
-    let path = state.join("repos").join(format!("{name}.git"));
-    let pending = state.join("repos").join(format!("{name}.pending"));
-    let git = git.canonicalize()?;
-    if !git.is_file() {
-        return Err("Git executable required".into());
-    }
-    if pending.exists() {
-        if fs::read_to_string(&pending)? != format {
-            return Err("pending repository format differs".into());
-        }
-    } else {
-        if path.exists() {
-            return Err("repository already exists".into());
-        }
-        let mut marker = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&pending)?;
-        marker.write_all(format.as_bytes())?;
-        marker.sync_all()?;
-        fs::File::open(state.join("repos"))?.sync_all()?;
-    }
-    if !path.exists() {
-        let status = Command::new(&git)
-            .env_clear()
-            .args([
-                "init",
-                "--quiet",
-                "--bare",
-                "--initial-branch=main",
-                &format!("--object-format={format}"),
-            ])
-            .arg(&path)
-            .env("HOME", "/nonexistent")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .status()?;
-        if !status.success() {
-            return Err("git init failed".into());
+
+const STAGE: &str = ".jvd-stage-";
+const RANDOM: usize = 16;
+
+fn clean_stages(repos: &Path) -> Result<()> {
+    for entry in fs::read_dir(repos)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|n| n.strip_prefix(STAGE))
+            && id.len() == RANDOM
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            && entry.file_type()?.is_dir()
+        {
+            fs::remove_dir_all(entry.path())?;
         }
     }
-    let actual = Command::new(&git)
-        .env_clear()
+    Ok(())
+}
+
+fn git(path: &Path) -> Command {
+    let mut cmd = Command::new(path);
+    cmd.env_clear()
         .env("HOME", "/nonexistent")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .arg(format!("--git-dir={}", path.display()))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd
+}
+
+// A fresh repository has only directories below objects and refs.
+// Reject even unreachable objects and broken loose refs.
+fn sync_tree(path: &Path, empty: bool) -> Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            let name = entry.file_name();
+            sync_tree(&entry.path(), empty || name == "objects" || name == "refs")?;
+        } else if kind.is_file() && !empty {
+            File::open(entry.path())?.sync_all()?;
+        } else {
+            return Err("unexpected repository entry".into());
+        }
+    }
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn provision(repos: &Path, path: &Path, format: &str, executable: &Path) -> Result<()> {
+    let stage = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => None,
+        Ok(_) => return Err("expected repository directory".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let stage = tempfile::Builder::new()
+                .prefix(STAGE)
+                .rand_bytes(RANDOM)
+                .tempdir_in(repos)?;
+            let status = git(executable)
+                .args([
+                    "init",
+                    "--quiet",
+                    "--bare",
+                    "--template=",
+                    "--initial-branch=main",
+                    &format!("--object-format={format}"),
+                ])
+                .arg(stage.path())
+                .status()?;
+            if !status.success() {
+                return Err("git init failed".into());
+            }
+            Some(stage)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let repo = stage.as_ref().map_or(path, |dir| dir.path());
+    let actual = git(executable)
+        .arg("--git-dir")
+        .arg(repo)
         .args(["rev-parse", "--is-bare-repository", "--show-object-format"])
         .output()?;
     if !actual.status.success() || actual.stdout != format!("true\n{format}\n").as_bytes() {
-        return Err("pending repository format differs".into());
+        return Err("repository format differs".into());
     }
-    let heads = Command::new(&git)
-        .env_clear()
-        .env("HOME", "/nonexistent")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .arg(format!("--git-dir={}", path.display()))
-        .args(["for-each-ref", "--format=%(refname)", "refs/heads"])
+    let head = git(executable)
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["symbolic-ref", "--no-recurse", "HEAD"])
         .output()?;
-    if !heads.status.success() || !heads.stdout.is_empty() {
-        return Err("pending repository has history".into());
+    if !head.status.success() || head.stdout != b"refs/heads/main\n" {
+        return Err("repository HEAD must point to main".into());
     }
-    let mut saved = false;
-    for _ in 0..3 {
-        let vault = open(&state)?;
-        if known(&vault, name)? {
-            saved = true;
-            break;
-        }
+    let refs = git(executable)
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["for-each-ref", "--format=%(refname)"])
+        .output()?;
+    if !refs.status.success() || !refs.stdout.is_empty() {
+        return Err("repository has refs".into());
+    }
+    #[cfg(debug_assertions)]
+    if std::env::var_os("JVD_TEST_FAIL_STAGE_SYNC").is_some() {
+        return Err("repository sync failed".into());
+    }
+    sync_tree(repo, false)?;
+    if let Some(stage) = stage {
+        // The repos lock covers the absence check through publication.
+        fs::rename(stage.path(), path)?;
+        let _ = stage.keep();
+    }
+    Ok(())
+}
+
+fn confirm(vault: &Vault) -> Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("JVD_TEST_FAIL_BARRIER").is_some() {
+        return Err("control barrier failed".into());
+    }
+    vault.save()?;
+    Ok(())
+}
+
+pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<()> {
+    valid_name(name)?;
+    let state = self::state(state)?;
+    if !matches!(format, "sha256" | "sha1") {
+        return Err("invalid object format".into());
+    }
+    let repos = state.join("repos");
+    let directory = File::open(&repos)?;
+    directory.lock()?;
+    clean_stages(&repos)?;
+    let control = open(&state)?;
+    if known(&control, name)? {
+        confirm(&control)?;
+        return Err("vault already exists".into());
+    }
+    let path = repos.join(format!("{name}.git"));
+    provision(&repos, &path, format, &git.canonicalize()?)?;
+    #[cfg(debug_assertions)]
+    if std::env::var_os("JVD_TEST_FAIL_REPO_SYNC").is_some() {
+        return Err("injected repository directory sync failure".into());
+    }
+    directory.sync_all()?;
+    let mut vault = open(&state)?;
+    for attempt in 0..3 {
         if apply(
             &vault,
             Edit::put(
@@ -225,15 +296,19 @@ pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<(
         )
         .is_ok()
         {
-            saved = true;
             break;
         }
+        vault = open(&state)?;
+        if known(&vault, name)? {
+            // The ref moved. A clean save retries its directory flush.
+            confirm(&vault)?;
+            break;
+        }
+        if attempt == 2 {
+            return Err("control save failed; retry add-vault".into());
+        }
     }
-    if !saved && !known(&open(&state)?, name)? {
-        return Err("control save failed; retry add-vault".into());
-    }
-    fs::remove_file(pending)?;
-    fs::File::open(state.join("repos"))?.sync_all()?;
+
     Ok(())
 }
 pub fn issue_key(state: &Path, name: &str, label: &str) -> Result<()> {

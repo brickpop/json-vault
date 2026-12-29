@@ -59,13 +59,73 @@ def request(url, key=None, origin=None, method="GET"):
 with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     root = pathlib.Path(temporary)
     state = root / "state"
+    assert run(BINARY, "init", root / "failed-init", ok=False,
+               env={**ENV, "JVD_TEST_FAIL_INIT_SYNC": "1"}).returncode
     run(BINARY, "init", state)
+    repos = state / "repos"
+    def bare(name):
+        path = repos / (name + ".git")
+        run(GIT, "init", "--bare", "--initial-branch=main", "--object-format=sha1", path)
+        return path
+
+    wrong = bare("wrong")
+    git(wrong, "symbolic-ref", "HEAD", "refs/heads/master")
+    assert run(BINARY, "add-vault", state, "wrong", "sha1", GIT, ok=False).returncode
+    assert git(wrong, "symbolic-ref", "HEAD").stdout.strip() == "refs/heads/master"
+    assert "vault wrong sha1\n" not in run(BINARY, "list", state).stdout
+    empty = bare("empty")
+    pin = empty.stat().st_ino
+    assert run(BINARY, "add-vault", state, "empty", "sha256", GIT, ok=False).returncode
+    (repos / "alias.git").symlink_to(empty)
+    assert run(BINARY, "add-vault", state, "alias", "sha1", GIT, ok=False).returncode
+    (repos / "alias.git").unlink()
+    run(BINARY, "add-vault", state, "empty", "sha1", GIT)
+    assert empty.stat().st_ino == pin
+    assert "barrier failed" in run(BINARY, "add-vault", state, "empty", "sha1", GIT,
+        env={**ENV, "JVD_TEST_FAIL_BARRIER": "1"}, ok=False).stderr
+    assert "vault already exists" in run(BINARY, "add-vault", state, "empty", "sha1", GIT,
+                                          ok=False).stderr
+    orphan = bare("orphan")
+    blob = git(orphan, "hash-object", "-w", "HEAD").stdout.strip()
+    assert run(BINARY, "add-vault", state, "orphan", "sha1", GIT, ok=False).returncode
+    assert git(orphan, "cat-file", "-t", blob).stdout.strip() == "blob"
+    tagged = bare("tagged")
+    (tagged / "refs/tags/first").write_text(blob + "\n")
+    assert run(BINARY, "add-vault", state, "tagged", "sha1", GIT, ok=False).returncode
+    assert (tagged / "refs/tags/first").read_text().strip() == blob
+    assert run(BINARY, "add-vault", state, "staged", "sha256", GIT, ok=False,
+               env={**ENV, "JVD_TEST_FAIL_STAGE_SYNC": "1"}).returncode
+    assert not (repos / "staged.git").exists()
+    assert "vault staged sha256\n" not in run(BINARY, "list", state).stdout
+    run(BINARY, "add-vault", state, "staged", "sha256", GIT)
+    assert run(BINARY, "add-vault", state, "barrier", "sha1", GIT, ok=False,
+               env={**ENV, "JVD_TEST_FAIL_REPO_SYNC": "1"}).returncode
+    assert "vault barrier sha1\n" not in run(BINARY, "list", state).stdout
+    barrier = repos / "barrier.git"
+    assert barrier.is_dir()
+    pin = barrier.stat().st_ino
+    run(BINARY, "add-vault", state, "barrier", "sha1", GIT)
+    assert barrier.stat().st_ino == pin
+    assert "vault barrier sha1\n" in run(BINARY, "list", state).stdout
+    interrupted = root / "interrupted"
+    interrupted.write_text('#!/bin/sh\nfor path in "$@"; do :; done\n/bin/mkdir -p "$path"\nexit 1\n')
+    interrupted.chmod(0o700)
+    assert run(BINARY, "add-vault", state, "retry", "sha256", interrupted, ok=False).returncode
+    assert not (state / "repos" / "retry.git").exists()
+    run(BINARY, "add-vault", state, "retry", "sha256", GIT)
+    assert "vault retry sha256\n" in run(BINARY, "list", state).stdout
     assert run(BINARY, "add-vault", state, "failed", "sha256", GIT,
                env={**ENV, "JVD_TEST_FAIL_CONTROL": "1"}, ok=False).returncode
     assert (state / "repos" / "failed.git").is_dir()
     assert "vault failed sha256\n" not in run(BINARY, "list", state).stdout
     run(BINARY, "add-vault", state, "failed", "sha256", GIT)
     assert "vault failed sha256\n" in run(BINARY, "list", state).stdout
+    failure = run(BINARY, "add-vault", state, "visible", "sha256", GIT, ok=False,
+                  env={**ENV, "JVD_TEST_FAIL_CONTROL_FINAL": "1", "JVD_TEST_FAIL_BARRIER": "1"})
+    assert failure.returncode and "barrier failed" in failure.stderr
+    assert "vault visible sha256\n" in run(BINARY, "list", state).stdout
+    retry = run(BINARY, "add-vault", state, "visible", "sha256", GIT, ok=False)
+    assert retry.returncode and "vault already exists" in retry.stderr
     run(BINARY, "add-vault", state, "uncertain", "sha256", GIT,
         env={**ENV, "JVD_TEST_FAIL_CONTROL_FINAL": "1"})
     assert "vault uncertain sha256\n" in run(BINARY, "list", state).stdout
@@ -127,10 +187,17 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
                                 env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
 
+    leftover = repos / (".jvd-stage-" + "a" * 16)
+    leftover.mkdir()
+    unrelated = repos / ".jvd-stage-other"
+    unrelated.mkdir()
     server = start()
     url = f"http://{address}/alpha.git"
     info = url + "/info/refs?service=git-upload-pack"
     try:
+        run(BINARY, "add-vault", state, "online", "sha256", GIT)
+        assert not leftover.exists() and unrelated.is_dir()
+        assert not list(repos.glob("*.pending"))
         assert request(info)[0] == 401
         assert request(info, second[1])[0] == 401
         assert request(info, first[1], "https://bad.example")[0] == 403

@@ -41,7 +41,7 @@ build:
 test-jvd:
     cargo test --locked -p jvd
     cargo build --locked -p jvd
-    python3 -B crates/jvd/tests/git_http.py target/debug/jvd
+    python3 -B crates/jvd/tests/git_http.py "${CARGO_TARGET_DIR:-target}/debug/jvd"
 
 # Measure an encrypted 100,000-row vault on Linux or macOS. Use just features=remote scale to include a push
 [group('project')]
@@ -66,6 +66,7 @@ test-docs:
 [macos]
 _check-jvd:
     cargo clippy --locked -p jvd --all-targets -- -D warnings
+    cargo check --locked -p jvd --target aarch64-apple-darwin
 
 [private]
 [linux]

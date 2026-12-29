@@ -22,7 +22,9 @@ jvd serve /var/lib/jvd/state 127.0.0.1:8080 /usr/bin/git
 
 `issue-key` prints a key ID and the 256-bit key once. Give the key to that device through a private channel. The control vault stores only its SHA-256 hash, device label and vault name. Give each device, including each browser, its own key. Use `jvd revoke-key STATE KEY_ID` to stop it; the next request fails. `jvd list STATE` shows vaults, allowed origins and key IDs without keys. `add-vault` accepts `sha256` (default) or `sha1`. Choose the format before the first upload: Git cannot sync the two formats.
 
-If `add-vault` reports a control save failure, retry the same name and format. The pending repository is kept for that retry. Check `jvd list STATE` after a lost reply; a listed vault is ready.
+If `init` fails, move aside only the new `STATE` folder created by that attempt and rerun `init`. Preserve any existing state.
+
+If `add-vault` fails or loses its reply, retry the same name and format. The server flushes the repository before listing it. A retry can adopt an unlisted, empty bare repository in the requested format with `HEAD` pointing to `main`. For a listed name it retries the control flush before reporting `vault already exists`. Check the format with `jvd list STATE`. Reserve `STATE/repos/.jvd-stage-*` for temporary directories. The next `add-vault` removes leftover staging directories.
 
 If Git is elsewhere, pass its absolute path as the final argument to both `add-vault` and `serve`. Use a Git version that supports the chosen object format. Vault names start with a lowercase ASCII letter and contain only lowercase ASCII letters, digits and hyphens, at most 63 bytes. Device labels are 1 to 128 bytes.
 
@@ -41,4 +43,4 @@ The state folder contains the control vault, user repositories and hooks. Keep i
 
 A key holder can push a linear commit that a JSON Vault client cannot read. If that blocks all clients, stop `jvd`, exclude other writers, identify the last verified good commit and the current bad commit, then move only that vault's `main` back with `git -C STATE/repos/NAME.git update-ref refs/heads/main GOOD BAD`. Check both commit IDs and the restored client read before restarting `jvd`.
 
-Install Python 3 to run `just test-jvd` for the real Git client and HTTP checks. On Linux and macOS, `just check`, `just test` and `just build` include `jvd`.
+Run `rustup target add aarch64-apple-darwin` for the macOS compilation check in `just check`. Install Python 3 to run `just test-jvd` for the real Git client and HTTP checks. On Linux and macOS, `just check`, `just test` and `just build` include `jvd`.

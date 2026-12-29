@@ -190,7 +190,7 @@ pub fn flush_refs(state: &Path, name: &str) -> Result<()> {
         .join("repos")
         .join(format!("{name}.git"));
     let head = repo.join("refs/heads/main");
-    if head.exists() {
+    if head.try_exists()? {
         fs::File::open(&head)?.sync_all()?;
     }
     fs::File::open(repo.join("refs/heads"))?.sync_all()?;
@@ -198,3 +198,13 @@ pub fn flush_refs(state: &Path, name: &str) -> Result<()> {
 }
 
 pub const MAX_BODY: u64 = MAX_RECEIVED;
+
+#[test]
+fn ref_lookup_errors_prevent_acknowledgement() {
+    let state = tempfile::tempdir().unwrap();
+    let heads = state.path().join("repos/demo.git/refs/heads");
+    fs::create_dir_all(&heads).unwrap();
+    flush_refs(state.path(), "demo").unwrap();
+    std::os::unix::fs::symlink("main", heads.join("main")).unwrap();
+    assert!(flush_refs(state.path(), "demo").is_err());
+}

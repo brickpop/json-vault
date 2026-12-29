@@ -723,7 +723,16 @@ fn free_bytes(path: &Path) -> Result<u64> {
         return Err(io::Error::last_os_error().into());
     }
     let info = unsafe { info.assume_init() };
-    Ok(info.f_bavail.saturating_mul(info.f_frsize))
+    Ok(available_bytes(info.f_bavail, info.f_frsize))
+}
+
+fn available_bytes(blocks: impl Into<u64>, size: u64) -> u64 {
+    blocks.into().saturating_mul(size)
+}
+
+#[test]
+fn available_space_above_four_gib() {
+    assert_eq!(available_bytes(2_097_152u32, 4096), 8u64 << 30);
 }
 
 async fn decode_gzip(input: (File, u64), root: PathBuf) -> Result<(File, u64)> {
