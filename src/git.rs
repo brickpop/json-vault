@@ -201,14 +201,24 @@ fn lock_file(path: &Path, new: bool) -> Result<File> {
     }
     Ok(file?)
 }
-pub fn lock(path: &Path) -> Result<File> {
+
+pub struct SaveLock(File);
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        // A forked child can keep the file open until exec. Release the lock now.
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn lock(path: &Path) -> Result<SaveLock> {
     inspect(path)?;
     let lock = lock_file(path, false)?;
     lock.try_lock().map_err(|e| match e {
         fs::TryLockError::WouldBlock => Busy,
         fs::TryLockError::Error(e) => e.into(),
     })?;
-    Ok(lock)
+    Ok(SaveLock(lock))
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_exclusive(from: &Path, to: &Path) -> rustix::io::Result<()> {

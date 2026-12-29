@@ -391,3 +391,18 @@ fn flush_each_object_then_each_folder_once() {
     expected.push((root, true));
     assert_eq!(calls, expected);
 }
+
+#[test]
+fn save_lock_releases_while_a_child_holds_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path(), ObjectFormat::Sha256, TREE).unwrap();
+    let guard = lock(dir.path()).unwrap();
+    // Like a child between fork and exec, this shares the open file description.
+    let inherited = guard.0.try_clone().unwrap();
+    assert!(matches!(lock(dir.path()), Err(Busy)));
+    drop(guard);
+    let next = lock(dir.path()).unwrap();
+    drop(inherited);
+    assert!(matches!(lock(dir.path()), Err(Busy)));
+    drop(next);
+}

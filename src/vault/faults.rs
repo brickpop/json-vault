@@ -210,7 +210,8 @@ fn worker() {
         _ => panic!(),
     };
     at(point, || {
-        println!("paused");
+        // The serial test harness prints the test name without a newline.
+        println!("\npaused");
         io::stdout().flush().unwrap();
         let mut line = String::new();
         io::stdin().read_line(&mut line).unwrap();
