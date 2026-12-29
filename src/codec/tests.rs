@@ -314,6 +314,7 @@ fn same_documents_and_limits() {
     }
 }
 
+mod corrupt;
 mod repository;
 
 #[test]

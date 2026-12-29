@@ -3,6 +3,63 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 #[test]
+fn corrupt_tree_and_commit_reach_snapshot_parser() {
+    use crate::corrupt_mutate::{Rng, guarded, mutations, rounds, seed, size};
+    use gix::objs::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init(dir.path(), ObjectFormat::Sha256, TREE).unwrap();
+    let files = Files::from([("header".into(), Content::Bytes(vec![1]))]);
+    let original = publish(&repo, None, &files).unwrap();
+    let commit_bytes = read(&repo, original.0, Kind::Commit, META).unwrap();
+    let tree_id = CommitRef::from_bytes(&commit_bytes, original.0.kind())
+        .unwrap()
+        .tree();
+    let tree_bytes = read(&repo, tree_id, Kind::Tree, TREE).unwrap();
+    let (rounds, long) = rounds();
+    for round in 0..rounds {
+        for (name, kind, bytes) in [
+            ("tree", Kind::Tree, &tree_bytes),
+            ("commit", Kind::Commit, &commit_bytes),
+        ] {
+            let mut rng = Rng::new(seed(round, name));
+            for (damage, changed) in mutations(bytes, &mut rng, size(long, false)) {
+                let Some(changed) = changed else { continue };
+                let id = repo.write_buf(kind, &changed).unwrap();
+                let head = if kind == Kind::Tree {
+                    let signature = gix::actor::Signature {
+                        name: "Test".into(),
+                        email: "test@localhost".into(),
+                        time: gix::date::Time::now_utc(),
+                    };
+                    CommitId(
+                        repo.write_object(gix::objs::Commit {
+                            tree: id,
+                            parents: Default::default(),
+                            author: signature.clone(),
+                            committer: signature,
+                            encoding: None,
+                            extra_headers: vec![],
+                            message: "Test".into(),
+                        })
+                        .unwrap()
+                        .detach(),
+                    )
+                } else {
+                    CommitId(id)
+                };
+                let path = dir.path().to_owned();
+                let case = format!("{name}: {damage}, round {round}");
+                guarded(&case, move || {
+                    let repo = options(TREE).open(path).unwrap();
+                    let _ = snapshot(&repo, head);
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn loose_and_packed_boundaries() {
     for packed in [false, true] {
         let tmp = tempfile::tempdir().unwrap();

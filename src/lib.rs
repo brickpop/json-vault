@@ -2,6 +2,9 @@
 #![doc = include_str!("../examples.md")]
 #[cfg(not(target_arch = "wasm32"))]
 mod codec;
+#[cfg(test)]
+#[path = "../tests/corruption/mutate.rs"]
+mod corrupt_mutate;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
