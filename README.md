@@ -33,6 +33,18 @@ A desktop app embeds the library and chooses a local path. Back up with `(umask 
 
 If another process saved first, `save` returns `Conflict`. Keep the original vault open and read its `changes()`, which reports net whole-row puts and deletions even after partial updates. Open the latest vault separately, compare each changed whole row with the latest row, and resolve differences before applying only the edits you choose. Replaying all puts can overwrite the other writer's fields. A clean `save` still checks for a competing head; saving a pending schema upgrade can make a commit with no net row edits. Close all apps using the vault before `git gc`, fetch, pull or another Git write. A pull that creates a merge commit is not safe.
 
+## Compact a local vault
+
+Close all handles to the vault in every process. Call `Vault::compact(path)?` on a worker thread, for example once a week before opening the vault. It runs locally without a password, a schema or the Git command. It takes the save lock, but cannot detect open readers.
+
+Compaction packs Git objects together and stores differences between versions. It keeps branches, tags, commit IDs and history, including deleted rows and data under old passwords. It cannot securely erase data. Both copies coexist until the new pack is verified and flushed. You may need more free space than the current vault occupies, and a vault already packed by Git can grow.
+
+- `Ok` also covers a vault that needs no work. In that case no object is checked. Protected packs, unindexed packs and damaged objects outside the main history can remain.
+- After an interruption, `Busy` or `Io`, close other users of the vault, resolve the storage problem and retry. On Windows, another program can prevent file deletion and the filesystem must preserve the order of directory changes across a power loss.
+- If another handle reports `Damaged` during `open`, `push` or `fetch` while compaction runs, let compaction finish, wait one second and retry once before diagnosing corruption.
+- If `compact` itself returns `Damaged`, verification failed. Check the vault and restore missing or corrupt objects from a trusted backup before retrying.
+- `Limits` covers an oversized object in the main history or more than 2 million distinct objects or 64 GiB unpacked across the vault. `NotFound` and `Unsupported` have the same meaning as on open. The vault must have its own object store.
+
 ## Back up to a Git host
 
 Enable the optional `remote` feature on desktop. Use an empty, private Git repository with the same object format as the vault. The host must support Git smart HTTPS and HTTP Basic authentication with a token as the password and `x-access-token` as the username. Use the final HTTPS URL. Redirects are never followed. HTTP is allowed only for literal `127.0.0.1` and `[::1]` during development. Only those two loopback addresses bypass proxy settings. A proxy that intercepts TLS using a certificate your system trusts can see the token.

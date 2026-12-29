@@ -138,7 +138,7 @@ impl Fetched {
             boundary
         };
         // A previous merge can still be staged. Check all the way to disk.
-        pack::History::walk(repo, self.head.0, Some(boundary.0), max)?;
+        history::History::walk(repo, self.head.0, Some(boundary.0), max)?;
         Ok(Some((base, boundary)))
     }
 
@@ -185,7 +185,7 @@ impl Fetched {
         directory(&target)?;
         directory(&objects)?;
         let repo = options(max).open(local.git_dir()).map_err(io_error)?;
-        pack::History::walk(&repo, self.head.0, Some(boundary.0), max)?;
+        history::History::walk(&repo, self.head.0, Some(boundary.0), max)?;
         Ok(repo)
     }
 }

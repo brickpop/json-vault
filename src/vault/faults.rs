@@ -721,3 +721,41 @@ fn rotation_keeps_later_edits() {
     v.save().unwrap();
     check(&reopen(&p, true), "B");
 }
+
+#[test]
+fn compact_exclusion_and_failed_staging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("v");
+    let v = create(&p);
+    edit(&v, "old");
+    let path = p.clone();
+    at("prepared", move || {
+        assert_eq!(Vault::compact(&path), Err(Busy));
+        Ok(())
+    });
+    v.save().unwrap();
+    assert!(HOOK.take().is_none());
+    edit(&v, "new");
+    let path = p.clone();
+    at("header", move || {
+        assert_eq!(open(&path).save(), Err(Busy));
+        assert_eq!(Vault::compact(&path), Err(Busy));
+        Err(Io(io::ErrorKind::StorageFull))
+    });
+    assert_eq!(Vault::compact(&p), Err(Io(io::ErrorKind::StorageFull)));
+    let dir = p.join("objects/pack");
+    assert_eq!(dir.read_dir().unwrap().count(), 0);
+    let file = dir.join("tmp_pack_compact");
+    at("written", move || {
+        let mut bytes = std::fs::read(&file)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(file, bytes)?;
+        Ok(())
+    });
+    assert!(Vault::compact(&p).is_err());
+    assert_eq!(dir.read_dir().unwrap().count(), 0);
+    check(&open(&p), "old");
+    Vault::compact(&p).unwrap();
+    v.save().unwrap();
+    check(&open(&p), "new");
+}

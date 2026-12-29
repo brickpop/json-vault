@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 mod count;
 mod fetch;
 pub(crate) use fetch::Fetched;
-mod pack;
+mod history;
 use count::{Budget, Counted};
 
 /// A Git HTTPS repository and its HTTP Basic password. Never stored in the vault.
@@ -188,7 +188,7 @@ impl Remote {
         {
             return Err(Conflict);
         }
-        let history = pack::History::walk(repo, head.0, connection.head, max)?;
+        let history = history::History::walk(repo, head.0, connection.head, max)?;
         let old = connection.head;
         if connection.send(repo, head.0, &history, max)? {
             return Ok(());
@@ -209,7 +209,7 @@ impl Remote {
         let id = connection.head.ok_or(NotFound)?;
         receive_pack(connection, id, path, max, &[])?;
         let repo = options(max).open(path).map_err(io_error)?;
-        pack::History::walk(&repo, id, None, max)?;
+        history::History::walk(&repo, id, None, max)?;
         repo.reference(MAIN, id, PreviousValue::MustNotExist, "Download")
             .map_err(io_error)?;
         Ok(())
@@ -236,7 +236,11 @@ fn receive_pack(
     connection.receive(id, &mut file, have)?;
     drop(connection);
     drop(file);
-    let pack = pack::index(&incoming, id.kind(), max)?;
+    let idx = incoming.with_extension("idx");
+    let digest = pack::index(&incoming, &idx, id.kind(), max)?;
+    let pack = incoming.with_file_name(format!("pack-{digest}"));
+    fs::rename(&incoming, pack.with_extension("pack"))?;
+    fs::rename(idx, pack.with_extension("idx"))?;
     drop(repo);
     Ok(pack)
 }
@@ -246,7 +250,7 @@ impl Connection {
         &mut self,
         repo: &Repository,
         head: ObjectId,
-        history: &pack::History,
+        history: &history::History,
         max: usize,
     ) -> Result<bool> {
         let old = self.head.unwrap_or_else(|| self.hash.null());

@@ -613,3 +613,6 @@ fn change_password() {
         first
     );
 }
+
+#[path = "vault/compact.rs"]
+mod compact;

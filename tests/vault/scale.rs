@@ -201,4 +201,10 @@ fn encrypted_vault() {
     }
     assert_eq!(seen, 80_000);
     report("page transactions (500 per page)", elapsed);
+
+    drop(vault);
+    println!("allocated before compact: {}", allocated(&path));
+    timed("compact", || Vault::compact(&path).unwrap());
+    println!("allocated after compact: {}", allocated(&path));
+    verify(&open(), 1001);
 }

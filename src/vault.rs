@@ -262,6 +262,13 @@ fn install(tmp: tempfile::TempDir, path: &Path) -> Result<(), VaultError> {
     Ok(())
 }
 impl Vault {
+    /// Shrink the vault without changing its content or history.
+    /// Close all handles first, in every process. No password is needed.
+    /// This blocks and may need more free space than the current vault size.
+    /// Retry after Busy or Io. A successful no-op does not verify the vault.
+    pub fn compact(path: &Path) -> Result<(), VaultError> {
+        git::compact::run(&destination(path)?, MAX_OBJECT)
+    }
     /// Upload the saved head and return the commit confirmed by the host.
     /// This blocks during network I/O. Unsaved edits stay local.
     ///

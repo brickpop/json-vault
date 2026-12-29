@@ -261,7 +261,7 @@ fn unrelated_fetch_skips_derivation() {
     assert_eq!(DERIVATIONS.get(), 1);
     let (repo, _) = open(&dir.path().join("foreign"), 1 << 20).unwrap();
     let mut bytes = Vec::new();
-    pack::History::walk(&repo, head.0, None, 1 << 20)
+    history::History::walk(&repo, head.0, None, 1 << 20)
         .unwrap()
         .write(&repo, &mut bytes, 1 << 20)
         .unwrap();

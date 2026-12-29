@@ -670,7 +670,7 @@ fn upgrade_both_sides_before_comparing() {
 #[test]
 fn repair_incomplete_pack_install() {
     use std::fs;
-    for damage in ["pack", "idx", "interrupt"] {
+    for damage in ["pack", "idx", "interrupt", "discard"] {
         let f = pair();
         put(&f.b, "next");
         let tip = f.b.save().unwrap();
@@ -694,13 +694,23 @@ fn repair_incomplete_pack_install() {
         fs::create_dir_all(&dir).unwrap();
         let pack = dir.join(source.file_name().unwrap());
         let idx = pack.with_extension("idx");
-        if damage == "interrupt" {
+        if matches!(damage, "interrupt" | "discard") {
             let prior = f.a.head();
             fs::create_dir(&idx).unwrap();
             assert!(f.a.save().is_err());
             assert_eq!(f.a.head(), prior);
             assert_eq!(fs::read(&pack).unwrap(), fs::read(&source).unwrap());
             fs::remove_dir(&idx).unwrap();
+            if damage == "discard" {
+                f.a.discard().unwrap();
+                assert_eq!(get(&f.a), "base");
+                assert_eq!(f.a.save(), Ok(prior));
+                assert_eq!(
+                    get(&Vault::open(&f.path, catalog(), Options::plain()).unwrap()),
+                    "base"
+                );
+                continue;
+            }
         } else {
             let original = fs::read(source.with_extension(damage)).unwrap();
             fs::write(pack.with_extension(damage), &original[..8]).unwrap();
@@ -780,4 +790,34 @@ fn fork_beyond_last_offer() {
     v.merge(&inc, vec![]).unwrap();
     assert_eq!(v.save(), Ok(tip));
     assert_eq!(get(&v), "new");
+}
+
+#[test]
+fn compact_download_and_abandoned_history() {
+    let f = pair();
+    drop(f.b);
+    let b_path = f.dir.path().join("b");
+    let repack = |path: &Path| {
+        let ids = compact::objects(path);
+        Vault::compact(path).unwrap();
+        compact::check(path, &ids);
+        Vault::open(path, catalog(), Options::plain()).unwrap()
+    };
+    let b = repack(&b_path);
+    edit(&f.a, vec![note("mine")]);
+    let abandoned = f.a.save().unwrap();
+    put(&b, "winner");
+    b.save().unwrap();
+    b.push(&f.remote).unwrap();
+    let inc = f.a.fetch(&f.remote, &[]).unwrap().unwrap();
+    f.a.merge(&inc, vec![]).unwrap();
+    drop(inc);
+    let merged = f.a.save().unwrap();
+    drop(f.a);
+    let a = repack(&f.path);
+    git(&f.path, &["cat-file", "commit", &abandoned.to_string()]);
+    assert_eq!(a.push(&f.remote), Ok(merged));
+    let inc = b.fetch(&f.remote, &[]).unwrap().unwrap();
+    b.merge(&inc, vec![]).unwrap();
+    assert_eq!(b.save(), Ok(merged));
 }
