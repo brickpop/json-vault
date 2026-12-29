@@ -8,14 +8,16 @@ help:
 # Check formatting and lint native and WebAssembly targets
 [group('project')]
 check:
-    cargo fmt --check
+    cargo fmt --check --all
     cargo clippy --locked --features {{quote(features)}} --all-targets -- -D warnings
+    {{ if os() == "windows" { "exit 0" } else { "just _check-jvd" } }}
     cargo clippy --locked --features {{quote(features)}} --all-targets --target wasm32-unknown-unknown -- -D warnings
 
 # Run native tests and the in-memory database tests in Node
 [group('project')]
 test:
     cargo test --locked --features {{quote(features)}}
+    {{ if os() == "windows" { "exit 0" } else { "just test-jvd" } }}
     JV_EXPECT_INTEGER_NEGATIVE_ZERO=1 cargo test --locked --features {{quote(features)}} --features serde_json/arbitrary_precision --test loader integer_negative_zero
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node scripts/run-tests.mjs" cargo test --locked --features {{quote(features)}} --target wasm32-unknown-unknown --tests
 
@@ -29,7 +31,17 @@ corrupt rounds="10":
 [group('project')]
 build:
     cargo build --locked --features {{quote(features)}} --release
+    {{ if os() == "windows" { "exit 0" } else { "just _build-jvd" } }}
     cargo build --locked --features {{quote(features)}} --release --target wasm32-unknown-unknown
+
+# Exercise jvd with real Git clients and HTTP requests
+[group('project')]
+[linux]
+[macos]
+test-jvd:
+    cargo test --locked -p jvd
+    cargo build --locked -p jvd
+    python3 -B crates/jvd/tests/git_http.py target/debug/jvd
 
 # Measure an encrypted 100,000-row vault on Linux or macOS. Use just features=remote scale to include a push
 [group('project')]
@@ -37,6 +49,18 @@ build:
 [macos]
 scale:
     cargo test --locked --features {{quote(features)}} --release --test vault -- --ignored --exact scale::encrypted_vault --nocapture
+
+[private]
+[linux]
+[macos]
+_check-jvd:
+    cargo clippy --locked -p jvd --all-targets -- -D warnings
+
+[private]
+[linux]
+[macos]
+_build-jvd:
+    cargo build --locked --release -p jvd
 
 # Push and restore a synthetic vault with JV_GITHUB_URL and JV_GITHUB_TOKEN
 [group('project')]

@@ -1,0 +1,24 @@
+[package]
+name = "jvd"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+json-vault = { path = "../.." }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.10"
+getrandom = "0.4"
+url = "2"
+libc = "0.2"
+tempfile = "3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "fs", "io-util", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"

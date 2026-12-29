@@ -2,7 +2,7 @@
 
 JSON Vault is designed as one embeddable JSON database for desktop, web (WASM), and mobile apps. The aim is local operation where file storage is available and remote access through `jvd`. v0.1 ships local vaults on macOS, Linux and Windows, plus an in-memory database for WASM. Remote sync, browser vault access, and mobile support are planned; mobile is untested today.
 
-JSON Vault is licensed under [MPL-2.0](LICENSE).
+The JSON Vault library is licensed under [MPL-2.0](LICENSE). The separate `jvd` server is licensed under [AGPL-3.0](crates/jvd/LICENSE).
 
 A local vault stays in a Git repository you control: plain vaults use readable JSON Lines files, Git keeps history, and ordinary Git tools make backups without a server. Optional password encryption seals document bodies; collection names, row IDs and Git history remain visible.
 
@@ -110,6 +110,8 @@ After `Io`, keep the original handle open and pause further edits.
 ## Planned sync server
 
 `jvd` will be a sync server that speaks Git smart HTTPS and stores each user vault as a Git repository. It will issue one access key per device and vault; each browser counts as a device. It will handle Git objects and access checks without decoding user records or needing the vault password. Desktop apps will be able to sync through `jvd` or another Git host. Browser apps will read and write through `jvd` while keeping the open vault in memory. None of this is in v0.1.
+
+The separate `jvd` binary and its [operator guide](crates/jvd/README.md) are part of the planned remote work.
 
 ## Keep your data safe
 
