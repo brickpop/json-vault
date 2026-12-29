@@ -35,7 +35,7 @@ fn envelope(line: &[u8]) -> Result<Envelope> {
     require(!e.id.is_empty() && serde_json::to_vec(&e).map_err(|_| Damaged)? == line)?;
     Ok(e)
 }
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn check_envelope(line: &[u8]) {
     envelope(line).unwrap();
 }

@@ -1,6 +1,6 @@
 # JSON Vault
 
-JSON Vault is designed as one embeddable JSON database for desktop, web (WASM), and mobile apps. The aim is local operation where file storage is available and remote access through `jvd`. v0.1 ships local vaults on macOS, Linux and Windows, plus an in-memory database for WASM. Remote sync, browser vault access, and mobile support are planned; mobile is untested today.
+JSON Vault is designed as one embeddable JSON database for desktop, web (WASM), and mobile apps. The aim is local operation where file storage is available and remote access through `jvd`. v0.1 ships local vaults on macOS, Linux and Windows, plus an in-memory database for WASM. The optional `remote` feature adds desktop sync and in-memory browser vaults. Mobile is untested.
 
 The JSON Vault library is licensed under [MPL-2.0](LICENSE). The separate `jvd` server is licensed under [AGPL-3.0](crates/jvd/LICENSE).
 
@@ -107,9 +107,32 @@ After `Io`, keep the original handle open and pause further edits.
 4. If they differ, compare **both live views** across all collections. An edit that returned a row to its original value during the call can leave `changes()` empty. If yours is the only writer, apply the original view's differing rows and deletions as a batch on the reopened vault. Otherwise let the user choose.
 5. Save the reopened vault before closing the original. If only the old password worked, change the password on the reopened vault too.
 
-## Planned sync server
+## Use a vault in a browser
 
-`jvd` will be a sync server that speaks Git smart HTTPS and stores each user vault as a Git repository. It will issue one access key per device and vault; each browser counts as a device. It will handle Git objects and access checks without decoding user records or needing the vault password. Desktop apps will be able to sync through `jvd` or another Git host. Browser apps will read and write through `jvd` while keeping the open vault in memory. None of this is in v0.1.
+Enable `remote`, build for `wasm32-unknown-unknown` and use `wasm-bindgen --target web`. Run the app in a Web Worker so password hashing and decoding leave the page responsive. Serve the generated snippets alongside the module. For debug builds, set `opt-level = 3` under `[profile.dev.package.zlib-rs]` in the workspace manifest to remove unused C allocator references.
+
+Use a trusted page and an HTTPS Git host that allows the page's origin, such as `jvd` with `add-origin`. Give each device its own access key. Keep the password, key and unlocked data in the worker. The page must still be trusted. JavaScript copies of secrets cannot be reliably wiped. Browser requests omit cookies and referrers. Redirects, blocked origins and network failures can all appear as `Io`.
+
+```rust
+let remote = Remote::new(&url, &device_key)?;
+let vault = RemoteVault::open(remote, schema, Options::password(password)).await?;
+vault.db().apply(vault.db().view().revision(), edits)?;
+let confirmed = vault.save().await?;
+```
+
+- Use `RemoteVault::create` with the same arguments for an empty repository. Another creator can win (`Exists`). After a lost reply, try opening first. If the branch is still empty (`NotFound`), retry creation.
+- Open downloads the latest snapshot. Save uploads the edits present when it starts. You can keep editing. Check `changes()` afterwards and warn before closing with unsaved edits. Closing the page loses all in-memory state.
+- If a save reply is lost, retry `save()` on the same handle. It checks the remote head, resends the exact commit if needed and saves later edits separately. Until confirmed, `changes()` includes differences from both the last save and the submitted rows. On `Conflict`, keep the handle and call `vault.fetch(&[]).await?`. A verified history can settle the upload even if a newer commit needs another password.
+- Fetch returns `None` if the host has no newer version. Otherwise review the returned `Incoming` and call `vault.merge(&incoming, edits)?` with one resolution per conflict. Save to confirm the merged version. If `retired_password()` is true, show every incoming change for review, including all of `incoming.changes()`. If you get `Stale`, fetch again. During fetch, save or password change, you can edit rows, but another operation on the handle returns `Busy`.
+- Use `vault.change_password(new_password).await?` to save and rotate together. After `Io`, retry **that call with the same password on the same handle**. Repeat on `Io`. Only replace the stored password after `Ok` or `Password` on this direct retry. A first-call `Password` can mean invalid input. If the retry returns `Password` and `changes()` has edits, call `save()`. Save alone cannot tell you whether the password changed. After a reload, try opening with the new password first, then the old one.
+- On a rotation conflict, fetch and inspect `changes_password()` before merging. If another device rotated, pass its password to `fetch(&[password])`. A host can report a save it dropped. Only a later open shows what it kept.
+- `discard()` restores the last confirmed rows and forgets the upload. A delayed request can still land. Neither save nor discard overwrites a newer remote commit.
+- Fetch downloads the history since the last shared version. If that exceeds `Limits`, opening the latest snapshot may still work. Keep the original handle, open a second one and review your `changes()` against its rows before applying them there. If a proxy repeatedly blocks an upload, raise its body limit or use the second handle to save smaller groups of edits. Check for late arrivals before saving. Keep the original until the result is confirmed.
+- Browser limits are 256 MiB per pack in either direction, 64 MiB per object, 500,000 objects, 4 GiB total unpacked and 768 MB estimated row and index memory per version. Smaller caller limits still apply. A large desktop vault can return `Limits` in the browser. A full pack can take over 700 MB including JavaScript and WASM copies and decoding buffers. Delta chains stop at 256 levels. Downloads time out after 30 seconds without data or 10 minutes total. Uploads time out after one hour. Set any reverse proxy body limit high enough for the pack and allow the origin on error responses so the browser can recognize HTTP 413. Running out of browser memory can terminate the worker.
+
+### Test in Chromium
+
+Install Node.js, npm, Git, `jvd`, and the wasm-bindgen CLI matching [the lockfile](Cargo.lock). Run `npm ci --ignore-scripts --prefix tests/browser`, then `tests/browser/node_modules/.bin/playwright install chromium` or set `CHROME` to an installed Chromium executable. Run `just test-browser` on Linux or macOS with the browser sandbox enabled. The test server refuses uploads when less than 1 GiB remains free on the temporary volume. Set `JVD` and `GIT_BIN` to absolute executable paths if `jvd` is outside PATH or Git is outside `/usr/bin/git`. The [worker example](tests/browser/worker.js) uses a temporary loopback server and synthetic data.
 
 The separate `jvd` binary and its [operator guide](crates/jvd/README.md) are part of the planned remote work.
 

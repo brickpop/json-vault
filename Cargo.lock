@@ -830,6 +830,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23c3d75df24ec51259717e7fe7dc6ec39137fdd26c663683447084c27b67e0fd"
 dependencies = [
  "bstr",
+ "getrandom 0.4.4",
  "gix-error",
  "gix-hash",
  "gix-object",
@@ -1890,7 +1891,12 @@ dependencies = [
  "chrono",
  "getrandom 0.4.4",
  "gix",
+ "gix-actor",
+ "gix-hash",
+ "gix-object",
  "gix-pack",
+ "gix-zlib",
+ "js-sys",
  "libc",
  "reqwest",
  "rust_decimal",
@@ -1899,6 +1905,9 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "zeroize",
 ]
 

@@ -179,7 +179,7 @@ pub(super) fn reserve(
 }
 
 impl State {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
     pub(crate) fn edit(&self, key: &Key) -> Edit {
         match self.document(key) {
             Some(doc) => Edit::put(&key.0, doc.clone()),

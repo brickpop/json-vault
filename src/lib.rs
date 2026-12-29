@@ -1,6 +1,6 @@
 //! In-memory JSON documents, indexed reads, atomic edits and native Git vaults.
 #![doc = include_str!("../examples.md")]
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
 mod codec;
 #[cfg(test)]
 #[path = "../tests/corruption/mutate.rs"]
@@ -8,27 +8,30 @@ mod corrupt_mutate;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
 mod files;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
+#[cfg_attr(target_arch = "wasm32", path = "git/browser.rs")]
 mod git;
 mod limits;
 mod query;
 #[cfg(test)]
 mod query_tests;
 mod schema;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
 mod serialization;
 #[cfg(test)]
 mod tests;
 mod typed;
 mod validation;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
 mod vault;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
 pub use git::CommitId;
+#[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
+pub use vault::{Access, Options, VaultError};
 #[cfg(not(target_arch = "wasm32"))]
-pub use vault::{Access, ObjectFormat, Options, Vault, VaultError};
+pub use vault::{ObjectFormat, Vault};
 
 pub use edit::{Edit, Outcome, Revision};
 pub use limits::Limits;
@@ -92,9 +95,9 @@ struct Table {
 type Key = (String, String);
 #[derive(Clone)]
 struct State {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
     version: u32,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
     binding: String,
     limits: Limits,
     tables: BTreeMap<String, Table>,
@@ -161,9 +164,9 @@ impl State {
             return Err(Error::LimitExceeded);
         }
         let mut state = State {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
             version: schema.version,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
             binding: schema.binding,
             limits,
             tables: BTreeMap::new(),
@@ -271,12 +274,15 @@ impl Collection {
     }
 }
 
-#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+#[cfg(feature = "remote")]
 pub use git::remote::Remote;
 
-#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+#[cfg(feature = "remote")]
 mod merge;
-#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+#[cfg(feature = "remote")]
 pub use merge::RowConflict;
-#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+#[cfg(feature = "remote")]
 pub use vault::Incoming;
+
+#[cfg(all(feature = "remote", target_arch = "wasm32"))]
+pub use vault::RemoteVault;

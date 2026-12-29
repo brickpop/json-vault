@@ -3,7 +3,7 @@ use super::*;
 use http::{GetResponse, Http, PostBodyDataKind, PostResponse, reqwest::Remote as Client};
 use std::io::{BufRead, Read};
 
-const REPLY: u64 = 1 << 20;
+const REPLY: u64 = wire::REPLY as u64;
 const DOWNLOAD: u64 = 4 << 30;
 #[derive(Clone, Default)]
 pub(super) struct Budget {

@@ -222,7 +222,7 @@ impl Model {
 #[derive(Clone)]
 pub struct DbSchema {
     pub(crate) previous: Option<Arc<(DbSchema, chain::Migration)>>,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
     pub(crate) binding: String,
     pub(crate) version: u32,
     pub(crate) models: Arc<BTreeMap<String, Definition>>,
@@ -242,7 +242,7 @@ impl DbSchema {
                 Ok(Self {
                     version,
                     previous: None,
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
                     binding: String::new(),
                     models: Arc::default(),
                 })
@@ -299,7 +299,7 @@ impl Builder {
             }
         }
         db.previous = previous.map(Arc::new);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
         {
             db.binding = crate::serialization::fingerprint(&db);
         }
@@ -308,7 +308,7 @@ impl Builder {
 }
 
 mod chain;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
 pub(crate) use chain::Migration;
 
 pub use chain::{ModelChanges, Predecessor, Version};

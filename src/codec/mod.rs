@@ -1,9 +1,9 @@
 //! One manifest and a sorted set of part files per version.
 mod crypto;
-#[cfg(all(test, feature = "remote"))]
+#[cfg(all(test, feature = "remote", not(target_arch = "wasm32")))]
 thread_local! {pub(crate) static DERIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
 mod files;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 mod upgrade;
 use crate::{
@@ -58,7 +58,7 @@ fn decode<const N: usize>(s: &str) -> Result<[u8; N]> {
     }
     Ok(out)
 }
-fn credential(password: &str) -> Result<()> {
+pub(crate) fn credential(password: &str) -> Result<()> {
     if (1..=1024).contains(&password.len()) {
         Ok(())
     } else {

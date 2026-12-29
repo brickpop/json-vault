@@ -6,7 +6,10 @@ license = "MPL-2.0"
 publish = false
 
 [features]
-remote = ["gix/blocking-http-transport-reqwest-rust-tls", "dep:reqwest"]
+remote = ["gix/blocking-http-transport-reqwest-rust-tls", "dep:reqwest",
+    "dep:gix-pack", "dep:gix-object", "dep:gix-hash", "dep:gix-zlib", "dep:gix-actor",
+    "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:url",
+    "dep:argon2", "dep:base64", "dep:chacha20poly1305", "dep:getrandom", "dep:zeroize", "dep:sha2"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -45,3 +48,24 @@ default-members = ["."]
 [[example]]
 name = "github_check"
 required-features = ["remote"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+gix-pack = { version = "0.78", default-features = false, features = ["wasm", "sha1", "sha256"], optional = true }
+gix-object = { version = "0.67", default-features = false, optional = true }
+gix-hash = { version = "0.29", default-features = false, features = ["sha1", "sha256"], optional = true }
+gix-zlib = { version = "0.4", optional = true }
+gix-actor = { version = "0.45", optional = true }
+wasm-bindgen = { version = "0.2.130", optional = true }
+wasm-bindgen-futures = { version = "0.4.80", optional = true }
+js-sys = { version = "0.3.107", optional = true }
+url = { version = "2.5", optional = true }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"], optional = true }
+base64 = { version = "0.22.1", optional = true }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"], optional = true }
+getrandom = { version = "0.4.4", features = ["wasm_js"], optional = true }
+zeroize = { version = "1.9.2", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+# Eliminate unused C allocator references on wasm32-unknown-unknown.
+[profile.dev.package.zlib-rs]
+opt-level = 3

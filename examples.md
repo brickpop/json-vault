@@ -75,3 +75,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 ```
+
+## Browser app
+
+**Run the test.** Follow the [Chromium setup](README.md#test-in-chromium) and run `just test-browser`. It starts a temporary `jvd`, creates an encrypted vault, tests recovery after interrupted requests and reopens the saved book. The temporary vault disappears when the test ends.
+
+**Use your own page.** Use a dedicated demo repository. **Every successful open in the page below inserts or replaces book `b1` with “Dune” and saves it.** The vault must use the exact [version 1 books schema](examples/browser/online.rs), with a text ID and an indexed title.
+
+1. Follow the [operator guide](crates/jvd/README.md#install-and-start) to add an empty repository, issue a browser device key and allow your page’s origin with `add-origin`.
+2. Serve the contents of `target/web/` from the test build (`$CARGO_TARGET_DIR/web/` if set). Keep the generated JS, WASM and `snippets/` together. The module loads the [fetch adapter](src/git/fetch.js) automatically. Copy [create.js](examples/browser/create.js) and [the example worker.js](examples/browser/worker.js) beside them. Serve your page there too, over HTTPS. The worker in `tests/browser/` is for testing only.
+3. Supply the HTTPS repository `url`, device `key` and vault `password` at runtime. Your page provides `showStatus` to display replies. A new repository has no vault yet. Run this once to call `RemoteVault::create` with the books schema. Wait for `created`. If the reply is lost, try opening before creating again.
+
+```js
+const setup = new Worker("./create.js", { type: "module" });
+setup.onmessage = ({ data }) => showStatus(data);
+setup.postMessage({ action: "create", payload: { url, key, password } });
+```
+
+**Open and edit.** Send one request at a time. The worker accepts only `open`, `edit` and `save`.
+
+```js
+const worker = new Worker("./worker.js", { type: "module" });
+const openBooks = () => worker.postMessage({ action: "open", payload: { url, key, password } });
+const saveBooks = () => worker.postMessage({ action: "save" });
+worker.onmessage = ({ data }) => {
+  if (data === "ready") worker.postMessage({ action: "edit", payload: { title: "Dune" } });
+  else if (data === "edited") saveBooks();
+  else showStatus(data);
+};
+openBooks();
+```
+
+- **open offline** means there is no handle. Check connectivity, the URL and the allowed origin, then call `openBooks()` with the credentials available.
+- **save offline** means the automatic retry also failed. Keep the same worker alive and call `saveBooks()` when connected. Only `saved` confirms the edit. Reloading loses unsaved work.
+- **conflict** means another writer advanced the vault. Extend the worker with Rust [fetch and merge](README.md#use-a-vault-in-a-browser) to review both versions before saving.

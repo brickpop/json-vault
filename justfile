@@ -66,3 +66,17 @@ _build-jvd:
 [group('project')]
 github-check:
     cargo run --locked --features remote --example github_check
+
+# Exercise the browser and desktop against a local jvd in sandboxed Chromium
+[group('remote')]
+test-browser:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export CARGO_TARGET_DIR="$(node -p 'require("node:path").resolve(process.env.CARGO_TARGET_DIR || "target")')"
+    cd tests/browser
+    cargo fmt --check
+    cargo clippy --locked --release --bin browser-check -- -D warnings
+    cargo clippy --locked --release --lib --target wasm32-unknown-unknown -- -D warnings
+    cargo build --locked --release --target wasm32-unknown-unknown --lib
+    wasm-bindgen --target web --out-dir "$CARGO_TARGET_DIR/web" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/browser_check.wasm"
+    cargo build --locked --release --bin browser-check --message-format=json-render-diagnostics | node run.mjs "$CARGO_TARGET_DIR/web"

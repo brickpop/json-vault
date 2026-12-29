@@ -1,25 +1,33 @@
 use super::*;
-use gix_pack::data::{self, entry::Header, input};
+#[cfg(not(target_arch = "wasm32"))]
+use gix::{hash, zlib};
+#[cfg(not(target_arch = "wasm32"))]
+use gix_pack::data::input;
+use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
-    io::{BufReader, Read, Seek, Write},
+    io::{BufReader, Seek},
     sync::atomic::AtomicBool,
 };
 
+use gix_pack::data::{self, entry::Header};
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const MAX_COUNT: u32 = 2_000_000;
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const UNPACKED: u64 = 64 << 30;
 
 pub(super) fn start<W: Write>(
     out: W,
-    hash: gix::hash::Kind,
+    hash: hash::Kind,
     count: usize,
-) -> Result<gix::hash::io::Write<W>> {
+) -> Result<hash::io::Write<W>> {
     let count = u32::try_from(count).map_err(|_| Limits)?;
-    let mut stream = gix::hash::io::Write::new(out, hash);
+    let mut stream = hash::io::Write::new(out, hash);
     stream.write_all(&data::header::encode(data::Version::V2, count))?;
     Ok(stream)
 }
 
-pub(super) fn finish<W: Write>(mut stream: gix::hash::io::Write<W>) -> Result<()> {
+pub(super) fn finish<W: Write>(mut stream: hash::io::Write<W>) -> Result<()> {
     let digest = stream.hash.try_finalize().map_err(|_| Damaged)?;
     stream.inner.write_all(digest.as_bytes())?;
     Ok(())
@@ -27,7 +35,7 @@ pub(super) fn finish<W: Write>(mut stream: gix::hash::io::Write<W>) -> Result<()
 
 pub(super) fn entry(header: Header, bytes: &[u8], out: &mut impl Write) -> Result<()> {
     header.write_to(bytes.len() as u64, &mut *out)?;
-    let mut encoder = gix::zlib::stream::deflate::Write::new(out, gix::zlib::Compression::DEFAULT);
+    let mut encoder = zlib::stream::deflate::Write::new(out, zlib::Compression::DEFAULT);
     encoder.write_all(bytes)?;
     encoder.flush()?;
     Ok(())
@@ -57,11 +65,24 @@ fn delta_size(mut prefix: &[u8], max: u64) -> Result<u64> {
     Ok(value)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn count(
     file: &mut BufReader<File>,
-    hash: gix::hash::Kind,
+    hash: hash::Kind,
+    max: u64,
+    left: u64,
+) -> Result<()> {
+    let len = file.get_ref().metadata()?.len();
+    scan(file, len, hash, max, left, |_| {})
+}
+
+pub(super) fn scan(
+    file: &mut impl io::BufRead,
+    len: u64,
+    hash: hash::Kind,
     max: u64,
     mut left: u64,
+    mut visit: impl FnMut(u64),
 ) -> Result<()> {
     let mut header = [0; data::header::SIZE];
     file.read_exact(&mut header)?;
@@ -69,10 +90,11 @@ pub(super) fn count(
     if n > MAX_COUNT {
         return Err(Limits);
     }
-    let mut decoder = gix::zlib::Decompress::new();
+    let mut decoder = zlib::Decompress::new();
     let mut buf = [0; 16384];
     let mut offset = data::header::SIZE as u64;
     for _ in 0..n {
+        visit(offset);
         let entry = data::Entry::from_read(file, offset, hash.len_in_bytes())?;
         let length = entry.decompressed_size;
         if length > max {
@@ -85,7 +107,7 @@ pub(super) fn count(
         decoder.reset();
         let mut first = true;
         loop {
-            let n = gix::zlib::stream::inflate::read(file, &mut decoder, &mut buf)?;
+            let n = zlib::stream::inflate::read(file, &mut decoder, &mut buf)?;
             if decoder.total_out() > length {
                 return Err(Damaged);
             }
@@ -104,18 +126,14 @@ pub(super) fn count(
             return Err(Damaged);
         }
     }
-    if offset + hash.len_in_bytes() as u64 != file.get_ref().metadata()?.len() {
+    if offset + hash.len_in_bytes() as u64 != len {
         return Err(Damaged);
     }
     Ok(())
 }
 
-pub(super) fn index(
-    path: &Path,
-    idx: &Path,
-    hash: gix::hash::Kind,
-    max: usize,
-) -> Result<ObjectId> {
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn index(path: &Path, idx: &Path, hash: hash::Kind, max: usize) -> Result<ObjectId> {
     let mut source = BufReader::new(File::open(path)?);
     count(&mut source, hash, max as u64, UNPACKED)?;
     source.rewind()?;

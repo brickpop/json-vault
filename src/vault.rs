@@ -1,6 +1,6 @@
 use crate::{Database, Edit, Error, Snapshot, State};
 use std::{fmt, io, sync::Arc};
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
 /// Encrypted vaults expose collection names, row IDs, sizes, changed rows,
@@ -18,6 +18,7 @@ impl fmt::Debug for Access {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectFormat {
     Sha256,
@@ -82,8 +83,8 @@ pub enum VaultError {
     /// Vault content failed verification.
     Damaged,
     /// System, storage or network failure.
-    /// After this error from save, reopen; the save may have landed. After
-    /// this error from create, check whether the vault now opens.
+    /// A save may have landed. Reopen a local vault or retry a browser save.
+    /// After this error from create, check whether the vault now opens.
     Io(io::ErrorKind),
 }
 impl std::fmt::Display for VaultError {
@@ -175,20 +176,21 @@ use crate::{
     git,
 };
 use VaultError::*;
-use std::{
-    path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod faults;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod storage;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod upgrades;
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_OBJECT: usize = codec::stored_limit(crate::limits::MAX_ROWS, true);
 
+#[cfg(not(target_arch = "wasm32"))]
 fn open_repo(path: &Path) -> Result<(git::Repository, CommitId), VaultError> {
     git::open(path, MAX_OBJECT)
 }
@@ -198,23 +200,18 @@ mod incoming;
 #[cfg(feature = "remote")]
 pub use incoming::Incoming;
 
-struct Saved {
-    #[cfg(feature = "remote")]
-    pending: Option<Arc<incoming::Pending>>,
-    keys: Option<Arc<Keys>>,
-    head: CommitId,
-    digests: codec::Digests,
-    upgrade: bool,
-}
+mod state;
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+use state::Saved;
+use state::Session;
+
 /// One local bare repository. Keep its directory private. All Git operations
 /// that write to this repository must run with every vault handle closed.
 /// An older, intact copy is valid. Authentication does not prove freshness.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Vault {
-    #[cfg(feature = "remote")]
-    schema: DbSchema,
     path: PathBuf,
-    db: Database,
-    saved: RwLock<Saved>,
+    session: Session,
     operation: Mutex<()>,
 }
 fn password(access: Access) -> Option<Zeroizing<String>> {
@@ -225,6 +222,7 @@ fn password(access: Access) -> Option<Zeroizing<String>> {
 }
 // Resolve parent links once. Leave the final entry for the repository's
 // own link check, including when the supplied path ends in a separator.
+#[cfg(not(target_arch = "wasm32"))]
 fn destination(path: &Path) -> Result<PathBuf, VaultError> {
     let absolute = std::path::absolute(path)?;
     let name = absolute.file_name().ok_or(Unsupported)?;
@@ -238,6 +236,7 @@ fn destination(path: &Path) -> Result<PathBuf, VaultError> {
     })?;
     Ok(resolved.join(name))
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn stage(parent: &Path) -> Result<tempfile::TempDir, VaultError> {
     let mut staging = tempfile::Builder::new();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -246,21 +245,23 @@ fn stage(parent: &Path) -> Result<tempfile::TempDir, VaultError> {
         staging.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let tmp = staging.prefix(".vault-").tempdir_in(parent)?;
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     faults::hit("staging")?;
     git::Root::owned(tmp.path())?.protect()?;
     Ok(tmp)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn install(tmp: tempfile::TempDir, path: &Path) -> Result<(), VaultError> {
     let parent = path.parent().ok_or(Exists)?;
     git::flush_tree(tmp.path())?;
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     faults::hit("rename")?;
     git::install(tmp.path(), path)?;
     let _ = tmp.keep();
     git::directory(parent)?;
     Ok(())
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Vault {
     /// Shrink the vault without changing its content or history.
     /// Close all handles first, in every process. No password is needed.
@@ -332,9 +333,7 @@ impl Vault {
         if path.symlink_metadata().is_ok() {
             return Err(Exists);
         }
-        let db = Database::memory_with_limits(schema.clone(), vec![], options.limits)?;
-        let keys = pass.map(Keys::new).transpose()?;
-        let (files, digests) = codec::encode(keys.as_ref(), &db.view(), None, |_, _| Err(Damaged))?;
+        let (db, keys, files, digests) = genesis(&schema, options.limits, pass)?;
         let tmp = stage(parent)?;
         let repo = git::init(tmp.path(), format, MAX_OBJECT)?;
         let head = git::publish(&repo, None, &files)?;
@@ -342,17 +341,7 @@ impl Vault {
         install(tmp, &path)?;
         Ok(Self {
             path,
-            #[cfg(feature = "remote")]
-            schema,
-            db,
-            saved: RwLock::new(Saved {
-                #[cfg(feature = "remote")]
-                pending: None,
-                keys: keys.map(Arc::new),
-                head,
-                digests,
-                upgrade: false,
-            }),
+            session: Session::new(schema, db, head, keys, digests, false),
             operation: Mutex::new(()),
         })
     }
@@ -375,80 +364,42 @@ impl Vault {
         let root = git::Root::owned(&path)?;
         git::check_tree(&path)?;
         let (repo, head) = open_repo(&path)?;
-        let tree = git::snapshot(&repo, head)?;
+        let mut tree = git::snapshot(&repo, head)?;
         let manifest = tree.file(&repo, codec::HEADER, codec::MANIFEST)?;
         let parent = tree.parent.map(|p| p.to_string());
         let layout = codec::Layout::new(&manifest, pass, parent.as_deref())?;
         let upgrade = layout.version < schema.version;
-        let (db, digests) = Self::decode(&repo, tree, &layout, schema.clone(), limits)?;
+        let (db, digests) = Session::decode(&repo, &mut tree, &layout, schema.clone(), limits)?;
         let keys = layout.keys;
         root.protect()?;
         Ok(Self {
             path,
-            #[cfg(feature = "remote")]
-            schema,
-            db,
-            saved: RwLock::new(Saved {
-                #[cfg(feature = "remote")]
-                pending: None,
-                keys: keys.map(Arc::new),
-                head,
-                digests,
-                upgrade,
-            }),
+            session: Session::new(schema, db, head, keys, digests, upgrade),
             operation: Mutex::new(()),
         })
     }
-    fn decode(
-        repo: &git::Repository,
-        mut tree: git::SnapshotTree,
-        layout: &codec::Layout,
-        schema: DbSchema,
-        limits: crate::Limits,
-    ) -> Result<(Database, codec::Digests), VaultError> {
-        layout.open(schema, limits, || {
-            tree.list(repo, limits.rows, |name| {
-                layout.collections.contains_key(name)
-            })?;
-            layout.paths(tree.paths().filter(|s| s.as_str() != codec::HEADER))?;
-            #[cfg(test)]
-            faults::hit("rows")?;
-            tree.files(
-                repo,
-                codec::HEADER,
-                codec::stored_limit(limits.rows, layout.keys.is_some()),
-            )
-        })
-    }
     pub fn db(&self) -> &Database {
-        &self.db
+        &self.session.db
     }
     /// Whether [Self::changes] would return any edits, without copying rows.
     /// Returns `false` when a pending merge or schema upgrade leaves the rows
     /// unchanged. Still call [Self::save] to finish it. This can write a new
     /// commit or advance to the remote commit.
     pub fn has_changes(&self) -> bool {
-        !self.db.0.snapshot().dirty.is_empty()
+        !self.db().0.snapshot().dirty.is_empty()
     }
 
     /// Net edits against this handle's saved base, excluding upgrades.
     pub fn changes(&self) -> Vec<Edit> {
-        changes(&self.db.0.snapshot())
+        changes(&self.session.db.0.snapshot())
     }
     pub fn head(&self) -> CommitId {
-        self.saved.read().unwrap().head
+        self.session.head()
     }
     /// Restore the in-memory base with a fresh revision. Pending upgrades remain.
     pub fn discard(&self) -> Result<(), VaultError> {
         let _op = crate::edit::reserve(&self.operation)?;
-        let _writer = crate::edit::reserve(&self.db.0.writer)?;
-        #[cfg(feature = "remote")]
-        self.saved.write().unwrap().pending.take();
-        let mut versions = self.db.0.versions.write().unwrap();
-        let mut next = versions.base.as_ref().clone();
-        next.revision = Revision::fresh();
-        versions.live = Arc::new(next);
-        Ok(())
+        self.session.discard()
     }
     /// Save a pinned view, retaining any edits made during the save. A writable
     /// vault directory is required even with no edits. A clean save checks for
@@ -475,24 +426,15 @@ impl Vault {
     pub fn change_password(&self, new: String) -> Result<CommitId, VaultError> {
         let new = Zeroizing::new(new);
         let _op = crate::edit::reserve(&self.operation)?;
-        let saved = self.saved.read().unwrap();
-        let current = saved.keys.as_deref().ok_or(AccessMismatch)?;
-        #[cfg(feature = "remote")]
-        if let Some(next) = saved.pending.as_ref().and_then(|p| p.next.as_deref())
-            && !current.same(next)
-        {
-            next.check_new(&new)?;
-        }
-        let keys = current.rotate(new)?;
-        drop(saved);
+        let keys = self.session.saved.read().unwrap().rotate(new)?;
         self.save_with(Some(keys))
     }
 
     fn save_with(&self, replacement: Option<Keys>) -> Result<CommitId, VaultError> {
         let _lock = git::lock(&self.path)?;
-        let view = self.db.view();
+        let view = self.session.db.view();
         let (repo, head) = open_repo(&self.path)?;
-        let saved = self.saved.read().unwrap();
+        let saved = self.session.saved.read().unwrap();
         if saved.head != head {
             return Err(Conflict);
         }
@@ -500,46 +442,32 @@ impl Vault {
         let pending = saved.pending.as_deref();
         #[cfg(feature = "remote")]
         let repo = if let Some(p) = pending {
-            p.pack.install(&repo, p.boundary, MAX_OBJECT)?
+            p.source
+                .pack
+                .install(&repo, p.source.boundary, MAX_OBJECT)?
         } else {
             repo
         };
-        let base = View(self.db.0.versions.read().unwrap().base.clone());
-        let source = (head, &base, &saved.digests, saved.upgrade);
-        #[cfg(feature = "remote")]
-        let source = pending.map_or(source, |p| (p.pack.head, &p.view, &p.digests, p.upgrade));
-        let (parent_id, base, digests, upgrade) = source;
-        let keys = saved.keys.clone();
-        #[cfg(feature = "remote")]
-        let keys = pending.map_or(keys, |p| p.next.clone());
-        let rewrite = upgrade || replacement.is_some();
-        #[cfg(feature = "remote")]
-        let rewrite = rewrite || pending.is_some_and(|p| p.rekey);
-        let keys = replacement.map(Arc::new).or(keys);
-        let mut tree = git::snapshot(&repo, parent_id)?;
-        if head == parent_id && view.0.dirty.is_empty() && !rewrite {
+        let base = self.session.base();
+        let plan = saved.plan(&base, replacement);
+        let mut tree = git::snapshot(&repo, plan.parent)?;
+        if plan.unchanged(head, &view) {
             return self.flush_head(head);
         }
         #[cfg(feature = "remote")]
-        let advance = pending.is_some() && !rewrite && view.0.same_rows(&base.0);
+        let advance = plan.advance(&saved, &view);
         #[cfg(not(feature = "remote"))]
         let advance = false;
         let (head, digests) = if advance {
             (
-                git::move_main(&repo, Some(head), parent_id)?,
-                digests.clone(),
+                git::move_main(&repo, Some(head), plan.parent)?,
+                plan.digests.clone(),
             )
         } else {
-            tree.list(&repo, view.0.limits.rows, |name| digests.contains_key(name))?;
-            let parent = codec::Parent {
-                id: &parent_id.to_string(),
-                view: base,
-                digests: (!rewrite).then_some(digests),
-            };
-            let (files, digests) =
-                codec::encode(keys.as_deref(), &view, Some(parent), |name, max| {
-                    tree.file(&repo, name, max)
-                })?;
+            tree.list(&repo, view.0.limits.rows, |name| {
+                plan.digests.contains_key(name)
+            })?;
+            let (files, digests) = plan.encode(&view, |name, max| tree.file(&repo, name, max))?;
             (
                 git::publish_on(&repo, Some(&tree), Some(head), &files)?,
                 digests,
@@ -547,18 +475,9 @@ impl Vault {
         };
         #[cfg(test)]
         faults::hit("published")?;
+        let keys = plan.keys;
         drop(saved);
-        let mut saved = self.saved.write().unwrap();
-        self.db.accept(view.0);
-        *saved = Saved {
-            keys,
-            #[cfg(feature = "remote")]
-            pending: None,
-            head,
-            digests,
-            upgrade: false,
-        };
-        drop(saved);
+        self.session.accept(view, head, digests, keys);
         self.flush_head(head)
     }
 
@@ -569,3 +488,41 @@ impl Vault {
         Ok(head)
     }
 }
+
+impl Session {
+    fn decode(
+        repo: &git::Repository,
+        tree: &mut git::SnapshotTree,
+        layout: &codec::Layout,
+        schema: DbSchema,
+        limits: crate::Limits,
+    ) -> Result<(Database, codec::Digests), VaultError> {
+        layout.open(schema, limits, || {
+            tree.list(repo, limits.rows, |name| {
+                layout.collections.contains_key(name)
+            })?;
+            layout.paths(tree.paths().filter(|s| s.as_str() != codec::HEADER))?;
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            faults::hit("rows")?;
+            tree.files(
+                repo,
+                codec::HEADER,
+                codec::stored_limit(limits.rows, layout.keys.is_some()),
+            )
+        })
+    }
+}
+fn genesis(
+    schema: &DbSchema,
+    limits: crate::Limits,
+    pass: Option<Zeroizing<String>>,
+) -> Result<(Database, Option<Keys>, crate::files::Files, codec::Digests), VaultError> {
+    let db = Database::memory_with_limits(schema.clone(), vec![], limits)?;
+    let keys = pass.map(Keys::new).transpose()?;
+    let (files, digests) = codec::encode(keys.as_ref(), &db.view(), None, |_, _| Err(Damaged))?;
+    Ok((db, keys, files, digests))
+}
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+pub use browser::RemoteVault;

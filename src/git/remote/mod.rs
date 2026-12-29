@@ -1,6 +1,6 @@
 //! Smart HTTP, protocol v1. Only the saved history of main crosses the wire.
 use super::*;
-use base64::{Engine, engine::general_purpose::STANDARD};
+
 use gix::protocol::transport::{
     Protocol, Service,
     client::{
@@ -16,53 +16,17 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use zeroize::Zeroizing;
+
 mod count;
 mod fetch;
 pub(crate) use fetch::Fetched;
 mod history;
 use count::{Budget, Counted};
 
-/// A Git HTTPS repository and its HTTP Basic password. Never stored in the vault.
-pub struct Remote {
-    url: reqwest::Url,
-    authorization: Zeroizing<String>,
-}
+#[path = "../address.rs"]
+mod address;
+pub use address::Remote;
 impl Remote {
-    /// Use HTTPS, or HTTP to literal 127.0.0.1 or [::1] for local development.
-    /// Credentials, queries and fragments are not accepted in the URL.
-    pub fn new(url: &str, key: &str) -> Result<Self> {
-        let invalid = Io(io::ErrorKind::InvalidInput);
-        let (scheme, rest) = url.split_once("://").ok_or(invalid)?;
-        let authority = rest.split('/').next().ok_or(invalid)?;
-        if authority.is_empty()
-            || authority.contains('@')
-            || url.contains(['?', '#', '\\'])
-            || url.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(invalid);
-        }
-        let url = reqwest::Url::parse(url).map_err(|_| invalid)?;
-        let host = url.host_str().ok_or(invalid)?;
-        let local = matches!(host, "127.0.0.1" | "[::1]")
-            && (authority == host
-                || authority
-                    .strip_prefix(host)
-                    .is_some_and(|s| s.starts_with(':')));
-        if !(scheme == "https" || scheme == "http" && local)
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(invalid);
-        }
-        let credentials = Zeroizing::new(format!("x-access-token:{key}"));
-        let mut authorization =
-            Zeroizing::new(String::with_capacity(6 + credentials.len().div_ceil(3) * 4));
-        authorization.push_str("Basic ");
-        STANDARD.encode_string(credentials.as_bytes(), &mut authorization);
-        Ok(Self { url, authorization })
-    }
-
     fn connect(&self, service: Service) -> Result<Connection> {
         let url =
             gix::url::parse(self.url.as_str()).map_err(|_| Io(io::ErrorKind::InvalidInput))?;
@@ -258,28 +222,16 @@ impl Connection {
             .wire
             .request(WriteMode::Binary, MessageKind::Flush, false)
             .map_err(|_| self.budget.error())?;
-        req.write_all(
-            format!(
-                "{old} {head} {MAIN}\0report-status object-format={}",
-                self.hash
-            )
-            .as_bytes(),
-        )?;
+        req.write_all(wire::update(old, head).as_bytes())?;
         req.write_message(MessageKind::Flush)?;
         let (mut output, mut reply) = req.into_parts();
         history.write(repo, &mut output, max)?;
         drop(output);
+        let mut unpack = String::new();
         let mut status = String::new();
-        reply
-            .read_line(&mut status)
-            .map_err(|_| self.budget.error())?;
-        if status.trim_end() != "unpack ok" {
-            return Err(self.budget.error());
+        for line in [&mut unpack, &mut status] {
+            reply.read_line(line).map_err(|_| self.budget.error())?;
         }
-        status.clear();
-        reply
-            .read_line(&mut status)
-            .map_err(|_| self.budget.error())?;
         if reply
             .read_line(&mut String::new())
             .map_err(|_| self.budget.error())?
@@ -288,13 +240,7 @@ impl Connection {
         {
             return Err(self.budget.error());
         }
-        if status.trim_end() == format!("ok {MAIN}") {
-            Ok(true)
-        } else if status.starts_with(&format!("ng {MAIN} ")) {
-            Ok(false)
-        } else {
-            Err(self.budget.error())
-        }
+        wire::report(&unpack, &status).ok_or_else(|| self.budget.error())
     }
 
     fn receive(&mut self, head: ObjectId, file: &mut File, have: &[ObjectId]) -> Result<()> {
@@ -306,7 +252,7 @@ impl Connection {
                 false,
             )
             .map_err(|_| self.budget.error())?;
-        req.write_all(format!("want {head} side-band-64k ofs-delta no-progress").as_bytes())?;
+        req.write_all(wire::want(head).as_bytes())?;
         req.write_message(MessageKind::Flush)?;
         for id in have {
             req.write_all(format!("have {id}").as_bytes())?;

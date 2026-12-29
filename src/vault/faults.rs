@@ -41,12 +41,14 @@ fn open(path: &Path) -> Vault {
     Vault::open(path, schema(), Options::plain()).unwrap()
 }
 fn edit(v: &Vault, s: &str) {
-    v.db.apply(v.db.view().revision(), vec![put("a", s)])
+    v.db()
+        .apply(v.db().view().revision(), vec![put("a", s)])
         .unwrap();
 }
 fn check(v: &Vault, s: &str) {
     assert_eq!(
-        v.db.view()
+        v.db()
+            .view()
             .collection("items")
             .unwrap()
             .get("a")
@@ -109,20 +111,22 @@ fn callback_can_save() {
     let p = scratch.path().join("v");
     let v = create(&p);
     edit(&v, "A");
-    v.db.update_many(
-        v.db.view()
-            .collection("items")
-            .unwrap()
-            .find()
-            .where_eq("v", "A"),
-        |row| {
-            assert_eq!(v.discard(), Err(Busy));
-            v.save().unwrap();
-            row["v"] = "B".into();
-            Ok(())
-        },
-    )
-    .unwrap();
+    v.db()
+        .update_many(
+            v.db()
+                .view()
+                .collection("items")
+                .unwrap()
+                .find()
+                .where_eq("v", "A"),
+            |row| {
+                assert_eq!(v.discard(), Err(Busy));
+                v.save().unwrap();
+                row["v"] = "B".into();
+                Ok(())
+            },
+        )
+        .unwrap();
     assert_eq!(v.changes().len(), 1);
     check(&open(&p), "A");
     v.save().unwrap();
@@ -133,21 +137,22 @@ fn concurrent_callback() {
     let scratch = tempfile::tempdir().unwrap();
     let p = scratch.path().join("v");
     let v = create(&p);
-    v.db.apply(
-        v.db.view().revision(),
-        vec![put("a", "A"), put("451", "keep")],
-    )
-    .unwrap();
+    v.db()
+        .apply(
+            v.db().view().revision(),
+            vec![put("a", "A"), put("451", "keep")],
+        )
+        .unwrap();
     std::thread::scope(|scope| {
         let (start, wait) = mpsc::channel();
         let (done, resume) = mpsc::channel();
         let vault = &v;
         scope.spawn(move || {
             vault
-                .db
+                .db()
                 .update_many(
                     vault
-                        .db
+                        .db()
                         .view()
                         .collection("items")
                         .unwrap()
@@ -383,7 +388,8 @@ fn untouched_part_needs_no_flush_after_reopen() {
     let tmp = tempfile::tempdir().unwrap();
     let p = sync_test_path(tmp.path());
     let v = create(&p);
-    v.db.apply(v.db.view().revision(), vec![put("b", "keep")])
+    v.db()
+        .apply(v.db().view().revision(), vec![put("b", "keep")])
         .unwrap();
     let head = v.save().unwrap();
     drop(v);
@@ -419,18 +425,20 @@ fn mismatched_old_encrypted_digest() {
         let p = tmp.path().join("v");
         let opts = || Options::password("test".into());
         let v = Vault::create(&p, schema(), opts(), format).unwrap();
-        v.db.apply(
-            v.db.view().revision(),
-            vec![put("a", "old"), put("451", "keep")],
-        )
-        .unwrap();
+        v.db()
+            .apply(
+                v.db().view().revision(),
+                vec![put("a", "old"), put("451", "keep")],
+            )
+            .unwrap();
         let h = v.save().unwrap();
         drop(v);
         let v = Vault::open(&p, schema(), opts()).unwrap();
         edit(&v, "new");
         // Change only the expected digest in memory. Keep the Git bytes intact.
-        let original = v.saved.read().unwrap().digests.clone();
-        v.saved
+        let original = v.session.saved.read().unwrap().digests.clone();
+        v.session
+            .saved
             .write()
             .unwrap()
             .digests
@@ -445,7 +453,7 @@ fn mismatched_old_encrypted_digest() {
         let old = Vault::open(&p, schema(), opts()).unwrap();
         assert_eq!(old.head(), h);
         check(&old, "old");
-        v.saved.write().unwrap().digests = original;
+        v.session.saved.write().unwrap().digests = original;
         v.save().unwrap();
         check(&Vault::open(&p, schema(), opts()).unwrap(), "new");
     }
