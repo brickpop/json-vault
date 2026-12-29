@@ -59,7 +59,9 @@ fn keep_local_and_take_remote_in_one_linear_save() {
     assert!(a.fetch(&remote, &[]).unwrap().is_none());
     put(&a, "local");
     let local = a.save().unwrap();
+    let before = f.host.requests();
     assert!(a.fetch(&remote, &[]).unwrap().is_none());
+    assert_eq!(f.host.requests(), before);
     put(&b, "remote");
     edit(&b, vec![note("n")]);
     let tip = b.save().unwrap();
@@ -163,6 +165,12 @@ fn stale_and_pending_parent() {
     assert_eq!(get(a), "next");
     assert_eq!(a.save(), Ok(old));
     a.merge(&fetch(), vec![]).unwrap();
+    let fork = Host::new("sha1");
+    a.push(&fork.remote()).unwrap();
+    assert!(matches!(
+        a.fetch(&fork.remote(), &[]),
+        Err(VaultError::Unrelated)
+    ));
     put(b, "third");
     let tip = b.save().unwrap();
     b.push(r).unwrap();
@@ -170,6 +178,7 @@ fn stale_and_pending_parent() {
     assert!(inc.conflicts().is_empty());
     a.merge(&inc, vec![]).unwrap();
     assert_eq!(a.save(), Ok(tip));
+    git(&f.path, &["fsck", "--strict"]);
     assert_eq!(
         get(&Vault::open(&f.path, catalog(), Options::plain()).unwrap()),
         "third"
@@ -706,4 +715,69 @@ fn repair_incomplete_pack_install() {
             "next"
         );
     }
+}
+
+#[test]
+fn push_requires_ancestry_only_when_tip_is_present() {
+    let f = pair();
+    put(&f.b, "foreign");
+    let remote = f.b.save().unwrap();
+    f.b.push(&f.remote).unwrap();
+    let original = f.a.head();
+    put(&f.a, "mine");
+    f.a.save().unwrap();
+    let loose = |id: &str| f.path.join("objects").join(&id[..2]).join(&id[2..]);
+    let ancestor = loose(&original.to_string());
+    let held = f.dir.path().join("held");
+    std::fs::rename(&ancestor, &held).unwrap();
+    // The missing host tip alone proves conflict, without reading our damaged history.
+    assert_eq!(f.a.push(&f.remote), Err(VaultError::Conflict));
+    // Seed just the foreign commit, leaving it outside main.
+    let name = remote.to_string();
+    let file = loose(&name);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::copy(
+        f.dir
+            .path()
+            .join("b/objects")
+            .join(&name[..2])
+            .join(&name[2..]),
+        file,
+    )
+    .unwrap();
+    assert_eq!(f.a.push(&f.remote), Err(VaultError::Damaged));
+    std::fs::rename(held, ancestor).unwrap();
+    assert_eq!(f.a.push(&f.remote), Err(VaultError::Conflict));
+    assert_eq!(f.host.head(), name);
+}
+
+#[test]
+fn fork_beyond_last_offer() {
+    use std::{io::Write, process::Stdio};
+    let f = pair();
+    let mut cmd = Command::new("git")
+        .current_dir(&f.path)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = cmd.stdin.take().unwrap();
+    for i in 0..4100 {
+        writeln!(input,"commit refs/heads/main\ncommitter Fixture <test@example.invalid> {} +0000\ndata 4\nSave",1700000000+i).unwrap();
+        if i == 0 {
+            writeln!(input, "from {}", f.a.head()).unwrap();
+        }
+        writeln!(input).unwrap();
+    }
+    drop(input);
+    assert!(cmd.wait().unwrap().success());
+    let v = Vault::open(&f.path, catalog(), Options::plain()).unwrap();
+    assert_eq!(get(&v), "base");
+    put(&f.b, "new");
+    let tip = f.b.save().unwrap();
+    f.b.push(&f.remote).unwrap();
+    let inc = v.fetch(&f.remote, &[]).unwrap().unwrap();
+    v.merge(&inc, vec![]).unwrap();
+    assert_eq!(v.save(), Ok(tip));
+    assert_eq!(get(&v), "new");
 }

@@ -17,37 +17,79 @@ fn parent(repo: &Repository, id: ObjectId) -> Result<Option<ObjectId>> {
     Ok(commit.parents().next())
 }
 
-fn offers(repo: &Repository, head: CommitId) -> Result<Vec<ObjectId>> {
+// Offer the saved head and ancestors at distances 1, 2, 4, ... 4096.
+// If a pending merge exists, only its own history can establish a rewind.
+fn offers(
+    repo: &Repository,
+    head: CommitId,
+    stop: Option<ObjectId>,
+) -> Result<Option<Vec<ObjectId>>> {
     let mut have = Vec::new();
-    let mut current = Some(head.0);
-    let mut distance = 0usize;
-    while let Some(id) = current {
-        current = parent(repo, id)?;
-        if distance == 0 || distance.is_power_of_two() || current.is_none() {
+    let mut id = head.0;
+    for distance in 0..=4096usize {
+        if Some(id) == stop {
+            return Ok(None);
+        }
+        let next = if distance == 4096 {
+            None
+        } else {
+            parent(repo, id)?
+        };
+        if distance == 0 || distance.is_power_of_two() || next.is_none() {
             have.push(id);
         }
-        distance += 1;
+        let Some(p) = next else { break };
+        id = p;
     }
-    Ok(have)
+    Ok(Some(have))
+}
+
+// Both histories are linear. The first intersection is their newest common
+// commit. An object in the same repository need not be on either branch.
+fn meet(left: &Repository, a: CommitId, right: &Repository, b: CommitId) -> Result<CommitId> {
+    use std::collections::HashSet;
+    let (mut a, mut b) = (Some(a.0), Some(b.0));
+    let (mut local, mut remote) = (HashSet::new(), HashSet::new());
+    while a.is_some() || b.is_some() {
+        if let Some(id) = b {
+            if Some(id) == a || local.contains(&id) {
+                return Ok(CommitId(id));
+            }
+            remote.insert(id);
+            b = parent(right, id)?;
+        }
+        if let Some(id) = a {
+            if Some(id) == b || remote.contains(&id) {
+                return Ok(CommitId(id));
+            }
+            local.insert(id);
+            a = parent(left, id)?;
+        }
+    }
+    Err(Unrelated)
 }
 
 impl Remote {
     pub(crate) fn fetch(
         &self,
         local: &Repository,
-        head: CommitId,
-        stage: impl FnOnce(CommitId) -> Result<Option<tempfile::TempDir>>,
+        current: impl FnOnce() -> (CommitId, Option<CommitId>),
+        stage: impl FnOnce() -> Result<tempfile::TempDir>,
         max: usize,
     ) -> Result<Option<Fetched>> {
         let connection = self.connect(Service::UploadPack)?;
+        let (head, pending) = current();
         if connection.hash != head.0.kind() {
             return Err(Unsupported);
         }
         let id = connection.head.ok_or(NotFound)?;
-        let Some(staging) = stage(CommitId(id))? else {
+        if pending == Some(CommitId(id)) {
+            return Ok(None);
+        }
+        let Some(have) = offers(local, head, pending.is_none().then_some(id))? else {
             return Ok(None);
         };
-        let have = offers(local, head)?;
+        let staging = stage()?;
         let pack = receive_pack(connection, id, staging.path(), max, &have)?;
         let objects = local.git_dir().join("objects");
         let bytes = objects.as_os_str().as_encoded_bytes();
@@ -77,37 +119,36 @@ impl Fetched {
         head: CommitId,
         pending: Option<&Self>,
         max: usize,
-    ) -> Result<Option<CommitId>> {
-        let history = pack::History::walk(repo, self.head.0, None, max)?;
-        if let Some(previous) = pending {
-            if previous.head == self.head {
+    ) -> Result<Option<(CommitId, CommitId)>> {
+        let boundary = meet(local, head, repo, self.head)?;
+        let base = if let Some(previous) = pending {
+            let prior = previous.repository(max)?;
+            let common = meet(&prior, previous.head, repo, self.head)?;
+            if common == self.head {
                 return Ok(None);
             }
-            if history.contains_commit(previous.head.0) {
-                return Ok(Some(previous.head));
+            if common != previous.head {
+                return Err(Unrelated);
             }
-            let prior = previous.repository(max)?;
-            let mut cursor = Some(previous.head.0);
-            while let Some(id) = cursor {
-                if id == self.head.0 {
-                    return Ok(None);
-                }
-                cursor = parent(&prior, id)?;
+            common
+        } else {
+            if boundary == self.head {
+                return Ok(None);
             }
-            return Err(Unrelated);
-        }
-        let mut cursor = Some(head.0);
-        while let Some(id) = cursor {
-            if history.contains_commit(id) {
-                return Ok((id != self.head.0).then_some(CommitId(id)));
-            }
-            cursor = parent(local, id)?;
-        }
-        Err(Unrelated)
+            boundary
+        };
+        // A previous merge can still be staged. Check all the way to disk.
+        pack::History::walk(repo, self.head.0, Some(boundary.0), max)?;
+        Ok(Some((base, boundary)))
     }
 
     // Install the index last. A retry may find either or both names.
-    pub fn install(&self, local: &Repository, max: usize) -> Result<Repository> {
+    pub fn install(
+        &self,
+        local: &Repository,
+        boundary: CommitId,
+        max: usize,
+    ) -> Result<Repository> {
         let objects = local.git_dir().join("objects");
         let target = objects.join("pack");
         if !check(&objects)?.is_some_and(|m| m.is_dir()) {
@@ -144,7 +185,49 @@ impl Fetched {
         directory(&target)?;
         directory(&objects)?;
         let repo = options(max).open(local.git_dir()).map_err(io_error)?;
-        pack::History::walk(&repo, self.head.0, None, max)?;
+        pack::History::walk(&repo, self.head.0, Some(boundary.0), max)?;
         Ok(repo)
+    }
+}
+
+#[test]
+fn bounded_commit_reads() {
+    use std::process::{Command, Stdio};
+    for n in [100, 10000] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v");
+        let schema = crate::DbSchema::new(1)
+            .add_model(crate::Model::closed("items").primary_key("id", crate::Type::Text))
+            .build()
+            .unwrap();
+        let start =
+            crate::Vault::create(&path, schema, crate::Options::plain(), ObjectFormat::Sha1)
+                .unwrap()
+                .head();
+        let mut cmd = Command::new("git")
+            .current_dir(&path)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = cmd.stdin.take().unwrap();
+        for i in 1..n {
+            writeln!(input,"commit refs/heads/main\ncommitter Fixture <test@example.invalid> {} +0000\ndata 4\nSave",1700000000+i).unwrap();
+            if i == 1 {
+                writeln!(input, "from {start}").unwrap();
+            }
+            writeln!(input).unwrap();
+        }
+        drop(input);
+        assert!(cmd.wait().unwrap().success());
+        let (repo, tip) = open(&path, 1 << 20).unwrap();
+        let head = CommitId(parent(&repo, tip.0).unwrap().unwrap());
+        READS.take();
+        let have = offers(&repo, head, Some(tip.0)).unwrap().unwrap();
+        assert_eq!(READS.take().len(), (n - 1).min(4096));
+        assert_eq!(have.len(), if n == 100 { 9 } else { 14 });
+        let shared = meet(&repo, head, &repo, tip).unwrap();
+        assert_eq!(shared, head);
+        assert!(READS.take().len() <= 2);
     }
 }

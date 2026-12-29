@@ -3,6 +3,7 @@ use crate::{Remote, RowConflict, git::remote::Fetched, merge::Comparison};
 
 pub(super) struct Pending {
     pub pack: Fetched,
+    pub boundary: CommitId,
     pub view: View,
     pub digests: codec::Digests,
     pub upgrade: bool,
@@ -43,6 +44,8 @@ impl Vault {
     /// Compare the host with the current live rows, without publishing any changes.
     /// Sends a sample of local commit IDs, including unpushed IDs, to avoid downloading
     /// history twice. Returns None if the host has nothing new.
+    /// Fetch verifies the new history and opens the base and tip. It does
+    /// not check old objects before the shared boundary for damage.
     pub fn fetch(
         &self,
         remote: &Remote,
@@ -51,16 +54,11 @@ impl Vault {
         let (local, _) = open_repo(&self.path)?;
         let Some(pack) = remote.fetch(
             &local,
-            self.head(),
-            |tip| {
+            || {
                 let saved = self.saved.read().unwrap();
-                // A pending merge replaces the saved head for this comparison.
-                if tip == saved.pending.as_ref().map_or(saved.head, |p| p.pack.head) {
-                    return Ok(None);
-                }
-                drop(saved);
-                stage(self.path.parent().ok_or(NotFound)?).map(Some)
+                (saved.head, saved.pending.as_ref().map(|p| p.pack.head))
             },
+            || stage(self.path.parent().ok_or(NotFound)?),
             MAX_OBJECT,
         )?
         else {
@@ -76,7 +74,7 @@ impl Vault {
                 s.head == head
                     && s.pending.as_ref().map(Arc::as_ptr) == prior.as_ref().map(Arc::as_ptr)
             };
-            let Some(base) = pack.base(
+            let Some((base, boundary)) = pack.base(
                 &repo,
                 &local,
                 head,
@@ -138,6 +136,7 @@ impl Vault {
                 host,
                 next,
                 pack,
+                boundary,
                 view: View(view.0.clone()),
                 digests,
                 upgrade: layout.version < self.schema.version,

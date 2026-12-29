@@ -182,6 +182,12 @@ impl Remote {
         if connection.head == Some(head.0) {
             return Ok(());
         }
+        // Absence rules out ancestry. Presence alone never proves it.
+        if let Some(id) = connection.head
+            && repo.try_find_header(id).map_err(read_error)?.is_none()
+        {
+            return Err(Conflict);
+        }
         let history = pack::History::walk(repo, head.0, connection.head, max)?;
         let old = connection.head;
         if connection.send(repo, head.0, &history, max)? {

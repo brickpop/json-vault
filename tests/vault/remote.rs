@@ -247,6 +247,11 @@ fn incomplete_history_never_installs() {
         let tmp = tempfile::tempdir().unwrap();
         let source = tmp.path().join("v");
         let v = Vault::create(&source, schema(), Options::plain(), ObjectFormat::Sha1).unwrap();
+        git(
+            tmp.path(),
+            &["clone", "-q", "--bare", "--no-hardlinks", "v", "local"],
+        );
+        let local = Vault::open(&tmp.path().join("local"), schema(), Options::plain()).unwrap();
         put(&v, "old");
         let old = v.save().unwrap();
         put(&v, "new");
@@ -282,6 +287,23 @@ fn incomplete_history_never_installs() {
             drop(input);
             let pack = child.wait_with_output().unwrap();
             assert!(pack.status.success());
+            host.replace_pack(pack.stdout.clone());
+            assert!(matches!(local.fetch(&r, &[]), Err(VaultError::Damaged)));
+            // The alternate can supply this intermediate row during fetch.
+            // If it disappears before save, the new chain must not become main.
+            let name = std::str::from_utf8(&omit).unwrap().trim();
+            let relative = Path::new("objects").join(&name[..2]).join(&name[2..]);
+            let extra = tmp.path().join("local").join(&relative);
+            std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+            std::fs::copy(source.join(&relative), &extra).unwrap();
+            host.replace_pack(pack.stdout.clone());
+            let prior = local.head();
+            let incoming = local.fetch(&r, &[]).unwrap().unwrap();
+            local.merge(&incoming, vec![]).unwrap();
+            std::fs::remove_file(extra).unwrap();
+            assert_eq!(local.save(), Err(VaultError::Damaged));
+            assert_eq!(local.head(), prior);
+            local.discard().unwrap();
             host.replace_pack(pack.stdout);
             assert!(matches!(
                 Vault::download(&r, &dest, schema(), Options::plain()),
@@ -289,7 +311,7 @@ fn incomplete_history_never_installs() {
             ));
         }
         assert!(!dest.exists());
-        assert_eq!(tmp.path().read_dir().unwrap().count(), 1);
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 2);
     }
 }
 
@@ -374,3 +396,32 @@ fn competing_writer_wins_after_advertisement() {
 
 #[path = "remote/merge.rs"]
 mod merge;
+
+#[test]
+#[cfg(unix)]
+fn unreadable_advertised_tip_is_not_a_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = Host::new("sha1");
+    let remote = host.remote();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local");
+    let other = dir.path().join("other");
+    let writer = Vault::create(&other, schema(), Options::plain(), ObjectFormat::Sha1).unwrap();
+    put(&writer, "remote");
+    writer.save().unwrap();
+    let base = writer.push(&remote).unwrap().to_string();
+
+    // The local walk cannot reach this object. Only the advertised-tip lookup reads it.
+    let v = Vault::create(&path, schema(), Options::plain(), ObjectFormat::Sha1).unwrap();
+    let relative = Path::new("objects").join(&base[..2]).join(&base[2..]);
+    let object = path.join(&relative);
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    std::fs::copy(other.join(relative), &object).unwrap();
+    std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&object).is_ok() {
+        return;
+    } // Privileged test process.
+    assert!(matches!(v.push(&remote), Err(VaultError::Io(_))));
+    assert_eq!(host.posts(), 1);
+    assert_eq!(host.head(), base);
+}

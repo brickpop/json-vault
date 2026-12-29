@@ -484,7 +484,7 @@ impl Vault {
         let pending = saved.pending.as_deref();
         #[cfg(feature = "remote")]
         let repo = if let Some(p) = pending {
-            p.pack.install(&repo, MAX_OBJECT)?
+            p.pack.install(&repo, p.boundary, MAX_OBJECT)?
         } else {
             repo
         };
