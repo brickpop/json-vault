@@ -12,9 +12,9 @@ Passwords seal row bodies; collection names, row IDs, manifest metadata, Git com
 
 ## Why JSON Vault
 
-- **Save offline and sync later.** Git keeps history with the data, including deleted rows.
-- **Your schema is code.** Rows are checked in memory on every edit and open. When an older vault opens, your versioned conversions run; saving records the upgrade.
-- **Queries use Rust calls.** There is no SQL to compile at runtime and no risk of SQL injection.
+- **Save offline on desktop and sync later.** Git keeps history with the data, including deleted rows.
+- **Your schema is code.** Define typed fields, indexes and references; rows are checked in memory on every edit and open. When an older vault opens, your versioned conversions run; saving records the upgrade.
+- **Queries use Rust calls.** Read by ID or exact indexed match, page through a stable view and apply atomic edits against a revision. There is no SQL to compile at runtime and no risk of SQL injection.
 - **Plain data stays readable.** Scripts and agents can read a plain vault with Git and a JSON parser. Make edits through the library so its row format, manifest digests and Git commit stay consistent. Encrypted rows need the password and a compatible reader.
 - **Embed it where the app runs.** Use the Rust library in a server or desktop app, or use its in-memory core in browser WASM. A browser vault saves online to `jvd`.
 
@@ -39,22 +39,13 @@ Choose **SQLite** for larger datasets or ad-hoc SQL, and a server database such 
 | Need | Use | Where data is saved | Start here |
 | --- | --- | --- | --- |
 | Temporary data, tests or a WASM working set | `Database` | Memory only | [In-memory books](examples.md#try-the-in-memory-database) |
-| Offline desktop app | `Vault` | Local disk after `save` | [Desktop save and reopen](examples.md#save-a-desktop-vault). At startup, [compact the existing vault](reference.md#compact-a-local-vault) before opening it, only if no other process has it open. |
-| Backup to GitHub or sync desktop devices | `Vault` with `Remote` and a compatible Git host or `jvd` | Local save, then a separate push | [Backup and sync](examples.md#back-up-to-github) |
+| Offline desktop app | `Vault` on macOS, Linux or Windows | Local disk after `save` | [Desktop save and reopen](examples.md#save-a-desktop-vault). At startup, [compact the existing vault](reference.md#compact-a-local-vault) before opening it, only if no other process has it open. |
+| Backup to GitHub or sync desktop devices | `Vault` with the `remote` feature and a compatible Git host or `jvd` | Local save, then a separate push | [Back up to GitHub](examples.md#back-up-to-github) or [sync two devices](examples.md#sync-two-desktop-devices) |
 | Browser vault | `RemoteVault` with `jvd` | Memory until an online save succeeds | [Browser app](examples.md#browser-app) |
 | Host private vaults with device keys and browser origins | `jvd` on Linux or macOS | One Git repository per vault | [Operator guide](crates/jvd/README.md) |
 
-The library's local vault works on macOS, Linux and Windows. [Browser setup and recovery rules](reference.md#use-a-vault-in-a-browser) cover `RemoteVault`. The `remote` feature enables Git smart HTTPS on desktop. `jvd` runs on Linux or macOS; mobile support is untested.
-
-## What the library gives you
-
-- Closed collections with required or optional typed fields, indexes and references. Every declared field is present in every row; optional values use `null`.
-- Owned reads by ID, exact indexed matches, stable paging, Serde types and atomic edits against a revision.
-- Versioned schemas and explicit row conversions for upgrades.
-- Plain JSON Lines or encrypted document bodies in a local Git history, with conditional remote push, verified download, fetch and merge.
-
-The [scenario guide](examples.md) covers a first database, local save, backup, device sync, conflicts, schema upgrades, encryption and a save whose result is unknown. The [reference](reference.md) covers limits, format, permissions, Git safety, compaction and recovery. Public Rust API details are in `cargo doc --open`; use `cargo doc --features remote --open` for the remote API.
+The [scenario guide](examples.md) covers local save, backup, sync, conflicts, schema upgrades, encryption and recovery. The [reference](reference.md) covers limits, format, permissions, Git safety, compaction and browser setup. Public Rust API details are in `cargo doc --open`; use `cargo doc --features remote --open` for the remote API.
 
 ## Build and check
 
-Install stable Rust, rustfmt, Clippy, a native linker, Git with SHA-256 support, Node.js, Python 3 and `just`. Add WASM with `rustup target add wasm32-unknown-unknown`. On Linux and macOS, also run `rustup target add aarch64-apple-darwin` for the server check. Run `just check`, `just test` and `just build`. For the desktop remote feature, follow the [remote build prerequisites](reference.md#check-the-remote-feature) and run `just features=remote check test build`. `just test-docs` also needs a C compiler; it runs the desktop and memory Rust scenarios against local fixtures, including remote examples. Run the browser module with `just test-browser`.
+Install stable Rust, rustfmt, Clippy, a native linker, Git 2.39 or newer with SHA-256 support on `PATH`, Node.js, Python 3 and `just`. Add WASM with `rustup target add wasm32-unknown-unknown`. On Linux and macOS, also run `rustup target add aarch64-apple-darwin` for the server check. Run `just check`, `just test` and `just build`. For the desktop remote feature, follow the [remote build prerequisites](reference.md#check-the-remote-feature) and run `just features=remote check test build`. `just test-docs` also needs a C compiler; it runs the desktop and memory Rust scenarios against local fixtures, including remote examples. Follow the [Chromium setup](reference.md#test-in-chromium) and run `just test-browser`.

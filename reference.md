@@ -6,7 +6,7 @@ Detailed storage, sync and recovery rules. Start with the [README](README.md) an
 
 A desktop app embeds the library and chooses a local path. Back up with `(umask 077; git clone --bare --no-hardlinks books.git backup.git)` so a plain copy stays private, or use the optional [remote feature](#back-up-to-a-git-host). The host repository must use the vault's object format, SHA-256 or SHA-1. Choose SHA-256 when integrity matters; plain vaults rely on Git object hashes and manifest digests, not authentication. Choose the host repository's format when creating it; the format cannot change later.
 
-If another process saved first, `save` returns `Conflict`. Keep the original vault open and read its `changes()`, which reports net whole-row puts and deletions even after partial updates. Open the latest vault separately, compare each changed whole row with the latest row, and resolve differences before applying only the edits you choose. Replaying all puts can overwrite the other writer's fields. A clean `save` still checks for a competing head; saving a pending schema upgrade can make a commit with no net row edits. Close all apps using the vault before `git gc`, fetch, pull or another Git write. A pull that creates a merge commit is not safe.
+If another process saved first, `save` returns `Conflict`. Keep the original vault open and read its `changes()`, which reports net whole-row puts and deletions even after partial updates. Open the latest vault separately, compare each changed whole row with the latest row, and resolve differences before applying only the edits you choose. Replaying all puts can overwrite the other writer's fields. A clean `save` still checks for a competing head; saving a pending schema upgrade can make a commit with no net row edits. Close all apps using the vault before running `git gc`, `git fetch`, `git pull` or another Git write on its repository. Do not use `git merge` for vault sync; use the [library's fetch and merge flow](#merge-after-a-push-conflict).
 
 ## Recover a save with an unknown result
 
@@ -111,11 +111,17 @@ let confirmed = vault.save().await?;
 
 ### Test in Chromium
 
-Install Node.js, npm, Git, `jvd`, and the wasm-bindgen CLI matching [the lockfile](Cargo.lock). Run `npm ci --ignore-scripts --prefix tests/browser`, then `tests/browser/node_modules/.bin/playwright install chromium` or set `CHROME` to an installed Chromium executable. Run `just test-browser` on Linux or macOS with the browser sandbox enabled. The test server refuses uploads when less than 1 GiB remains free on the temporary volume. Set `JVD` and `GIT_BIN` to absolute executable paths if `jvd` is outside PATH or Git is outside `/usr/bin/git`. The browser test uses a temporary loopback server and synthetic data.
+On Linux or macOS, follow [Build and check](README.md#build-and-check) for Rust, rustfmt, Clippy and the WASM target. Install the C compiler listed in [Check the remote feature](#check-the-remote-feature). Make sure Git 2.39 or newer is on `PATH`. Install Node.js, npm and the wasm-bindgen CLI matching [the lockfile](Cargo.lock).
+
+Run `npm ci --ignore-scripts --prefix tests/browser`, then `tests/browser/node_modules/.bin/playwright install chromium` and `just test-browser`.
+
+If Playwright cannot find Chrome, point `CHROME` to an installed browser, for example `CHROME=/usr/bin/chromium just test-browser` on Linux or `CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" just test-browser` on macOS.
+
+The recipe builds its own `jvd` and runs it on loopback with synthetic data. Keep the browser sandbox enabled and at least 1 GiB free on the temporary volume. `jvd` returns HTTP 507 for low space or disk or quota exhaustion while receiving or expanding a request body. The browser reports this as `Io`. HTTP 413 means the body exceeded a size limit.
 
 ## Keep your data safe
 
-- Avoid rewriting or merging a vault's history. The selected commit is checked and a merge at its tip is refused; open does not inspect every ancestor. Changing a recorded parent breaks encrypted parent authentication. An amendment that changes only the tip message can preserve that parent, but is still a history rewrite.
+- Avoid rewriting vault history with Git or running `git merge` on its repository. The selected commit is checked and a merge at its tip is refused; open does not inspect every ancestor. Changing a recorded parent breaks encrypted parent authentication. An amendment that changes only the tip message can preserve that parent, but is still a history rewrite. For device sync, use the [library's fetch and merge flow](#merge-after-a-push-conflict).
 - Keep every released schema version in your app's code. Add a new version rather than changing an old one. The fingerprint covers model names, fields, types, indexes, references, migration names, and which collections have row callbacks. It does not cover callback code or behavior; keep released callbacks stable too.
 - Rename a collection or field with `rename_model` or `rename_field`. Dropping it and adding a new one loses its values at the next save.
 

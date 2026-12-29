@@ -20,7 +20,7 @@ jvd issue-key /var/lib/jvd/state family laptop
 jvd serve /var/lib/jvd/state 127.0.0.1:8080 /usr/bin/git
 ```
 
-`issue-key` prints a key ID and the 256-bit key once. Give the key to that device through a private channel. The control vault stores only its SHA-256 hash, device label and vault name. Give each device, including each browser, its own key. Use `jvd revoke-key STATE KEY_ID` to stop it; the next request fails. `jvd list STATE` shows vaults, allowed origins and key IDs without keys. `add-vault` accepts `sha256` (default) or `sha1`. Choose the format before the first upload: Git cannot sync the two formats.
+`issue-key` prints a key ID and the 256-bit key once. Give the key to that device through a private channel. The control vault stores only its SHA-256 hash, device label and vault name. Give each device, including each browser, its own key. Git clients use `https://HOST/family.git` with a Basic user name such as `device` (1–64 bytes, without a colon) and the device key as password. Keep the key out of command arguments and shell history; use a credential manager or private prompt. Use `jvd revoke-key STATE KEY_ID` to stop that device; the next request fails. `jvd list STATE` shows vaults, allowed origins and key IDs without keys. `add-vault` accepts `sha256` (default) or `sha1`. Choose the format before the first upload: Git cannot sync the two formats.
 
 If `init` fails, move aside only the new `STATE` folder created by that attempt and rerun `init`. Preserve any existing state.
 
@@ -28,20 +28,43 @@ If `add-vault` fails or loses its reply, retry the same name and format. The ser
 
 If Git is elsewhere, pass its absolute path as the final argument to both `add-vault` and `serve`. Use a Git version that supports the chosen object format. Vault names start with a lowercase ASCII letter and contain only lowercase ASCII letters, digits and hyphens, at most 63 bytes. Device labels are 1 to 128 bytes.
 
-Put a TLS reverse proxy in front of loopback port 8080. Forward the request path, query, method, `Authorization`, `Git-Protocol`, `Content-Type`, `Content-Encoding` and body without rewriting them. Do not log `Authorization` or request bodies. Only unencoded and gzip request bodies are accepted; inflated bodies have the same 4 GiB limit. Set the proxy request-body limit to allow the uploads you accept; use at least 4 GiB for the server's full range. A smaller proxy limit reduces the maximum upload. Make proxy-generated 413 replies include the allowed origin and `Vary: Origin`, using the same origin allowlist as `jvd`, so a browser can read the refusal. `jvd` also includes those headers on its own 413 for an allowed origin. Preserve the 60-second body idle limit and one-hour total body deadline. Limit connections per client address at the proxy. The server allows four active requests through reply completion and one waiting upload per vault. Downloads allow 60 seconds between output chunks; upload Git output has a 300-second limit. Keep free space for the control vault. It shares storage with request files, Git quarantine and maintenance. During gzip decoding both compressed and inflated requests occupy disk. A separate state filesystem or quota protects the rest of the host, but cannot reserve space for the control vault. For systemd, set `MemoryMax=1G`, `TasksMax=128` and `LimitFSIZE=5G`; raise `LimitFSIZE` above the largest expected pack for vaults over 4 GiB. Keep the proxy and service limits aligned. Do not expose port 8080 directly. Git clients use `https://HOST/family.git` with any Basic user name and the device key as password. Keep the key out of command arguments and shell history; use a credential manager or private prompt.
+## Proxy setup
+
+Put a TLS reverse proxy in front of loopback port 8080; do not expose that port directly. Forward the request path, query, method, `Authorization`, `Git-Protocol`, `Content-Type`, `Content-Encoding` and body without rewriting them. Do not log `Authorization` or request bodies. Set the proxy request-body limit to allow the uploads you accept; use at least 4 GiB for the server's full range. A smaller proxy limit reduces the maximum upload. Make proxy-generated 413 replies include the allowed origin and `Vary: Origin`, using the same origin allowlist as `jvd`, so a browser can read the refusal. `jvd` also includes those headers on its own 413 for an allowed origin. Preserve the 60-second body idle limit and one-hour total body deadline. Limit connections per client address at the proxy.
+
+## Resource limits
+
+Only unencoded and gzip request bodies are accepted; inflated bodies have the same 4 GiB limit. The server allows four active requests through reply completion and one waiting upload per vault. Downloads allow 60 seconds between output chunks; upload Git output has a 300-second limit.
+
+Keep at least 1 GiB free on the `STATE` filesystem for request spooling and gzip expansion. `jvd` returns HTTP 507 Insufficient Storage if space falls below that floor or a disk/quota write fails; HTTP 413 means a body exceeded a size limit. During gzip decoding both compressed and inflated requests occupy disk. The state folder also holds the control vault, Git quarantine and maintenance files. A separate state filesystem or quota protects the rest of the host, but cannot reserve space for the control vault. For systemd, set `MemoryMax=1G`, `TasksMax=128` and `LimitFSIZE=5G`; raise `LimitFSIZE` above the largest expected pack for vaults over 4 GiB. Keep the proxy and service limits aligned. A skipped maintenance repack is a separate low-space event; it does not mean an upload was refused.
+
+## Browser access
 
 For a browser origin, add its exact address before the first request:
 
 ```sh
 jvd add-origin /var/lib/jvd/state family https://vault.example
-jvd remove-origin /var/lib/jvd/state family https://vault.example
 ```
 
 An origin is the exact canonical spelling of its scheme, host and optional port, with no path or trailing slash. HTTPS origins are accepted; HTTP is accepted only for `127.0.0.1` and `[::1]`. Other origins are refused. Requests without `Origin`, such as ordinary Git, still require a key. The server serves one branch, `main`, and accepts one linear fast-forward update per upload. The body limit is 4 GiB; new objects are limited to 2 million and 64 GiB unpacked. An upload with a lost reply may have moved `main`; read it before retrying. The operator can see all content of a plain user vault. An encrypted vault still exposes its Git metadata and encrypted file sizes.
 
-The state folder contains the control vault, user repositories and hooks. Keep it private, back it up, and run only one `jvd serve` for that folder. The server also takes a file lock to refuse a second instance. After sending the upload result, `jvd` checks whether to repack under the vault lock. It leaves `main` loose. A failed upload or maintenance job keeps the vault locked until its Git process group has exited. Other vaults remain available.
+### Revoke browser access
+
+Remove an allowed origin when the site must no longer connect:
+
+```sh
+jvd remove-origin /var/lib/jvd/state family https://vault.example
+```
+
+This revokes that browser origin, not its device key. Use `jvd revoke-key STATE KEY_ID` to revoke the key independently.
+
+## State and maintenance
+
+The state folder contains the control vault, user repositories and hooks. Keep it private, back it up, and run only one `jvd serve` for that folder. The server also takes a file lock to refuse a second instance. After handing the upload result to the HTTP task, `jvd` checks whether to repack under the vault lock; maintenance can start while the reply is being sent. It leaves `main` loose. A failed upload or maintenance job keeps the vault locked until its Git process group has exited. Other vaults remain available.
 
 Maintenance starts at 50 eligible packs or when a sample suggests about 6,700 loose objects. Uploads to that vault wait during repacking, including full checksum checks of old packs. Git uses one packing thread with a 256 MiB delta window. Maintenance checks for space for a second copy plus 1 GiB, verifies and flushes the replacement, then removes covered packs and duplicate loose objects. Reserve `objects/jvd-stage`, `objects/pack/tmp_*` and `objects/pack/*.jvd-retire` for recovery. The next maintenance check cleans interrupted work. Keep enough free space for concurrent vaults. A maintenance failure goes to the log and delays another attempt for that vault by an hour while the server runs. Multi-pack indexes prevent maintenance. Packs marked `.keep` or `.promisor` are left in place.
+
+## Roll back an unreadable vault
 
 A key holder can push a linear commit that a JSON Vault client cannot read. If that blocks all clients, stop `jvd`, exclude other writers, identify the last verified good commit and the current bad commit, then move only that vault's `main` back with `git -C STATE/repos/NAME.git update-ref refs/heads/main GOOD BAD`. Check both commit IDs and the restored client read before restarting `jvd`. Maintenance retains unreachable objects, so rollback leaves the old commit on disk.
 

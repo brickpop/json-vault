@@ -16,7 +16,7 @@ Use [`github_check.rs`](examples/github_check.rs) to push a saved local vault an
 
 ## Sync two desktop devices
 
-Use [`sync.rs`](examples/sync.rs) for two local copies with a shared Git smart HTTPS host. It pushes from the first, downloads to the second, pushes a new row there, then fetches, merges and saves on the first. Set `JV_SYNC_URL` and `JV_SYNC_TOKEN` for a dedicated **empty SHA-1 repository** and run `cargo run --locked --features remote --example sync`. The example uses a fixed demonstration password; supply the user's own password securely in an app. `jvd` can provide the host; see its [operator guide](crates/jvd/README.md).
+Use [`sync.rs`](examples/sync.rs) for two local copies with a shared Git smart HTTPS host. It pushes from the first, downloads to the second, pushes a new row there, then fetches, merges and saves on the first. Set `JV_SYNC_URL` and `JV_SYNC_TOKEN` for a dedicated **empty SHA-1 repository** and run `cargo run --locked --features remote --example sync`. The example uses a fixed demonstration password; supply the user's own password securely in an app. For `jvd`, the [operator setup](crates/jvd/README.md#install-and-start) creates a SHA-256 sample vault that cannot host this example. After `jvd init`, create a separate empty vault with `jvd add-vault STATE demo sha1`, then run `jvd issue-key STATE demo desktop`. Set `JV_SYNC_URL=https://HOST/demo.git` and `JV_SYNC_TOKEN` to the issued device key.
 
 ## Resolve a conflicting edit
 
@@ -73,5 +73,5 @@ openBooks();
 ```
 
 - **open offline** means there is no handle. Check connectivity, the URL and the allowed origin, then call `openBooks()` with the credentials available.
-- **save offline** means the automatic retry also failed. Keep the same worker alive and call `saveBooks()` when connected. Only `saved` confirms the edit. Reloading loses unsaved work.
+- **save offline** means the automatic retry also failed. Check connectivity and the server's `STATE` filesystem or quota: HTTP 507 for low space also appears as `Io`. Keep the same worker alive and call `saveBooks()` when the cause is resolved. Only `saved` confirms the edit. Reloading loses unsaved work.
 - **conflict** means another writer advanced the vault. Extend the worker with Rust [fetch and merge](reference.md#use-a-vault-in-a-browser) to review both versions before saving.

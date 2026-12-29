@@ -14,16 +14,17 @@ const artifacts = readFileSync(0, "utf8")
   .trim()
   .split("\n")
   .map((line) => JSON.parse(line))
-  .filter(
-    (item) =>
-      item.reason === "compiler-artifact" &&
-      item.target.name === "browser-check" &&
-      item.executable,
-  );
-assert.equal(artifacts.length, 1);
-const desktop = artifacts[0].executable;
-const git = process.env.GIT_BIN || "/usr/bin/git";
-const jvd = process.env.JVD || "jvd";
+  .filter((item) => item.reason === "compiler-artifact" && item.executable);
+
+function binary(name) {
+  const matches = artifacts.filter((item) => item.target.name === name);
+  assert.equal(matches.length, 1, `expected one ${name} binary`);
+  return matches[0].executable;
+}
+
+const desktop = binary("browser-check");
+const jvd = binary("jvd");
+const git = process.argv[3];
 const root = mkdtempSync(join(tmpdir(), "browser-"));
 const state = join(root, "state");
 const cli = (command, ...args) =>
@@ -87,8 +88,8 @@ try {
   server = spawn(jvd, ["serve", state, host + ":0", git], { stdio: ["ignore", "ignore", "pipe"] });
   const logs = createInterface({ input: server.stderr });
   logs.on("line", (line) => {
-    if (line.includes("insufficient free space"))
-      console.error("jvd refused the upload due to low disk space");
+    if (/^jvd request body [a-z][a-z0-9-]*: Full$/.test(line))
+      console.error("jvd refused the upload: insufficient storage (HTTP 507)");
   });
   const [first] = await Promise.race([
     once(logs, "line", { signal: AbortSignal.timeout(10000) }),

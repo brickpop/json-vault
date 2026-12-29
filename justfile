@@ -80,10 +80,12 @@ test-browser:
     #!/usr/bin/env bash
     set -euo pipefail
     export CARGO_TARGET_DIR="$(node -p 'require("node:path").resolve(process.env.CARGO_TARGET_DIR || "target")')"
+    server=$(cargo build --locked --release -p jvd --bin jvd --message-format=json-render-diagnostics)
     cd tests/browser
     cargo fmt --check
     cargo clippy --locked --release --bin browser-check -- -D warnings
     cargo clippy --locked --release --lib --target wasm32-unknown-unknown -- -D warnings
     cargo build --locked --release --target wasm32-unknown-unknown --lib
     wasm-bindgen --target web --out-dir "$CARGO_TARGET_DIR/web" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/browser_check.wasm"
-    cargo build --locked --release --bin browser-check --message-format=json-render-diagnostics | node run.mjs "$CARGO_TARGET_DIR/web"
+    desktop=$(cargo build --locked --release --bin browser-check --message-format=json-render-diagnostics)
+    printf '%s\n' "$server" "$desktop" | node run.mjs "$CARGO_TARGET_DIR/web" "$(command -v git)"
