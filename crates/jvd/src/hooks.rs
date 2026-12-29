@@ -26,7 +26,9 @@ pub fn pre_receive(state: &Path, name: &str, git_path: &Path, key_id: &str) -> R
             .is_none_or(|vault| vault == name)
     }) {
         let path = Path::new(&path);
-        fs::write(path, b"ready")?;
+        let tmp = path.with_extension("starting");
+        fs::write(&tmp, unsafe { libc::getpgrp() }.to_string())?;
+        fs::rename(tmp, path)?;
         let release = path.with_extension("continue");
         for _ in 0..500 {
             if release.exists() {
@@ -155,7 +157,7 @@ fn sync_dirs(path: &Path) -> Result<()> {
             return Err("linked repository object".into());
         }
         if kind.is_dir() {
-            sync_dirs(&item.path())?;
+            fs::File::open(item.path())?.sync_all()?;
         } else if !kind.is_file() {
             return Err("special repository object".into());
         }
@@ -207,4 +209,16 @@ fn ref_lookup_errors_prevent_acknowledgement() {
     flush_refs(state.path(), "demo").unwrap();
     std::os::unix::fs::symlink("main", heads.join("main")).unwrap();
     assert!(flush_refs(state.path(), "demo").is_err());
+}
+
+#[test]
+fn sync_only_object_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = dir.path().join("ab");
+    fs::create_dir(&bucket).unwrap();
+    // An entry below the bucket would fail a recursive walk.
+    std::os::unix::fs::symlink("ignored", bucket.join("ignored")).unwrap();
+    sync_dirs(dir.path()).unwrap();
+    std::os::unix::fs::symlink("ab", dir.path().join("cd")).unwrap();
+    assert!(sync_dirs(dir.path()).is_err());
 }

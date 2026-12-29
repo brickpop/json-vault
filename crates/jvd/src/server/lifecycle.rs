@@ -1,0 +1,174 @@
+use super::*;
+use http_body_util::BodyExt;
+
+fn fixture(script: &str) -> (tempfile::TempDir, State, GitRequest) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let git = root.join("git");
+    fs::write(&git, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = State {
+        git,
+        retry: Mutex::default(),
+        serve_lock: fs::File::open(&root).unwrap(),
+        root,
+        locks: Mutex::default(),
+        waiters: Mutex::default(),
+        requests: Mutex::default(),
+        connections: Arc::new(Semaphore::new(1)),
+    };
+    let request = GitRequest {
+        name: "demo".into(),
+        key_id: "test".into(),
+        action: Action::Upload,
+        query: String::new(),
+        content_type: String::new(),
+        protocol: String::new(),
+    };
+    (dir, state, request)
+}
+fn input() -> (File, u64) {
+    (File::from_std(tempfile::tempfile().unwrap()), 0)
+}
+
+#[tokio::test]
+async fn killed_receive_reclaims_quarantine() {
+    let (_dir, state, mut request) = fixture(
+        r#"
+        /bin/mkdir -p "$GIT_PROJECT_ROOT/demo.git/objects/tmp_objdir-incoming-test"
+        kill -KILL $$
+    "#,
+    );
+    request.action = Action::Receive;
+    let other = state.root.join("repos/other.git/objects/incoming-test");
+    fs::create_dir_all(&other).unwrap();
+    let gate = lock(&state, "demo");
+    assert!(
+        git_backend(&state, &request, input(), gate.clone().lock_owned().await)
+            .await
+            .is_err()
+    );
+    let _guard = timeout(Duration::from_secs(3), gate.lock()).await.unwrap();
+    let objects = state.root.join("repos/demo.git/objects");
+    assert!(objects.is_dir() && fs::read_dir(objects).unwrap().next().is_none());
+    assert!(other.is_dir());
+}
+
+#[tokio::test]
+async fn failed_input_is_not_a_complete_download() {
+    let (_dir, state, request) = fixture("printf 'Content-Type: text/plain\\r\\n\\r\\nok'");
+    let source = File::open(&state.root).await.unwrap();
+    let reply = git_backend_stream(&state, &request, (source, 1), None, body_idle())
+        .await
+        .unwrap();
+    assert!(reply.into_body().collect().await.is_err());
+}
+
+#[tokio::test]
+async fn disconnect_stops_idle_backend() {
+    let (_dir, state, request) = fixture(
+        r#"
+        echo $$ > "$JVD_STATE/pid"
+        printf 'Content-Type: text/plain\r\n\r\nok'
+        exec /bin/sleep 10
+    "#,
+    );
+    let response = git_backend_stream(&state, &request, input(), None, body_idle())
+        .await
+        .unwrap();
+    let pid: i32 = fs::read_to_string(state.root.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut body = response.into_body();
+    body.frame().await.unwrap().unwrap();
+    drop(body);
+    for _ in 0..100 {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("idle Git survived disconnect");
+}
+
+#[tokio::test]
+async fn decoded_request_omits_encoding() {
+    let (_dir, state, request) = fixture(
+        r#"
+        if test "${HTTP_CONTENT_ENCODING+set}" = set; then exit 1; fi
+        printf 'Content-Type: text/plain\r\n\r\nok'
+    "#,
+    );
+    let reply = git_backend_stream(&state, &request, input(), None, body_idle())
+        .await
+        .unwrap();
+    assert_eq!(reply.into_body().collect().await.unwrap().to_bytes(), "ok");
+}
+
+#[tokio::test]
+async fn maintenance_backoff_is_local_and_expires() {
+    let (_dir, state, _) = fixture("exit 1");
+    for name in ["demo", "other"] {
+        let objects = state.root.join(format!("repos/{name}.git/objects"));
+        fs::create_dir_all(objects.join("pack")).unwrap();
+        fs::write(objects.join("pack/multi-pack-index"), []).unwrap();
+    }
+    let demo = lock(&state, "demo");
+    assert!(
+        maintain(&state, "demo", demo.clone().lock_owned().await)
+            .await
+            .is_err()
+    );
+    assert!(
+        maintain(&state, "demo", demo.clone().lock_owned().await)
+            .await
+            .is_ok()
+    );
+    assert!(
+        maintain(&state, "other", lock(&state, "other").lock_owned().await)
+            .await
+            .is_err()
+    );
+    state.retry.lock().unwrap().insert(
+        "demo".into(),
+        std::time::Instant::now() - Duration::from_secs(3601),
+    );
+    assert!(
+        maintain(&state, "demo", demo.lock_owned().await)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn full_queue_cannot_hide_a_failed_download() {
+    let (_dir, state, request) = fixture(
+        r#"
+        printf 'Content-Type: text/plain\r\n\r\n'
+        /bin/dd if=/dev/zero bs=32768 count=32 2>/dev/null
+        exit 1
+    "#,
+    );
+    let idle = Duration::from_millis(100);
+    let mut body = git_backend_stream(&state, &request, input(), None, idle)
+        .await
+        .unwrap()
+        .into_body();
+    tokio::time::sleep(idle * 5).await;
+    for _ in 0..8 {
+        assert!(
+            !body
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(matches!(body.frame().await, Some(Err(_))));
+    assert!(body.frame().await.is_none());
+}

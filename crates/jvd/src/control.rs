@@ -170,20 +170,57 @@ fn git(path: &Path) -> Command {
     cmd
 }
 
-// A fresh repository has only directories below objects and refs.
-// Reject even unreachable objects and broken loose refs.
-fn sync_tree(path: &Path, empty: bool) -> Result<()> {
+pub fn check_git(path: &Path) -> Result<()> {
+    let output = git(path).arg("version").output()?;
+    let found = std::str::from_utf8(&output.stdout)?.trim();
+    let version = found.strip_prefix("git version ").and_then(|v| {
+        let mut parts = v.split('.');
+        Some((
+            parts.next()?.parse::<u32>().ok()?,
+            parts.next()?.parse::<u32>().ok()?,
+        ))
+    });
+    if !output.status.success() || version.is_none_or(|v| v < (2, 39)) {
+        return Err(format!("Git 2.39 or newer required, found {found}").into());
+    }
+    Ok(())
+}
+
+// Only adopt the empty structure produced by git init --template=.
+// Even unreachable objects and broken loose refs prevent adoption.
+fn sync_empty_repo(path: &Path) -> Result<()> {
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let kind = entry.file_type()?;
-        if kind.is_dir() {
-            let name = entry.file_name();
-            sync_tree(&entry.path(), empty || name == "objects" || name == "refs")?;
-        } else if kind.is_file() && !empty {
-            File::open(entry.path())?.sync_all()?;
-        } else {
-            return Err("unexpected repository entry".into());
+        match entry.file_name().to_str() {
+            Some("HEAD" | "config") if kind.is_file() => File::open(entry.path())?.sync_all()?,
+            Some("objects" | "refs") if kind.is_dir() => {
+                for sub in fs::read_dir(entry.path())? {
+                    let sub = sub?;
+                    if !sub.file_type()?.is_dir()
+                        || !matches!(
+                            (entry.file_name().to_str(), sub.file_name().to_str()),
+                            (Some("objects"), Some("info" | "pack"))
+                                | (Some("refs"), Some("heads" | "tags"))
+                        )
+                    {
+                        return Err("unexpected repository entry".into());
+                    }
+                    sync_empty_dir(&sub.path())?;
+                }
+                File::open(entry.path())?.sync_all()?;
+            }
+            Some("info" | "branches") if kind.is_dir() => sync_empty_dir(&entry.path())?,
+            _ => return Err("unexpected repository entry".into()),
         }
+    }
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn sync_empty_dir(path: &Path) -> Result<()> {
+    if fs::read_dir(path)?.next().transpose()?.is_some() {
+        return Err("repository directory is not empty".into());
     }
     File::open(path)?.sync_all()?;
     Ok(())
@@ -245,7 +282,7 @@ fn provision(repos: &Path, path: &Path, format: &str, executable: &Path) -> Resu
     if std::env::var_os("JVD_TEST_FAIL_STAGE_SYNC").is_some() {
         return Err("repository sync failed".into());
     }
-    sync_tree(repo, false)?;
+    sync_empty_repo(repo)?;
     if let Some(stage) = stage {
         // The repos lock covers the absence check through publication.
         fs::rename(stage.path(), path)?;
@@ -269,6 +306,8 @@ pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<(
     if !matches!(format, "sha256" | "sha1") {
         return Err("invalid object format".into());
     }
+    let git = git.canonicalize()?;
+    check_git(&git)?;
     let repos = state.join("repos");
     let directory = File::open(&repos)?;
     directory.lock()?;
@@ -279,7 +318,7 @@ pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<(
         return Err("vault already exists".into());
     }
     let path = repos.join(format!("{name}.git"));
-    provision(&repos, &path, format, &git.canonicalize()?)?;
+    provision(&repos, &path, format, &git)?;
     #[cfg(debug_assertions)]
     if std::env::var_os("JVD_TEST_FAIL_REPO_SYNC").is_some() {
         return Err("injected repository directory sync failure".into());

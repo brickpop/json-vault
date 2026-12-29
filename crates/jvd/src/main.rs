@@ -12,15 +12,14 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = run().await {
+fn main() {
+    if let Err(error) = run() {
         eprintln!("jvd: {error}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
+fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or_default();
     match (command, args.as_slice()) {
@@ -43,19 +42,16 @@ async fn run() -> Result<()> {
             control::set_origin(Path::new(state), name, origin, false)
         }
         ("list", [_, state]) => control::list(Path::new(state)),
-        ("serve", [_, state]) => {
-            server::serve(
-                Path::new(state),
-                "127.0.0.1:8080",
-                Path::new("/usr/bin/git"),
-            )
-            .await
-        }
+        ("serve", [_, state]) => server::serve(
+            Path::new(state),
+            "127.0.0.1:8080",
+            Path::new("/usr/bin/git"),
+        ),
         ("serve", [_, state, address]) => {
-            server::serve(Path::new(state), address, Path::new("/usr/bin/git")).await
+            server::serve(Path::new(state), address, Path::new("/usr/bin/git"))
         }
         ("serve", [_, state, address, git]) => {
-            server::serve(Path::new(state), address, Path::new(git)).await
+            server::serve(Path::new(state), address, Path::new(git))
         }
         ("hook-pre", [_, state, name, git, key_id]) => {
             hooks::pre_receive(Path::new(state), name, Path::new(git), key_id)

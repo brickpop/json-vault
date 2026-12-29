@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import signal
 import socket
@@ -62,12 +63,41 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     assert run(BINARY, "init", root / "failed-init", ok=False,
                env={**ENV, "JVD_TEST_FAIL_INIT_SYNC": "1"}).returncode
     run(BINARY, "init", state)
+    # Synchronous administration and hooks don't initialize a Tokio worker pool.
+    sync_env = {**ENV, "TOKIO_WORKER_THREADS": "invalid"}
+    run(BINARY, "list", state, env=sync_env)
     repos = state / "repos"
     def bare(name):
         path = repos / (name + ".git")
-        run(GIT, "init", "--bare", "--initial-branch=main", "--object-format=sha1", path)
+        run(GIT, "init", "--bare", "--template=", "--initial-branch=main", "--object-format=sha1", path)
         return path
 
+    old = root / "old-git"
+    old.write_text("#!/bin/sh\necho 'git version 2.34.1'\n")
+    old.chmod(0o700)
+    for args in [("add-vault", state, "old", "sha1", old), ("serve", state, "127.0.0.1:0", old)]:
+        refusal = run(BINARY, *args, ok=False)
+        assert refusal.returncode and "Git 2.39 or newer required" in refusal.stderr
+    apple = root / "apple-git"
+    apple.write_text('#!/bin/sh\nif test "$1" = version; then echo "git version 2.39.5 (Apple Git-154)"; exit; fi\n'
+                     + 'exec ' + shlex.quote(GIT) + ' "$@"\n')
+    apple.chmod(0o700)
+    run(BINARY, "add-vault", state, "apple", "sha1", apple)
+    extras = bare("extras")
+    (extras / "hooks").mkdir()
+    assert run(BINARY, "add-vault", state, "extras", "sha1", GIT, ok=False).returncode
+    assert (extras / "hooks").is_dir()
+    (extras / "hooks").rmdir()
+    (extras / "info").mkdir(exist_ok=True)
+    (extras / "info/data").touch()
+    assert run(BINARY, "add-vault", state, "extras", "sha1", GIT, ok=False).returncode
+    (extras / "info/data").unlink()
+    for folder in ("refs", "objects"):
+        unexpected = extras / folder / "unexpected"
+        unexpected.mkdir()
+        assert run(BINARY, "add-vault", state, "extras", "sha1", GIT, ok=False).returncode
+        unexpected.rmdir()
+    run(BINARY, "add-vault", state, "extras", "sha1", GIT)
     wrong = bare("wrong")
     git(wrong, "symbolic-ref", "HEAD", "refs/heads/master")
     assert run(BINARY, "add-vault", state, "wrong", "sha1", GIT, ok=False).returncode
@@ -108,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     assert barrier.stat().st_ino == pin
     assert "vault barrier sha1\n" in run(BINARY, "list", state).stdout
     interrupted = root / "interrupted"
-    interrupted.write_text('#!/bin/sh\nfor path in "$@"; do :; done\n/bin/mkdir -p "$path"\nexit 1\n')
+    interrupted.write_text('#!/bin/sh\nif test "$1" = version; then echo "git version 2.39.0"; exit; fi\nfor path in "$@"; do :; done\n/bin/mkdir -p "$path"\nexit 1\n')
     interrupted.chmod(0o700)
     assert run(BINARY, "add-vault", state, "retry", "sha256", interrupted, ok=False).returncode
     assert not (state / "repos" / "retry.git").exists()
@@ -160,8 +190,8 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     port.close()
     log = (root / "server.log").open("w+")
 
-    def start(extra=None):
-        process = subprocess.Popen([BINARY, "serve", state, address, GIT],
+    def start(extra=None, executable=GIT):
+        process = subprocess.Popen([BINARY, "serve", state, address, executable],
                                    env={**ENV, **(extra or {})}, stdout=log, stderr=log)
         for _ in range(100):
             if process.poll() is not None:
@@ -267,6 +297,10 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         except urllib.error.HTTPError as error:
             assert error.code == 400
 
+        server.terminate()
+        server.wait(timeout=10)
+        server = start({"JVD_TEST_INFLATE_FULL": "1"})
+        assert send_pack(packed.stdout, gzip_url, gzip_key, "gzip")[0] == 507
         # A pack download sends its first bytes before its simulated slow tail completes.
         server.terminate()
         server.wait(timeout=10)
@@ -627,6 +661,42 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
             git(source, "push", new_remote, "main")
         assert git(state / "repos" / "alpha.git", "rev-parse", "main").stdout.strip() == git(source, "rev-parse", "HEAD").stdout.strip()
 
+        # Kill Git inside pre-receive, with the daemon still running.
+        server.terminate()
+        server.wait(timeout=10)
+        paused = root / "kill-pre"
+        drain = root / "delay-exit"
+        drain.touch()
+        server = start({"JVD_TEST_PRE_READY": str(paused), "JVD_TEST_PRE_VAULT": "alpha",
+                        "JVD_TEST_DRAIN": str(drain)})
+        alpha = repos / "alpha.git"
+        git(alpha, "pack-refs", "--all")
+        assert not (alpha / "refs/heads/main").exists()
+        commit(source, "retry after killed hook")
+        killed = push_async(source, new_remote)
+        wait_marker(paused, killed)
+        incoming = list((alpha / "objects").glob("tmp_objdir-incoming-*"))
+        assert incoming
+        group = int(paused.read_text())
+        assert group > 1 and group != os.getpgrp()
+        os.killpg(group, signal.SIGKILL)
+        killed.communicate(timeout=10)
+        assert killed.returncode
+        paused.with_suffix(".continue").touch()
+        retry = push_async(source, new_remote)
+        commit(other, "beta during group drain")
+        git(other, "push", f"http://device:{second[1]}@{address}/beta.git", "main")
+        for _ in range(100):
+            if "waiting for Git process group" in (root / "server.log").read_text():
+                break
+            time.sleep(.1)
+        assert (root / "server.log").read_text().count("waiting for Git process group") == 1
+        assert retry.poll() is None and all(path.exists() for path in incoming)
+        drain.unlink()
+        retry.communicate(timeout=20)
+        assert retry.returncode == 0 and not any(path.exists() for path in incoming)
+        assert (alpha / "refs/heads/main").read_text().strip() == git(source, "rev-parse", "HEAD").stdout.strip()
+
         # A disconnected sender leaves Git and the vault lock running until completion.
         commit(source, "F")
         server.terminate()
@@ -789,6 +859,11 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         finally:
             for reader in slow_readers:
                 reader.close()
+        server.terminate()
+        server.wait(timeout=10)
+        import maintenance
+        maintenance.exercise(root, repos, start, git, commit, ENV, GIT,
+                             large_source, address, pack_key)
     finally:
         server.terminate()
         server.wait(timeout=10)

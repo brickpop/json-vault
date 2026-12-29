@@ -1,3 +1,6 @@
+mod body;
+mod cgi;
+mod maintenance;
 use crate::{Result, control, hooks};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
@@ -149,6 +152,22 @@ impl AsyncWrite for TimedWrite {
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
+#[cfg(debug_assertions)]
+async fn pause_clone(pid: u32, sent: usize) {
+    if let Some(path) = std::env::var_os("JVD_TEST_CLONE_PAUSE") {
+        let path = PathBuf::from(path);
+        let tmp = path.with_extension("starting");
+        fs::write(&tmp, format!("{sent} {pid}")).unwrap();
+        fs::rename(tmp, &path).unwrap();
+        for _ in 0..1000 {
+            if path.with_extension("continue").exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("clone pause timed out");
+    }
+}
 async fn stream_test_pause() {
     #[cfg(debug_assertions)]
     if let Some(milliseconds) = std::env::var("JVD_TEST_STREAM_PAUSE_MS")
@@ -167,6 +186,7 @@ struct State {
     requests: Mutex<HashMap<String, Arc<Semaphore>>>,
     connections: Arc<Semaphore>,
     serve_lock: fs::File,
+    retry: Mutex<HashMap<String, std::time::Instant>>,
 }
 #[derive(Clone, Copy)]
 enum Action {
@@ -181,7 +201,6 @@ struct GitRequest {
     action: Action,
     query: String,
     content_type: String,
-    encoding: String,
     protocol: String,
 }
 
@@ -286,6 +305,7 @@ fn hooks_at(state: &Path) -> Result<()> {
     Ok(())
 }
 
+#[tokio::main]
 pub async fn serve(state: &Path, address: &str, git: &Path) -> Result<()> {
     let root = control::state(state)?;
     let _ = control::open(&root)?;
@@ -293,6 +313,7 @@ pub async fn serve(state: &Path, address: &str, git: &Path) -> Result<()> {
     if !git.is_file() || !git.is_absolute() {
         return Err("Git executable required".into());
     }
+    control::check_git(&git)?;
     let serve_lock = fs::File::open(&root)?;
     serve_lock.try_lock()?;
     clean_interrupted(&root)?;
@@ -309,6 +330,7 @@ pub async fn serve(state: &Path, address: &str, git: &Path) -> Result<()> {
         requests: Mutex::new(HashMap::new()),
         connections: Arc::new(Semaphore::new(connection_cap())),
         serve_lock,
+        retry: Mutex::default(),
     });
     let listener = TcpListener::bind(address).await?;
     eprintln!("jvd listening on {}", listener.local_addr()?);
@@ -538,29 +560,12 @@ async fn checked(
         }
         *held = Some(permit);
     }
-    let input = match request_body(req.into_body(), &state.root).await {
+    let input = match body::admit(req.into_body(), &state.root, encoding == "gzip").await {
         Ok(input) => input,
         Err(error) => {
-            eprintln!("jvd request body {name}: {error}");
-            return Ok(body_refusal(error.as_ref(), cors));
+            eprintln!("jvd request body {name}: {error:?}");
+            return Ok(error.reply(cors));
         }
-    };
-    let input = if encoding == "gzip" {
-        match decode_gzip(input, state.root.clone()).await {
-            Ok(input) => input,
-            Err(error) => {
-                let message = error.to_string();
-                return Ok(
-                    if message.contains("too large") || message.contains("free space") {
-                        body_refusal(error.as_ref(), cors)
-                    } else {
-                        response(StatusCode::BAD_REQUEST, "Invalid gzip body\n", cors)
-                    },
-                );
-            }
-        }
-    } else {
-        input
     };
     let request = GitRequest {
         name,
@@ -568,7 +573,6 @@ async fn checked(
         action,
         query,
         content_type,
-        encoding: String::new(),
         protocol,
     };
     let log_name = request.name.clone();
@@ -577,7 +581,7 @@ async fn checked(
         let (mut sender, receiver) = oneshot::channel();
         tokio::spawn(async move {
             let gate = lock(&state, &request.name);
-            let _guard = match gate.clone().try_lock_owned() {
+            let guard = match gate.clone().try_lock_owned() {
                 Ok(guard) => guard,
                 Err(_) => {
                     let waiter =
@@ -599,28 +603,29 @@ async fn checked(
             if sender.is_closed() {
                 return;
             }
-            let output = git_backend(&state, &request, input).await;
-            let result = match output {
-                Ok(file) => {
-                    let root = state.root.clone();
-                    let name = request.name.clone();
-                    let flush =
-                        tokio::task::spawn_blocking(move || hooks::flush_refs(&root, &name)).await;
-                    match flush {
-                        Ok(Ok(())) => Ok(file),
-                        _ => Err("Flush failed; read main before retry".into()),
-                    }
+            let output = git_backend(&state, &request, input, guard).await;
+            let (file, guard) = match output {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    return;
                 }
-                Err(error) => Err(error),
+            };
+            let root = state.root.clone();
+            let name = request.name.clone();
+            let flush = tokio::task::spawn_blocking(move || hooks::flush_refs(&root, &name)).await;
+            let result = match flush {
+                Ok(Ok(())) => Ok(file),
+                _ => Err("Flush failed; read main before retry".into()),
             };
             let success = result.is_ok();
             let _ = sender.send(result);
-            if success && let Err(error) = git_gc(&state, &request.name).await {
+            if success && let Err(error) = maintain(&state, &request.name, guard).await {
                 eprintln!("jvd maintenance {}: {error}", request.name);
             }
         });
         let reply = match receiver.await {
-            Ok(Ok(file)) => match cgi_reply(file, cors).await {
+            Ok(Ok(file)) => match cgi::reply(file, cors).await {
                 Ok(reply) => reply,
                 Err(error) => {
                     eprintln!("jvd response {log_name}: {error}");
@@ -642,7 +647,7 @@ async fn checked(
         eprintln!("jvd {log_name} {log_id} {}", reply.status());
         Ok(reply)
     } else {
-        let reply = match git_backend_stream(&state, &request, input, cors).await {
+        let reply = match git_backend_stream(&state, &request, input, cors, body_idle()).await {
             Ok(reply) => reply,
             Err(error) => {
                 eprintln!("jvd download {log_name}: {error}");
@@ -654,133 +659,62 @@ async fn checked(
     }
 }
 
-fn body_refusal(error: &(dyn std::error::Error + Send + Sync), origin: Option<&str>) -> Reply {
-    let message = error.to_string();
-    let (status, body) = if message.contains("too large") || message.contains("body overflow") {
-        (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large\n")
-    } else if message.contains("free space") || message.contains("No space left on device") {
-        (StatusCode::INSUFFICIENT_STORAGE, "Insufficient storage\n")
-    } else if message.contains("gzip") || message.contains("deflate") || message.contains("corrupt")
-    {
-        (StatusCode::BAD_REQUEST, "Invalid gzip body\n")
-    } else {
-        (StatusCode::REQUEST_TIMEOUT, "Request body refused\n")
-    };
-    response(status, body, origin)
-}
-
-async fn request_body(mut body: Incoming, root: &Path) -> Result<(File, u64)> {
-    timeout(body_total(), async move {
-        let root = root.to_path_buf();
-        let mut output = tokio::task::spawn_blocking({
-            let root = root.clone();
-            move || tempfile::tempfile_in(root)
-        })
-        .await??;
-        let mut total = 0u64;
-        while let Some(frame) = timeout(body_idle(), body.frame())
-            .await
-            .map_err(|_| "idle request")?
-        {
-            if let Ok(data) = frame?.into_data() {
-                total = total
-                    .checked_add(data.len() as u64)
-                    .ok_or("body overflow")?;
-                if total > hooks::MAX_BODY {
-                    return Err("request too large".into());
-                }
-                output = tokio::task::spawn_blocking({
-                    let root = root.clone();
-                    move || -> Result<_> {
-                        use std::io::Write;
-                        if free_bytes(&root)? < min_free() {
-                            return Err("insufficient free space".into());
-                        }
-                        output.write_all(&data)?;
-                        Ok(output)
-                    }
-                })
-                .await??;
-            }
-        }
-        let output = tokio::task::spawn_blocking(move || -> Result<_> {
-            use std::io::{Seek, Write};
-            output.flush()?;
-            output.rewind()?;
-            Ok(output)
-        })
-        .await??;
-        Ok((File::from_std(output), total))
-    })
-    .await
-    .map_err(|_| io::Error::other("request deadline exceeded"))?
-}
-
-fn free_bytes(path: &Path) -> Result<u64> {
-    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let info = unsafe { info.assume_init() };
-    Ok(available_bytes(info.f_bavail, info.f_frsize))
-}
-
-fn available_bytes(blocks: impl Into<u64>, size: u64) -> u64 {
-    blocks.into().saturating_mul(size)
-}
-
-#[test]
-fn available_space_above_four_gib() {
-    assert_eq!(available_bytes(2_097_152u32, 4096), 8u64 << 30);
-}
-
-async fn decode_gzip(input: (File, u64), root: PathBuf) -> Result<(File, u64)> {
-    let compressed = input.0.into_std().await;
-    let (file, total) =
-        tokio::task::spawn_blocking(move || decode_gzip_file(compressed, &root, hooks::MAX_BODY))
-            .await??;
-    Ok((File::from_std(file), total))
-}
-
-fn decode_gzip_file(compressed: fs::File, root: &Path, max: u64) -> Result<(fs::File, u64)> {
-    use std::io::{Read, Seek, Write};
-    let mut reader = flate2::read::MultiGzDecoder::new(compressed);
-    let mut output = tempfile::tempfile_in(root)?;
-    let mut total = 0u64;
-    let mut chunk = [0u8; 32 * 1024];
-    loop {
-        let read = reader.read(&mut chunk)?;
-        if read == 0 {
-            break;
-        }
-        total = total.checked_add(read as u64).ok_or("body overflow")?;
-        if total > max {
-            return Err("inflated request too large".into());
-        }
-        if free_bytes(root)? < min_free() {
-            return Err("insufficient free space".into());
-        }
-        output.write_all(&chunk[..read])?;
-    }
-    output.rewind()?;
-    Ok((output, total))
-}
-
 fn kill_group(pid: u32) {
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }
 }
-async fn wait_group_gone(pid: u32) -> Result<()> {
-    for _ in 0..500 {
-        if unsafe { libc::kill(-(pid as i32), 0) } != 0 {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+type Guard = tokio::sync::OwnedMutexGuard<()>;
+
+fn probe_group(pid: u32) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if let Some(delay) = std::env::var_os("JVD_TEST_DRAIN")
+        && Path::new(&delay).try_exists()?
+    {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
-    Err("Git process group remained".into())
+    if unsafe { libc::kill(-(pid as i32), 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
+
+// Return the failure to the client without admitting a second writer.
+// The task owns exclusion through child reaping, group exit and cleanup.
+fn retire(
+    mut child: tokio::process::Child,
+    mut kill: KillOnDrop,
+    state: &State,
+    name: &str,
+    guard: Arc<Guard>,
+) {
+    let pid = kill.0;
+    kill_group(pid);
+    kill.1 = false;
+    let root = state.root.clone();
+    let name = name.to_owned();
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+        let start = std::time::Instant::now();
+        let mut warned = false;
+        while !matches!(probe_group(pid), Err(e) if e.raw_os_error() == Some(libc::ESRCH)) {
+            if !warned && start.elapsed() >= Duration::from_secs(5) {
+                eprintln!("jvd {name}: waiting for Git process group {pid} to exit");
+                warned = true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if let Err(error) = clean_vault(&root, &name) {
+                eprintln!("jvd cleanup {name}: {error}");
+            }
+        })
+        .await
+        .ok();
+    });
+}
+
 fn git_started() -> Result<()> {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("JVD_TEST_GIT_STARTED") {
@@ -817,31 +751,40 @@ fn clean_interrupted(root: &Path) -> Result<()> {
             continue;
         };
         control::valid_name(name)?;
-        if !entry.path().join("objects").is_dir() {
-            continue;
-        }
-        clean_main_lock(root, name)?;
-        let incoming = entry.path().join("objects");
-        for object in fs::read_dir(incoming)? {
-            let object = object?;
-            if object.file_type()?.is_dir()
-                && (object
+        clean_vault(root, name)?;
+    }
+    Ok(())
+}
+
+fn clean_vault(root: &Path, name: &str) -> Result<()> {
+    let incoming = root.join("repos").join(format!("{name}.git/objects"));
+    match fs::symlink_metadata(&incoming) {
+        Ok(meta) if meta.is_dir() => (),
+        Ok(_) => return Err("invalid objects directory".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    clean_main_lock(root, name)?;
+    maintenance::clean(&incoming)?;
+    for object in fs::read_dir(incoming)? {
+        let object = object?;
+        if object.file_type()?.is_dir()
+            && (object
+                .file_name()
+                .to_string_lossy()
+                .starts_with("incoming-")
+                || object
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("incoming-")
-                    || object
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("tmp_objdir-incoming-"))
-            {
-                fs::remove_dir_all(object.path())?;
-            }
+                    .starts_with("tmp_objdir-incoming-"))
+        {
+            fs::remove_dir_all(object.path())?;
         }
     }
     Ok(())
 }
 
-async fn git_gc(state: &State, name: &str) -> Result<()> {
+async fn maintain(state: &State, name: &str, guard: Guard) -> Result<()> {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("JVD_TEST_GC_READY") {
         let path = PathBuf::from(path);
@@ -857,22 +800,39 @@ async fn git_gc(state: &State, name: &str) -> Result<()> {
             return Err("test maintenance pause timed out".into());
         }
     }
-    let mut command = Command::new(&state.git);
-    command
-        .args([
-            "-c",
-            "core.fsync=all",
-            "-c",
-            "gc.autoDetach=false",
-            "gc",
-            "--auto",
-        ])
-        .current_dir(state.root.join("repos").join(format!("{name}.git")))
-        .env_clear()
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+    if state
+        .retry
+        .lock()
+        .unwrap()
+        .get(name)
+        .is_some_and(|last| last.elapsed() < Duration::from_secs(3600))
+    {
+        return Ok(());
+    }
+    // Retain exclusion until backoff is recorded, even if a failed child
+    // has already been reaped by the cleanup task.
+    let guard = Arc::new(guard);
+    let result = maintenance::run(state, name, &guard).await;
+    if result.is_err() {
+        // A retiring process group owns cleanup until it exits.
+        if Arc::strong_count(&guard) == 1 {
+            let objects = state.root.join("repos").join(format!("{name}.git/objects"));
+            if let Ok(Err(error)) =
+                tokio::task::spawn_blocking(move || maintenance::clean(&objects)).await
+            {
+                eprintln!("jvd maintenance cleanup {name}: {error}");
+            }
+        }
+        state
+            .retry
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), std::time::Instant::now());
+    }
+    result
+}
+
+fn supervise(state: &State, command: &mut Command) {
     command.as_std_mut().process_group(0);
     let fd = state.serve_lock.as_raw_fd();
     unsafe {
@@ -883,25 +843,22 @@ async fn git_gc(state: &State, name: &str) -> Result<()> {
             Ok(())
         });
     }
-    let mut child = command.spawn()?;
-    let pid = child.id().ok_or("maintenance child ID")?;
-    let mut kill = KillOnDrop(pid, true);
-    match timeout(CHILD_TIMEOUT, child.wait()).await {
-        Ok(Ok(status)) => {
-            kill.1 = false;
-            if status.success() {
-                Ok(())
-            } else {
-                Err("Git maintenance failed".into())
-            }
+}
+
+fn feed_git(
+    child: &mut tokio::process::Child,
+    (mut source, len): (File, u64),
+) -> Result<tokio::task::JoinHandle<io::Result<()>>> {
+    let mut stdin = child.stdin.take().ok_or("Git stdin")?;
+    Ok(tokio::spawn(async move {
+        if tokio::io::copy(&mut source, &mut stdin).await? != len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short Git input",
+            ));
         }
-        _ => {
-            kill_group(pid);
-            let _ = child.wait().await;
-            kill.1 = false;
-            Err("Git maintenance failed".into())
-        }
-    }
+        Ok(())
+    }))
 }
 
 async fn git_backend_stream(
@@ -909,80 +866,66 @@ async fn git_backend_stream(
     request: &GitRequest,
     input: (File, u64),
     origin: Option<&str>,
+    idle: Duration,
 ) -> Result<Reply> {
     let mut command = git_command(state, request, input.1)?;
     git_started()?;
     let mut child = command.spawn()?;
     let pid = child.id().ok_or("Git child ID")?;
-    let mut kill = KillOnDrop(pid, true);
-    let mut stdin = child.stdin.take().ok_or("Git stdin")?;
-    let mut source = input.0;
-    let writer = tokio::spawn(async move {
-        let result = tokio::io::copy(&mut source, &mut stdin).await;
-        drop(stdin);
-        result
-    });
+    let kill = KillOnDrop(pid, true);
+    let writer = feed_git(&mut child, input)?;
     let mut stdout = child.stdout.take().ok_or("Git stdout")?;
-    let mut prefix = Vec::new();
-    let split = loop {
-        if let Some(at) = prefix.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-            break at;
-        }
-        if prefix.len() >= 16 * 1024 {
-            kill_group(pid);
-            let _ = child.wait().await;
-            kill.1 = false;
-            return Err("CGI headers too large".into());
-        }
-        let mut chunk = [0u8; 1024];
-        let read = timeout(CHILD_TIMEOUT, stdout.read(&mut chunk)).await??;
-        if read == 0 {
-            kill_group(pid);
-            let _ = child.wait().await;
-            kill.1 = false;
-            return Err("CGI headers missing".into());
-        }
-        prefix.extend_from_slice(&chunk[..read]);
-    };
-    let (status, content_type) = cgi_headers(&prefix[..split])?;
-    let initial = Bytes::copy_from_slice(&prefix[split + 4..]);
-    let (sender, receiver) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(8);
+    let (status, content_type, initial) = cgi::headers(&mut stdout).await?;
+    // Eight data slots, plus one reserved for proof of successful completion.
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Option<Bytes>>(9);
+    let finish = sender.clone().try_reserve_owned().expect("new stream");
+    #[cfg(debug_assertions)]
+    let action = request.action;
     let audit_name = request.name.clone();
     let audit_id = request.key_id.clone();
     tokio::spawn(async move {
         let mut kill = kill;
-        let result: Result<()> = async {
-            let mut first_sent = false;
+        let download = async {
+            let mut sent = initial.len();
             if !initial.is_empty() {
-                timeout(body_idle(), sender.send(Ok(initial))).await??;
-                first_sent = true;
+                timeout(idle, sender.send(Some(initial))).await??;
                 stream_test_pause().await;
             }
             let mut buffer = vec![0u8; 32 * 1024];
             loop {
-                let read = timeout(body_idle(), stdout.read(&mut buffer)).await??;
+                let read = timeout(idle, stdout.read(&mut buffer)).await??;
                 if read == 0 {
                     break;
                 }
                 timeout(
-                    body_idle(),
-                    sender.send(Ok(Bytes::copy_from_slice(&buffer[..read]))),
+                    idle,
+                    sender.send(Some(Bytes::copy_from_slice(&buffer[..read]))),
                 )
                 .await??;
-                if !first_sent {
-                    first_sent = true;
+                if sent == 0 {
                     stream_test_pause().await;
                 }
+                #[cfg(debug_assertions)]
+                if matches!(action, Action::Upload)
+                    && sent < 1024 * 1024
+                    && sent + read >= 1024 * 1024
+                {
+                    pause_clone(pid, sent + read).await;
+                }
+                sent += read;
             }
-            let _ = timeout(CHILD_TIMEOUT, writer).await??;
+            timeout(CHILD_TIMEOUT, writer).await???;
             let status = timeout(CHILD_TIMEOUT, child.wait()).await??;
             kill.1 = false;
             if !status.success() {
                 return Err("Git process failed".into());
             }
             Ok(())
-        }
-        .await;
+        };
+        let result: Result<()> = tokio::select! {
+            _ = sender.closed() => Err("channel closed".into()),
+            result = download => result,
+        };
         if let Err(error) = result {
             if kill.1 {
                 kill_group(pid);
@@ -990,42 +933,23 @@ async fn git_backend_stream(
                 kill.1 = false;
             }
             eprintln!("jvd {audit_name} {audit_id} download failed: {error}");
-            let _ = sender.send(Err(io::Error::other(error.to_string()))).await;
         } else {
+            finish.send(None);
             eprintln!("jvd {audit_name} {audit_id} download complete");
         }
     });
-    let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
-        receiver
-            .recv()
-            .await
-            .map(|frame| (frame.map(Frame::data), receiver))
+    let stream = futures_util::stream::unfold(Some(receiver), |next| async move {
+        let mut receiver = next?;
+        match receiver.recv().await {
+            Some(Some(bytes)) => Some((Ok(Frame::data(bytes)), Some(receiver))),
+            Some(None) => None,
+            None => Some((Err(io::Error::other("incomplete Git download")), None)),
+        }
     });
-    let mut reply = Response::builder()
-        .status(status)
-        .header(header::VARY, "Origin")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_TYPE, content_type);
-    if let Some(origin) = origin {
-        reply = reply.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-    }
+    let reply = cgi::builder(status, content_type, origin);
     Ok(reply.body(BodyExt::boxed(StreamBody::new(stream)))?)
 }
 
-fn cgi_headers(bytes: &[u8]) -> Result<(StatusCode, String)> {
-    let header = std::str::from_utf8(bytes)?;
-    let mut status = StatusCode::OK;
-    let mut content_type = "application/octet-stream".to_owned();
-    for line in header.split("\r\n") {
-        if let Some(value) = line.strip_prefix("Status: ") {
-            status = StatusCode::from_bytes(value.as_bytes().get(..3).ok_or("CGI status")?)?;
-        }
-        if let Some(value) = line.strip_prefix("Content-Type: ") {
-            content_type = value.to_owned();
-        }
-    }
-    Ok((status, content_type))
-}
 fn git_command(state: &State, request: &GitRequest, length: u64) -> Result<Command> {
     let path = match request.action {
         Action::Advertise => "info/refs",
@@ -1054,7 +978,6 @@ fn git_command(state: &State, request: &GitRequest, length: u64) -> Result<Comma
         .env("CONTENT_LENGTH", length.to_string())
         .env("REMOTE_USER", &request.key_id)
         .env("HTTP_GIT_PROTOCOL", &request.protocol)
-        .env("HTTP_CONTENT_ENCODING", &request.encoding)
         .env("JVD_STATE", &state.root)
         .env("JVD_VAULT", &request.name)
         .env("JVD_GIT", &state.git)
@@ -1093,20 +1016,16 @@ fn git_command(state: &State, request: &GitRequest, length: u64) -> Result<Comma
             .env(format!("GIT_CONFIG_KEY_{index}"), key)
             .env(format!("GIT_CONFIG_VALUE_{index}"), value);
     }
-    command.as_std_mut().process_group(0);
-    let fd = state.serve_lock.as_raw_fd();
-    unsafe {
-        command.as_std_mut().pre_exec(move || {
-            if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    supervise(state, &mut command);
     Ok(command)
 }
 
-async fn git_backend(state: &State, request: &GitRequest, input: (File, u64)) -> Result<File> {
+async fn git_backend(
+    state: &State,
+    request: &GitRequest,
+    input: (File, u64),
+    guard: Guard,
+) -> Result<(File, Guard)> {
     let root = state.root.clone();
     let mut output =
         File::from_std(tokio::task::spawn_blocking(move || tempfile::tempfile_in(root)).await??);
@@ -1115,119 +1034,34 @@ async fn git_backend(state: &State, request: &GitRequest, input: (File, u64)) ->
     let mut child = command.spawn()?;
     let pid = child.id().ok_or("child ID")?;
     let mut kill = KillOnDrop(pid, true);
-    let mut stdin = child.stdin.take().ok_or("Git stdin")?;
-    let mut source = input.0;
-    let writer = tokio::spawn(async move {
-        let result = tokio::io::copy(&mut source, &mut stdin).await;
-        drop(stdin);
-        result
-    });
+    let writer = feed_git(&mut child, input)?;
     let stdout = child.stdout.take().ok_or("Git stdout")?;
-    let copied = match timeout(
-        CHILD_TIMEOUT,
-        tokio::io::copy(&mut stdout.take(MAX_REPLY + 16 * 1024 + 1), &mut output),
-    )
-    .await
-    {
-        Ok(Ok(size)) => size,
-        _ => {
-            kill_group(pid);
-            let _ = child.wait().await;
-            kill.1 = false;
-            wait_group_gone(pid).await?;
-            clean_main_lock(&state.root, &request.name)?;
-            return Err("Git output stalled".into());
+    let transfer: Result<()> = async {
+        let limit = MAX_REPLY + cgi::MAX_HEADERS as u64;
+        let size = timeout(
+            CHILD_TIMEOUT,
+            tokio::io::copy(&mut stdout.take(limit + 1), &mut output),
+        )
+        .await??;
+        if size > limit {
+            return Err("Git output too large".into());
         }
-    };
-    if copied > MAX_REPLY + 16 * 1024 {
-        kill_group(pid);
-        let _ = child.wait().await;
-        kill.1 = false;
-        wait_group_gone(pid).await?;
-        clean_main_lock(&state.root, &request.name)?;
-        return Err("Git output too large".into());
-    }
-    if !matches!(timeout(CHILD_TIMEOUT, writer).await, Ok(Ok(Ok(_)))) {
-        kill_group(pid);
-        let _ = child.wait().await;
-        kill.1 = false;
-        wait_group_gone(pid).await?;
-        clean_main_lock(&state.root, &request.name)?;
-        return Err("Git input failed".into());
-    }
-    let status = match timeout(CHILD_TIMEOUT, child.wait()).await {
-        Ok(Ok(status)) => status,
-        _ => {
-            kill_group(pid);
-            let _ = child.wait().await;
-            kill.1 = false;
-            wait_group_gone(pid).await?;
-            clean_main_lock(&state.root, &request.name)?;
-            return Err("Git process stalled".into());
+        timeout(CHILD_TIMEOUT, writer).await???;
+        if !timeout(CHILD_TIMEOUT, child.wait()).await??.success() {
+            return Err("Git process failed".into());
         }
-    };
+        Ok(())
+    }
+    .await;
+    if let Err(error) = transfer {
+        retire(child, kill, state, &request.name, Arc::new(guard));
+        return Err(error);
+    }
     kill.1 = false;
-    if !status.success() {
-        kill_group(pid);
-        wait_group_gone(pid).await?;
-        clean_main_lock(&state.root, &request.name)?;
-        return Err("Git process failed".into());
-    }
     output.flush().await?;
     output.rewind().await?;
-    Ok(output)
-}
-
-async fn cgi_reply(mut file: File, origin: Option<&str>) -> Result<Reply> {
-    let size = file.metadata().await?.len();
-    let mut prefix = Vec::new();
-    let split = loop {
-        if let Some(at) = prefix.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-            break at;
-        }
-        if prefix.len() >= 16 * 1024 {
-            return Err("CGI headers too large".into());
-        }
-        let mut chunk = [0u8; 1024];
-        let read = file.read(&mut chunk).await?;
-        if read == 0 {
-            return Err("CGI headers missing".into());
-        }
-        prefix.extend_from_slice(&chunk[..read]);
-    };
-    let (status, content_type) = cgi_headers(&prefix[..split])?;
-    let body_at = (split + 4) as u64;
-    file.seek(std::io::SeekFrom::Start(body_at)).await?;
-    let stream = ReaderStream::new(file).map_ok(Frame::data);
-    let body = BodyExt::boxed(StreamBody::new(stream));
-    let mut reply = Response::builder()
-        .status(status)
-        .header(header::VARY, "Origin")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, size - body_at);
-    if let Some(origin) = origin {
-        reply = reply.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-    }
-    Ok(reply.body(body)?)
+    Ok((output, guard))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Seek, Write};
-
-    #[test]
-    fn inflated_body_stops_at_bound() {
-        let root = tempfile::tempdir().unwrap();
-        let compressed = tempfile::tempfile_in(root.path()).unwrap();
-        let mut writer = flate2::write::GzEncoder::new(compressed, flate2::Compression::fast());
-        writer.write_all(&[b'x'; 4096]).unwrap();
-        let mut compressed = writer.finish().unwrap();
-        compressed.rewind().unwrap();
-        assert!(decode_gzip_file(compressed.try_clone().unwrap(), root.path(), 4095).is_err());
-        compressed.rewind().unwrap();
-        let (_, size) = decode_gzip_file(compressed, root.path(), 4096).unwrap();
-        assert_eq!(size, 4096);
-    }
-}
+mod lifecycle;
