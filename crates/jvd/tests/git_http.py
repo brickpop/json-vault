@@ -191,17 +191,30 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     log = (root / "server.log").open("w+")
 
     def start(extra=None, executable=GIT):
+        offset = os.fstat(log.fileno()).st_size
         process = subprocess.Popen([BINARY, "serve", state, address, executable],
-                                   env={**ENV, **(extra or {})}, stdout=log, stderr=log)
-        for _ in range(100):
-            if process.poll() is not None:
-                raise AssertionError(f"jvd exited before listening: {(root / 'server.log').read_text()[-2000:]}")
+                                   env={**ENV, **(extra or {})}, stdout=log, stderr=log,
+                                   start_new_session=True)
+        deadline = time.monotonic() + 10
+        while process.poll() is None and time.monotonic() < deadline:
             try:
                 with socket.create_connection(("127.0.0.1", int(address.split(":")[1])), .1):
                     return process
             except OSError:
                 time.sleep(.02)
-        raise AssertionError("jvd did not listen")
+        if process.poll() is None:
+            reason = "did not listen within 10 seconds"
+            # The version probe may still be running in the server's group.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=10)
+        else:
+            reason = f"exited before listening (status {process.returncode})"
+        end = os.fstat(log.fileno()).st_size
+        output = os.pread(log.fileno(), 2000, max(offset, end - 2000)).decode(errors="replace")
+        raise AssertionError(f"jvd {reason} using {executable}: {output or 'no server output'}")
 
     def wait_marker(path, process):
         for _ in range(500):
@@ -221,6 +234,20 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     leftover.mkdir()
     unrelated = repos / ".jvd-stage-other"
     unrelated.mkdir()
+    # A cold version probe can take longer than two seconds on macOS.
+    slow = root / "slow git"
+    slow.write_text("#!/bin/sh\n/bin/sleep 3\nexec " + shlex.quote(GIT) + ' "$@"\n')
+    slow.chmod(0o700)
+    probe = start(executable=slow)
+    probe.terminate()
+    probe.wait(timeout=10)
+    try:
+        start(executable=old)
+    except AssertionError as error:
+        assert "Git 2.39 or newer required" in str(error) and "jvd listening" not in str(error)
+    else:
+        raise AssertionError("old Git accepted")
+
     server = start()
     url = f"http://{address}/alpha.git"
     info = url + "/info/refs?service=git-upload-pack"

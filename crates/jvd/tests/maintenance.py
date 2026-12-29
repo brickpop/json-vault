@@ -1,5 +1,6 @@
 """Crash and retry maintenance on a disposable bare repository."""
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -80,11 +81,18 @@ def exercise(root, repos, start, git, commit, env, executable, source, address, 
         # The wrapper supervises the real Git writer only for pack-objects.
         wrapper = root / ("git-" + fault)
         stopped = root / ("stopped-" + fault)
-        wrapper.write_text(f"""#!{sys.executable}
-import os, pathlib, resource, subprocess, sys
+        helper = wrapper.with_suffix(".py")
+        wrapper.write_text(f"""#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = pack-objects ]; then
+        exec {shlex.quote(sys.executable)} -I -S {shlex.quote(str(helper))} "$@"
+    fi
+done
+exec {shlex.quote(executable)} "$@"
+""")
+        helper.write_text(f"""
+import pathlib, resource, subprocess, sys
 git = {executable!r}
-if "pack-objects" not in sys.argv:
-    os.execv(git, [git, *sys.argv[1:]])
 if {fault!r} == "limit":
     resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))
 proc = subprocess.Popen([git, *sys.argv[1:]])
