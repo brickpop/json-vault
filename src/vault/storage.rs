@@ -222,3 +222,79 @@ fn encrypted_part_reuse_and_upgrades() {
     assert_eq!(paths(), ["manifest.json"]);
     Vault::open(&path, renamed, opts()).unwrap();
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn unreadable_object_is_io() {
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("v");
+    let schema = super::tests::schema;
+    let vault = Vault::create(&path, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    let (repo, head) = super::open_repo(&path).unwrap();
+    let object = loose(&repo, head.0);
+    let open = || Vault::open(&path, schema(), Options::plain()).err();
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(open(), Some(Io(ErrorKind::PermissionDenied)));
+    fs::remove_file(object).unwrap();
+    assert_eq!(open(), Some(Damaged));
+    drop(vault);
+}
+
+#[test]
+fn nested_branches_and_walk_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("v");
+    let schema = super::tests::schema;
+    let v = Vault::create(&path, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    let branch = path.join("refs/heads/wt/networth/sys/test");
+    fs::create_dir_all(branch.parent().unwrap()).unwrap();
+    fs::write(branch, format!("{}\n", v.head())).unwrap();
+    let deep = path.join("d/".repeat(16));
+    fs::create_dir_all(&deep).unwrap();
+    let open = || Vault::open(&path, schema(), Options::plain());
+    assert_eq!(open().unwrap().head(), v.head());
+    fs::write(deep.join("extra"), b"x").unwrap();
+    assert_eq!(open().err(), Some(Unsupported));
+}
+
+#[test]
+fn repository_cache_settings_preserve_object_limit() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("v");
+    let schema = super::tests::schema;
+    let v = Vault::create(&path, schema(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(path.join("config"))
+        .unwrap();
+    writeln!(
+        config,
+        r#"[core]
+    deltaBaseCacheLimit = 1g
+    packedGitLimit = 1g
+[gitoxide "objects"]
+    cacheLimit = 1g
+    allocLimit = 1g
+[gitoxide "core"]
+    defaultPackCacheMemoryLimit = 1g"#
+    )
+    .unwrap();
+    drop(config);
+    assert_eq!(
+        Vault::open(&path, schema(), Options::plain())
+            .unwrap()
+            .head(),
+        v.head()
+    );
+    let (repo, _) = super::open_repo(&path).unwrap();
+    assert_eq!(
+        repo.config_snapshot()
+            .integer("gitoxide.objects.allocLimit"),
+        Some(super::MAX_OBJECT as i64)
+    );
+}

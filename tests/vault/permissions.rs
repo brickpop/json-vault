@@ -156,3 +156,16 @@ fn wrong_password_preserves_root_mode() {
     ));
     assert_eq!(mode(&path), 0o755);
 }
+
+#[test]
+fn save_refuses_linked_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("v");
+    let vault = create(&root);
+    let lock = root.join("vault.lock");
+    let target = tmp.path().join("outside");
+    fs::remove_file(&lock).unwrap();
+    symlink(&target, lock).unwrap();
+    assert_eq!(vault.save(), Err(VaultError::Unsupported));
+    assert!(!target.exists());
+}

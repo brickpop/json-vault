@@ -91,6 +91,10 @@ fn save_boundaries() {
         at("flush", || Err(Io(io::ErrorKind::Other)));
         assert_eq!(v.save(), Err(Io(io::ErrorKind::Other)));
         assert_ne!(v.head(), old);
+        let accepted = v.head();
+        at("flush", || Err(Io(io::ErrorKind::StorageFull)));
+        assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
+        assert_eq!(v.save(), Ok(accepted));
         assert!(v.changes().is_empty());
         check(&open(&p), "A");
         edit(&v, "C");
@@ -263,9 +267,10 @@ fn interrupted() {
         });
         writeln!(pipe, "{token} {point}").unwrap();
         let paused = rx.recv_timeout(Duration::from_secs(15));
-        let busy = if point != "rename" && paused.is_ok() {
+        let concurrent = if point != "rename" && paused.is_ok() {
             let v = open(&p);
-            Some((v.save(), v.discard()))
+            edit(&v, "local");
+            Some((v.save(), v.discard(), v.changes().is_empty()))
         } else {
             None
         };
@@ -279,7 +284,7 @@ fn interrupted() {
             assert!(!p.exists());
             create(&p);
         } else {
-            assert_eq!(busy, Some((Err(Busy), Err(Busy))));
+            assert_eq!(concurrent, Some((Err(Busy), Ok(()), true)));
             assert_eq!(p.join("refs/heads/main.lock").exists(), point == "prepared");
             check(&open(&p), if point == "flush" { "B" } else { "A" });
         }
@@ -368,8 +373,15 @@ fn untouched_part_needs_no_flush_after_reopen() {
     assert_eq!(FAIL_SYNC.take(), Some(loose.clone()));
     check(&open(&p), "next");
     let head = v.head();
-    std::fs::remove_file(loose).unwrap();
     edit(&v, "later");
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !rustix::process::geteuid().is_root() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(v.save(), Err(Io(io::ErrorKind::PermissionDenied)));
+        assert_eq!(open_repo(&p).unwrap().1, head);
+    }
+    std::fs::remove_file(loose).unwrap();
     assert_eq!(v.save(), Err(Damaged));
     assert_eq!(open_repo(&p).unwrap().1, head);
 }

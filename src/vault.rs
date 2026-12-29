@@ -4,7 +4,7 @@ use std::{fmt, io, sync::Arc};
 mod tests;
 
 /// Encrypted vaults expose collection names, row IDs, sizes, changed rows,
-/// schema version and fingerprint, author, dates and history. Use random IDs.
+/// schema version and fingerprint, dates and history. Use random IDs.
 pub enum Access {
     Plain,
     Password(String),
@@ -216,6 +216,8 @@ impl Vault {
     /// On Linux and macOS the new root must belong to this user and have mode
     /// 0700. Creation refuses symlinks and special files in the vault.
     /// SHA-256 is recommended. Choose plain or password access explicitly.
+    /// After an I/O error, check whether the vault opens. The final directory
+    /// flush can fail after creation.
     pub fn create(
         path: &Path,
         schema: DbSchema,
@@ -248,10 +250,7 @@ impl Vault {
         git::flush_tree(tmp.path())?;
         #[cfg(test)]
         faults::hit("rename")?;
-        if path.symlink_metadata().is_ok() {
-            return Err(Exists);
-        }
-        std::fs::rename(tmp.path(), &path)?;
+        git::install(tmp.path(), &path)?;
         let _ = tmp.keep();
         git::directory(parent)?;
         Ok(Self {
@@ -283,18 +282,19 @@ impl Vault {
         let parent = tree.parent.map(|p| p.to_string());
         let layout = codec::Layout::new(&manifest, pass, parent.as_deref())?;
         let upgrade = layout.version < schema.version;
-        tree.list(&repo, options.limits.rows, |name| {
-            layout.collections.contains_key(name)
+        let (db, digests) = layout.open(schema, options.limits, || {
+            tree.list(&repo, options.limits.rows, |name| {
+                layout.collections.contains_key(name)
+            })?;
+            layout.paths(tree.paths().filter(|s| s.as_str() != codec::HEADER))?;
+            #[cfg(test)]
+            faults::hit("rows")?;
+            tree.files(
+                &repo,
+                codec::HEADER,
+                codec::stored_limit(options.limits.rows, layout.keys.is_some()),
+            )
         })?;
-        layout.paths(tree.paths().filter(|s| s.as_str() != codec::HEADER))?;
-        #[cfg(test)]
-        faults::hit("rows")?;
-        let files = tree.files(
-            &repo,
-            codec::HEADER,
-            codec::stored_limit(options.limits.rows, layout.keys.is_some()),
-        )?;
-        let (db, digests) = layout.open(schema, options.limits, files)?;
         let keys = layout.keys;
         root.protect()?;
         Ok(Self {
@@ -322,7 +322,6 @@ impl Vault {
     /// Restore the in-memory base with a fresh revision. Pending upgrades remain.
     pub fn discard(&self) -> Result<(), VaultError> {
         let _op = crate::edit::reserve(&self.operation)?;
-        let _lock = git::lock(&self.path)?;
         let _writer = crate::edit::reserve(&self.db.0.writer)?;
         let mut versions = self.db.0.versions.write().unwrap();
         let mut next = versions.base.as_ref().clone();
@@ -331,6 +330,7 @@ impl Vault {
         Ok(())
     }
     /// Save a pinned view, retaining any edits made during the save.
+    /// A writable vault directory is required even with no edits.
     /// A clean save returns the current head. Reopen after an I/O error.
     pub fn save(&self) -> Result<CommitId, VaultError> {
         let _op = crate::edit::reserve(&self.operation)?;
@@ -343,7 +343,7 @@ impl Vault {
         }
         let mut tree = git::snapshot(&repo, head)?;
         if view.0.dirty.is_empty() && !saved.upgrade {
-            return Ok(head);
+            return self.flush_head(head);
         }
         tree.list(&repo, view.0.limits.rows, |name| {
             saved.digests.contains_key(name)
@@ -368,6 +368,10 @@ impl Vault {
             upgrade: false,
         };
         drop(saved);
+        self.flush_head(head)
+    }
+
+    fn flush_head(&self, head: CommitId) -> Result<CommitId, VaultError> {
         #[cfg(test)]
         faults::hit("flush")?;
         git::directory(&self.path.join("refs/heads"))?;

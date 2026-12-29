@@ -57,10 +57,11 @@ impl Layout {
         &self,
         schema: DbSchema,
         limits: Limits,
-        mut files: BTreeMap<String, Vec<u8>>,
+        read_files: impl FnOnce() -> Result<BTreeMap<String, Vec<u8>>>,
     ) -> Result<(Database, Digests)> {
         let mut load = Load::new(schema, limits, self.version, &self.binding)?;
         require(self.collections.keys().eq(load.state.tables.keys()))?;
+        let mut files = read_files()?;
         let mut digests = Digests::new();
         for (path, bytes) in &files {
             let (name, n) = split(path)?;

@@ -84,7 +84,7 @@ fn load(
         parent,
     )?;
     layout.paths(files.keys())?;
-    Ok(layout.open(schema, Limits::default(), files)?.0)
+    Ok(layout.open(schema, Limits::default(), || Ok(files))?.0)
 }
 #[test]
 fn vectors() {

@@ -151,6 +151,7 @@ fn unlisted_and_misnamed_parts_precede_blob_reads() {
     for (extra, error) in [
         ("notes/00.jsonl", VaultError::Limits),
         ("notes/FF.jsonl", Damaged),
+        (&format!("notes/{}", "a".repeat(71)), Damaged),
         ("extra/00.jsonl", Damaged),
         ("notes.jsonl", Damaged),
     ] {
@@ -180,5 +181,40 @@ fn unlisted_and_misnamed_parts_precede_blob_reads() {
         git::READS.take();
         assert_eq!(Vault::open(tmp.path(), notes(), options).err(), Some(error));
         assert!(git::READS.take().iter().all(|id| !ids.contains(id)));
+    }
+}
+
+#[test]
+fn schema_checks_precede_part_limits() {
+    use crate::{ObjectFormat, Options, Vault, git};
+    for (field, value, error) in [
+        ("schema", json!(2), NewerVault),
+        (
+            "fingerprint",
+            json!("00".repeat(32)),
+            Schema(crate::Error::Schema),
+        ),
+        (
+            "collections",
+            json!({"notes":"00".repeat(32),"extra":"00".repeat(32)}),
+            Damaged,
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = git::init(tmp.path(), ObjectFormat::Sha256, MANIFEST).unwrap();
+        let mut files = fixture("notes-plain");
+        let mut manifest: Value = serde_json::from_slice(&files[HEADER]).unwrap();
+        manifest[field] = value;
+        files.insert(HEADER.into(), line(manifest));
+        let image = files
+            .into_iter()
+            .map(|(k, v)| (k, Content::Bytes(v)))
+            .collect();
+        git::publish(&repo, None, &image).unwrap();
+        let mut options = Options::plain();
+        options.limits = options.limits.max_rows(1);
+        git::READS.take();
+        assert_eq!(Vault::open(tmp.path(), notes(), options).err(), Some(error));
+        assert_eq!(git::READS.take().len(), 3);
     }
 }

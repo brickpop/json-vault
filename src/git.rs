@@ -35,7 +35,10 @@ const LOCK: &str = "refs/heads/main.lock";
 const META: usize = 64 * 1024;
 const TREE: usize = 512 * 1024;
 const MAX_ENTRIES: usize = 2049;
-const MAX_NAME: usize = 70;
+const MAX_PARTS: usize = 256;
+// Each SHA-256 entry takes 48 bytes including mode, name and object ID.
+const PART_TREE_BYTES: usize = MAX_PARTS * 48;
+const MAX_DEPTH: usize = 16;
 fn options(max: usize) -> gix::open::Options {
     gix::open::Options::isolated()
         .open_path_as_is(true)
@@ -105,16 +108,19 @@ impl Root {
 
 // Open takes no writer lock. Another save may retire a temporary entry.
 pub fn check_tree(path: &Path) -> Result<()> {
-    let mut pending = vec![path.to_owned()];
-    while let Some(dir) = pending.pop() {
+    let mut pending = vec![(path.to_owned(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
         let entries = match dir.read_dir() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             result => result?,
         };
         for entry in entries {
             let child = entry?.path();
+            if depth == MAX_DEPTH {
+                return Err(Unsupported);
+            }
             if check(&child)?.is_some_and(|m| m.is_dir()) {
-                pending.push(child);
+                pending.push((child, depth + 1));
             }
         }
     }
@@ -178,13 +184,22 @@ fn lock_file(path: &Path, new: bool) -> Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
-    Ok(options
+    let file = options
         .create(true)
         .create_new(new)
         .read(true)
         .write(true)
-        .open(path.join("vault.lock"))?)
+        .open(path.join("vault.lock"));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Err(e) = &file
+        && e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
+    {
+        return Err(Unsupported);
+    }
+    Ok(file?)
 }
 pub fn lock(path: &Path) -> Result<File> {
     inspect(path)?;
@@ -195,6 +210,40 @@ pub fn lock(path: &Path) -> Result<File> {
     })?;
     Ok(lock)
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_exclusive(from: &Path, to: &Path) -> rustix::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
+}
+
+pub fn install(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::io::Errno;
+        match rename_exclusive(from, to) {
+            Ok(()) => return Ok(()),
+            Err(Errno::EXIST) => return Err(Exists),
+            Err(Errno::NOSYS) => {}
+            #[cfg(target_os = "linux")]
+            Err(Errno::INVAL) => {}
+            #[cfg(target_os = "macos")]
+            Err(Errno::NOTSUP) => {}
+            Err(e) => return Err(io::Error::from(e).into()),
+        }
+    }
+    install_checked(from, to)
+}
+
+// Filesystems without exclusive rename only support a last existence check.
+fn install_checked(from: &Path, to: &Path) -> Result<()> {
+    match to.symlink_metadata() {
+        Ok(_) => return Err(Exists),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(fs::rename(from, to)?)
+}
+
 pub fn init(path: &Path, format: ObjectFormat, max: usize) -> Result<Repository> {
     let hash = match format {
         ObjectFormat::Sha1 => gix::hash::Kind::Sha1,
@@ -219,11 +268,20 @@ fn io_error(e: gix::Error) -> VaultError {
         .map(io::Error::kind)
         .unwrap_or(io::ErrorKind::Other))
 }
+fn read_error(e: gix::Error) -> VaultError {
+    match e.downcast_any_ref::<io::Error>() {
+        Some(err) if err.kind() != io::ErrorKind::NotFound => Io(err.kind()),
+        _ => Damaged,
+    }
+}
 pub fn open(path: &Path, max: usize) -> Result<(Repository, CommitId)> {
-    let repo = options(max).open(path).map_err(|_| Unsupported)?;
+    let repo = options(max).open(path).map_err(|e| match read_error(e) {
+        Damaged => Unsupported,
+        error => error,
+    })?;
     let head = repo
         .find_reference(MAIN)
-        .map_err(|_| Damaged)?
+        .map_err(read_error)?
         .try_id()
         .ok_or(Unsupported)?
         .detach();
@@ -241,11 +299,11 @@ thread_local! {pub(crate) static READS:std::cell::RefCell<Vec<ObjectId>>=const{s
 fn read(repo: &Repository, id: ObjectId, kind: Kind, max: usize) -> Result<Vec<u8>> {
     #[cfg(test)]
     READS.with_borrow_mut(|r| r.push(id));
-    let header = repo.find_header(id).map_err(|_| Damaged)?;
+    let header = repo.find_header(id).map_err(read_error)?;
     if header.size() > max as u64 {
         return Err(Limits);
     }
-    let obj = repo.find_object(id).map_err(|_| Damaged)?;
+    let obj = repo.find_object(id).map_err(read_error)?;
     if obj.kind != kind
         || obj.data.len() as u64 != header.size()
         || gix::objs::compute_hash(id.kind(), kind, &obj.data).map_err(|_| Damaged)? != id
@@ -283,9 +341,7 @@ fn parse_tree(
     let mut entries = BTreeMap::new();
     for entry in tree {
         let entry = entry.map_err(|_| Damaged)?;
-        if entries.len() == (if root { MAX_ENTRIES } else { 256 })
-            || entry.filename.len() > MAX_NAME
-        {
+        if entries.len() == (if root { MAX_ENTRIES } else { MAX_PARTS }) {
             return Err(Limits);
         }
         let name = std::str::from_utf8(entry.filename).map_err(|_| Damaged)?;
@@ -335,7 +391,7 @@ impl SnapshotTree {
             if !allowed(name) || self.entries.contains_key(name) {
                 return Err(Damaged);
             }
-            let raw = read(repo, id, Kind::Tree, 12288)?;
+            let raw = read(repo, id, Kind::Tree, PART_TREE_BYTES)?;
             let children = parse_tree(&raw, id.kind(), false)?;
             if children.is_empty() {
                 return Err(Damaged);
@@ -432,9 +488,7 @@ pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -
             Content::Bytes(bytes) => store(repo, Kind::Blob, bytes)?,
             Content::Unchanged => {
                 let id = prior.ok_or(Damaged)?.id(path)?;
-                if !repo.has_object(id) {
-                    return Err(Damaged);
-                }
+                repo.find_header(id).map_err(read_error)?;
                 id
             }
         };

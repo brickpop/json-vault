@@ -138,12 +138,7 @@ fn tree_bounds_before_blob_reads() {
     for len in [70, 71] {
         let mut bytes = format!("100644 {}\0", "a".repeat(len)).into_bytes();
         bytes.extend_from_slice(id.as_bytes());
-        let result = parse_tree(&bytes, id.kind(), true);
-        if len == 70 {
-            assert!(result.is_ok());
-        } else {
-            assert!(matches!(result, Err(Limits)));
-        }
+        assert!(parse_tree(&bytes, id.kind(), true).is_ok());
     }
     assert!(READS.take().is_empty());
 }
@@ -265,4 +260,29 @@ fn root_protection_never_follows_a_link() {
     let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode(&moved), 0o700);
     assert_eq!(mode(&other), 0o755);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn exclusive_rename_preserves_empty_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("stage");
+    let to = dir.path().join("vault");
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    fs::write(from.join("data"), b"staged").unwrap();
+    assert_eq!(rename_exclusive(&from, &to), Err(rustix::io::Errno::EXIST));
+    assert_eq!(fs::read(from.join("data")).unwrap(), b"staged");
+    assert_eq!(to.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn fallback_rechecks_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("stage");
+    let to = dir.path().join("vault");
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    assert_eq!(install_checked(&from, &to), Err(Exists));
+    assert!(from.is_dir() && to.is_dir());
 }
