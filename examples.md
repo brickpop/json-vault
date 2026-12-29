@@ -1,6 +1,6 @@
 # Examples
 
-Add `json-vault = { path = "../json-vault" }` and `serde_json = "1"` to your app's dependencies. On desktop, choose a new vault path inside a private directory.
+In your app's `Cargo.toml`, add `json-vault = { path = "/absolute/path/to/json-vault" }` and `serde_json = "1"` under `[dependencies]`; replace the path with your checkout. The Rust blocks go in `src/main.rs` as separate examples. On desktop, create the private parent directory first and choose an unused vault path inside it.
 
 ## Create, edit, save and reopen
 
@@ -40,10 +40,13 @@ Replace the sample password before storing real data. The path must not already 
 
 ## Add a schema version
 
-```rust
-use json_vault::{DbSchema, Model, Type};
+After running the first example, this second program opens its vault with version 2. It renames `title` to `name`, gives `read` the value `false`, and records the upgrade when saved. Keep the complete version 1 declaration in your app too.
 
-fn main() -> Result<(), json_vault::Error> {
+```rust,no_run
+use json_vault::{DbSchema, Model, Options, Type, Vault};
+use std::{error::Error, path::Path};
+
+fn main() -> Result<(), Box<dyn Error>> {
     let v1 = DbSchema::new(1)
         .add_model(Model::closed("books")
             .primary_key("id", Type::Text)
@@ -54,7 +57,12 @@ fn main() -> Result<(), json_vault::Error> {
         .rename_field("books", "title", "name")
         .change_model("books", |m| m.required("read", Type::Boolean))
         .build()?;
-    let _ = v2;
+    let path = Path::new("/path/to/private/books.git");
+    let vault = Vault::open(path, v2, Options::password("choose-a-password".into()))?;
+    let book = vault.db().view().collection("books")?.get("b1")?.unwrap();
+    assert_eq!(book["name"], "Dune");
+    assert_eq!(book["read"], false);
+    vault.save()?;
     Ok(())
 }
 ```

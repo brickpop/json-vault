@@ -140,7 +140,12 @@ impl State {
             let old = self.tables[collection].rows.get(id.as_str());
             let table = next.tables.get_mut(collection).unwrap();
             let key: Arc<str> = Arc::from(id.as_str());
-            table.update_indexes(&key, old.map(AsRef::as_ref), new.as_deref());
+            table.update_indexes(
+                &key,
+                old.map(AsRef::as_ref),
+                new.as_deref(),
+                &mut next.budget,
+            )?;
             let rows = Arc::make_mut(&mut table.rows);
             if let Some(row) = new {
                 rows.insert(key, row.clone());
@@ -148,6 +153,7 @@ impl State {
                 rows.remove(id.as_str());
             }
         }
+        next.budget.check_memory(next.limits.memory_bytes)?;
         next.check_links(self, changes)?;
         next.revision = Revision::fresh();
         Ok(next)
@@ -177,7 +183,9 @@ impl State {
                 Edit::Update { id, .. } | Edit::Delete { id, .. } => id,
             }
             .to_owned();
-            check_id(&id)?;
+            if matches!(&edit, Edit::Put { .. }) {
+                check_id(&id)?;
+            }
             let key = (name, id.clone());
             if !seen.insert(key.clone()) {
                 return Err(Error::Duplicate);
@@ -199,24 +207,21 @@ impl State {
                 }
                 Edit::Delete { .. } => None,
             };
-            let same = old.map(|r| &r.document) == document.as_ref();
-            let cost = match (&document, old) {
-                (Some(_), Some(row)) if same => row.cost,
-                (Some(doc), _) => {
-                    let mut cost = Budget::default();
-                    cost.measure(&table.model, doc)?;
-                    cost
-                }
-                (None, _) => Budget::default(),
-            };
-            if same {
+            if old.map(|r| &r.document) == document.as_ref() {
                 continue;
             }
+            let cost = if let Some(doc) = &document {
+                let mut cost = Budget::default();
+                cost.measure(&table.model, doc)?;
+                cost
+            } else {
+                Budget::default()
+            };
             if let Some(row) = old {
                 budget.remove(row.cost);
             }
             if document.is_some() {
-                output.add(cost, self.limits.rows)?;
+                output.add(cost, self.limits.rows, self.limits.memory_bytes)?;
             }
             changes.insert(
                 key,
@@ -224,7 +229,7 @@ impl State {
             );
         }
         // Check the final aggregate independent of delete/insert order.
-        budget.add(output, self.limits.rows)?;
+        budget.add(output, self.limits.rows, usize::MAX)?;
         Ok((changes, budget))
     }
 

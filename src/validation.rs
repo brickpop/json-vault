@@ -7,6 +7,28 @@ use std::io::{self, Write};
 
 pub(super) const MIB: usize = 1 << 20;
 pub(super) const DATABASE_BYTES: usize = 256 * MIB;
+pub(super) const MEMORY_CEILING: usize = 1_500_000_000;
+// Cross-platform admission costs for one published snapshot, calibrated on
+// Linux ARM64. After v0.1 these costs may only go down, so an existing vault
+// accepted on one platform remains acceptable on every platform.
+const ROW_MEMORY: usize = 180;
+const REFERENCE_MEMORY: usize = 80;
+const SMALL_OBJECT_MEMORY: usize = 680;
+const LARGE_OBJECT_BASE: usize = 750;
+const LARGE_OBJECT_FIELD: usize = 110;
+const LIST_SLOT_MEMORY: usize = 40;
+pub(super) const INDEX_ENTRY_MEMORY: usize = 40;
+const INDEX_BUCKET_MEMORY: usize = 310;
+fn allocation(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        ((bytes + 23) & !15).max(32)
+    }
+}
+pub(super) fn index_value_cost(value: &str) -> usize {
+    INDEX_BUCKET_MEMORY + allocation(16 + value.len())
+}
 fn date(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 10
@@ -55,7 +77,7 @@ fn decimal(s: &str) -> bool {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Budget {
     pub rows: usize,
-    values: usize,
+    pub estimated_memory: usize,
     pub encoded: usize,
 }
 pub(super) fn charge(total: &mut usize, n: usize, limit: usize) -> Result<(), Error> {
@@ -80,16 +102,36 @@ impl Write for Size {
 }
 
 impl Budget {
-    pub fn add(&mut self, cost: Self, max_rows: usize) -> Result<(), Error> {
+    pub fn add(&mut self, cost: Self, max_rows: usize, max_memory: usize) -> Result<(), Error> {
         charge(&mut self.rows, cost.rows, max_rows)?;
-        charge(&mut self.values, cost.values, 20_000_000)?;
         charge(&mut self.encoded, cost.encoded, DATABASE_BYTES)?;
+        charge(
+            &mut self.estimated_memory,
+            cost.estimated_memory,
+            max_memory,
+        )?;
         Ok(())
+    }
+
+    pub fn add_memory(&mut self, bytes: usize) -> Result<(), Error> {
+        charge(&mut self.estimated_memory, bytes, usize::MAX)
+    }
+
+    pub fn remove_memory(&mut self, bytes: usize) {
+        self.estimated_memory -= bytes;
+    }
+
+    pub fn check_memory(&self, max_memory: usize) -> Result<(), Error> {
+        if self.estimated_memory > max_memory {
+            Err(LimitExceeded)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn remove(&mut self, cost: Self) {
         self.rows -= cost.rows;
-        self.values -= cost.values;
+        self.estimated_memory -= cost.estimated_memory;
         self.encoded -= cost.encoded;
     }
 
@@ -98,32 +140,60 @@ impl Budget {
         model: &Definition,
         row: &'a Document,
         max_rows: usize,
+        max_memory: usize,
     ) -> Result<(&'a str, Self), Error> {
         let mut cost = Self::default();
         let id = cost.measure(model, row)?;
-        self.add(cost, max_rows)?;
+        self.add(cost, max_rows, max_memory)?;
         Ok((id, cost))
     }
 
     pub fn measure<'a>(&mut self, model: &Definition, row: &'a Document) -> Result<&'a str, Error> {
         self.rows = 1;
+        let id = row
+            .get(&model.id)
+            .and_then(Document::as_str)
+            .ok_or(Invalid)?;
+        self.add_memory(
+            ROW_MEMORY + allocation(16 + id.len()) + REFERENCE_MEMORY * model.references.len(),
+        )?;
         self.visit(&model.root, row, &mut 0)?;
         let mut bytes = Size::default();
         serde_json::to_writer(&mut bytes, row).map_err(|_| LimitExceeded)?;
         charge(&mut self.encoded, bytes.0, DATABASE_BYTES)?;
-        let id = row[&model.id].as_str().ok_or(Invalid)?;
         check_id(id)?;
         for field in model.references.keys() {
             check_id(row[field].as_str().ok_or(Invalid)?)?;
         }
+        self.check_memory(MEMORY_CEILING)?;
         Ok(id)
     }
     // A checked schema bounds recursion, even for an over-deep input.
     fn visit(&mut self, shape: &Shape, value: &Document, count: &mut usize) -> Result<(), Error> {
         charge(count, 1, 65536)?;
-        charge(&mut self.values, 1, 20_000_000)?;
+        match value {
+            Document::String(text) => self.add_memory(allocation(text.len()))?,
+            Document::Array(items) if !items.is_empty() => {
+                self.add_memory(allocation(
+                    LIST_SLOT_MEMORY * items.len().next_power_of_two().max(4),
+                ))?;
+            }
+            Document::Object(fields) => {
+                let entries = if fields.len() <= 11 {
+                    SMALL_OBJECT_MEMORY
+                } else {
+                    LARGE_OBJECT_BASE + LARGE_OBJECT_FIELD * fields.len()
+                };
+                self.add_memory(entries)?;
+                for key in fields.keys() {
+                    self.add_memory(allocation(key.len()))?;
+                }
+            }
+            _ => {}
+        }
         match (&shape.kind, value) {
-            (Kind::Integer, Document::Number(n)) if n.is_i64() => (),
+            (Kind::Integer, Document::Number(n))
+                if n.is_i64() && (n.as_i64() != Some(0) || n.to_string() != "-0") => {}
             (Kind::Boolean, Document::Bool(_)) => (),
             (Kind::Text, Document::String(_)) => (),
             (Kind::Date, Document::String(s)) if date(s) => (),
@@ -151,37 +221,153 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn charge_rows_values_and_encoded_bytes() {
+    fn memory_and_encoded_bytes_are_bounded() {
+        assert_eq!(allocation(0), 0);
         let schema = DbSchema::new(1)
             .add_model(
                 Model::closed("m")
                     .primary_key("id", Type::Text)
-                    .required("v", Type::Text)
-                    .index("v")
-                    .index("id"),
+                    .required("v", Type::Text),
             )
             .build()
             .unwrap();
         let model = &schema.models["m"];
         let row = json!({"id":"ab","v":"\n"});
-        let mut b = Budget {
-            rows: 0,
-            values: 20_000_000 - 3,
-            encoded: DATABASE_BYTES - row.to_string().len(),
-        };
-        assert!(b.validate(model, &row, 1).is_ok());
-        assert_eq!((b.values, b.encoded), (20_000_000, DATABASE_BYTES));
-        for mut b in [
+        let mut cost = Budget::default();
+        cost.measure(model, &row).unwrap();
+        assert_eq!(
+            cost.estimated_memory,
+            ROW_MEMORY
+                + allocation(18)
+                + SMALL_OBJECT_MEMORY
+                + allocation(2) * 2
+                + allocation(2)
+                + allocation(1)
+        );
+        let mut budget = Budget::default();
+        budget.add(cost, 1, cost.estimated_memory).unwrap();
+        assert!(matches!(
+            Budget::default().add(cost, 1, cost.estimated_memory - 1),
+            Err(LimitExceeded)
+        ));
+        assert!(matches!(
             Budget {
-                values: b.values - 2,
+                encoded: DATABASE_BYTES - cost.encoded + 1,
                 ..Default::default()
-            },
-            Budget {
-                encoded: b.encoded - row.to_string().len() + 1,
-                ..Default::default()
-            },
-        ] {
-            assert!(matches!(b.validate(model, &row, 1), Err(LimitExceeded)));
+            }
+            .add(cost, 1, MEMORY_CEILING),
+            Err(LimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn index_cost_has_exact_load_and_edit_boundary() {
+        use crate::{Database, Edit, Limits};
+        let schema = DbSchema::new(1)
+            .add_model(
+                Model::closed("m")
+                    .primary_key("id", Type::Text)
+                    .required("group", Type::Text)
+                    .index("group"),
+            )
+            .build()
+            .unwrap();
+        let row = json!({"id":"a","group":"x"});
+        let mut cost = Budget::default();
+        cost.measure(&schema.models["m"], &row).unwrap();
+        let exact = cost.estimated_memory + INDEX_ENTRY_MEMORY + index_value_cost("x");
+        let limits = Limits::default().max_memory_bytes(exact);
+        assert!(
+            Database::memory_with_limits(schema.clone(), vec![("m", row.clone())], limits).is_ok()
+        );
+        assert!(matches!(
+            Database::memory_with_limits(
+                schema.clone(),
+                vec![("m", row.clone())],
+                limits.max_memory_bytes(exact - 1)
+            ),
+            Err(LimitExceeded)
+        ));
+        let db = Database::memory_with_limits(schema.clone(), vec![], limits).unwrap();
+        let first = db
+            .apply(db.view().revision(), vec![Edit::put("m", row.clone())])
+            .unwrap();
+        assert!(matches!(
+            db.apply(
+                first.revision.clone(),
+                vec![Edit::put("m", json!({"id":"b","group":"x"}))]
+            ),
+            Err(LimitExceeded)
+        ));
+        db.apply(first.revision, vec![Edit::delete("m", "a")])
+            .unwrap();
+        db.apply(
+            db.view().revision(),
+            vec![Edit::put("m", json!({"id":"b","group":"x"}))],
+        )
+        .unwrap();
+        let smaller =
+            Database::memory_with_limits(schema, vec![], limits.max_memory_bytes(exact - 1))
+                .unwrap();
+        assert!(matches!(
+            smaller.apply(smaller.view().revision(), vec![Edit::put("m", row)]),
+            Err(LimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn flat_million_fits_and_nested_boundary_refuses() {
+        let flat = DbSchema::new(1)
+            .add_model(
+                Model::closed("items")
+                    .primary_key("id", Type::Text)
+                    .required("account", Type::Text)
+                    .index("account")
+                    .required("date", Type::Date)
+                    .required("amount", Type::Decimal)
+                    .required("category", Type::Text)
+                    .required("note", Type::Text),
+            )
+            .build()
+            .unwrap();
+        let row = json!({"id":"00000000000000000000000000000000", "account":"a0000",
+            "date":"2025-01-01", "amount":"12.50", "category":"groceries",
+            "note":"monthly purchase"});
+        let mut flat_cost = Budget::default();
+        flat_cost.measure(&flat.models["items"], &row).unwrap();
+        assert!(
+            flat_cost.estimated_memory * 1_000_000
+                + INDEX_ENTRY_MEMORY * 1_000_000
+                + index_value_cost("a0000") * 1000
+                <= MEMORY_CEILING
+        );
+        assert!(flat_cost.encoded * 1_000_000 <= DATABASE_BYTES);
+
+        let mut item = Type::Integer;
+        for _ in 0..5 {
+            item = Type::closed_object().required("a", item);
         }
+        let nested = DbSchema::new(1)
+            .add_model(
+                Model::closed("items")
+                    .primary_key("id", Type::Text)
+                    .required("values", Type::array(item)),
+            )
+            .build()
+            .unwrap();
+        let element = json!({"a":{"a":{"a":{"a":{"a":0}}}}});
+        let row = json!({"id":"000000", "values": vec![element; 10_000]});
+        let mut nested_cost = Budget::default();
+        nested_cost.measure(&nested.models["items"], &row).unwrap();
+        let admitted = MEMORY_CEILING / nested_cost.estimated_memory;
+        let mut budget = Budget::default();
+        for _ in 0..admitted {
+            budget.add(nested_cost, 1_000_000, MEMORY_CEILING).unwrap();
+        }
+        assert!(matches!(
+            budget.add(nested_cost, 1_000_000, MEMORY_CEILING),
+            Err(LimitExceeded)
+        ));
+        assert_eq!(admitted, 41);
     }
 }

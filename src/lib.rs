@@ -182,11 +182,13 @@ impl State {
         Ok(state)
     }
     fn insert(&mut self, collection: &str, row: &mut Document) -> Result<Arc<str>, Error> {
-        if collection.len() > NAME {
-            return Err(Error::LimitExceeded);
-        }
         let table = self.tables.get_mut(collection).ok_or(Error::Collection)?;
-        let (id, cost) = self.budget.validate(&table.model, row, self.limits.rows)?;
+        let (id, cost) = self.budget.validate(
+            &table.model,
+            row,
+            self.limits.rows,
+            self.limits.memory_bytes,
+        )?;
         let id: Arc<str> = Arc::from(id);
         match Arc::make_mut(&mut table.rows).entry(id.clone()) {
             Entry::Vacant(slot) => {
@@ -223,8 +225,9 @@ impl Database {
         // Check the complete candidate. Each reference contributes one
         // incoming link even if two fields name the same target.
         for table in state.tables.values_mut() {
-            table.build_indexes();
+            table.build_indexes(&mut state.budget, state.limits.memory_bytes)?;
         }
+        state.budget.check_memory(state.limits.memory_bytes)?;
         state.link()?;
         let base = Arc::new(state);
         Ok(Self(Arc::new(Shared {
@@ -254,16 +257,12 @@ impl View {
 }
 impl Collection {
     fn open(snapshot: Snapshot, name: &str) -> Result<Self, Error> {
-        if name.len() > NAME {
-            return Err(Error::LimitExceeded);
-        }
         if !snapshot.tables.contains_key(name) {
             return Err(Error::Collection);
         }
         Ok(Self(snapshot, name.to_owned()))
     }
     pub fn get(&self, id: &str) -> Result<Option<Document>, Error> {
-        check_id(id)?;
         Ok(self.0.tables[&self.1].owned(id))
     }
 }

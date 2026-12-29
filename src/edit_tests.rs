@@ -92,7 +92,7 @@ fn unchanged_puts_and_missing_deletes_do_not_change_revision() {
 }
 
 #[test]
-fn moving_one_link_copies_the_destination_count_map() {
+fn moving_link_frees_old_target_and_preserves_new_reference() {
     let targets = Model::closed("targets").primary_key("id", Type::Text);
     let links = Model::closed("links")
         .primary_key("id", Type::Text)
@@ -103,12 +103,11 @@ fn moving_one_link_copies_the_destination_count_map() {
         .build()
         .unwrap();
     let mut rows = Vec::new();
-    for i in 0..1_000 {
+    for i in 0..2 {
         let id = i.to_string();
         rows.push(("targets", json!({"id":id})));
         rows.push(("links", json!({"id":id,"target":id})));
     }
-    // Count distinct referenced IDs separately from the number of links.
     rows.push(("links", json!({"id":"extra","target":"1"})));
     let db = Database::memory(schema, rows).unwrap();
     let version = db.view().revision();

@@ -2,6 +2,8 @@
 
 JSON Vault is designed as one embeddable JSON database for desktop, web (WASM), and mobile apps. The aim is local operation where file storage is available and remote access through `jvd`. v0.1 ships local vaults on macOS, Linux and Windows, plus an in-memory database for WASM. Remote sync, browser vault access, and mobile support are planned; mobile is untested today.
 
+JSON Vault is licensed under [MPL-2.0](LICENSE).
+
 A local vault stays in a Git repository you control: plain vaults use readable JSON Lines files, Git keeps history, and ordinary Git tools make backups without a server. Optional password encryption seals document bodies; collection names, row IDs and Git history remain visible.
 
 ## What you can do
@@ -27,9 +29,9 @@ The codec turns rows into files and back; Git storage handles the disk. `Vault` 
 
 ## How it fits into an app
 
-A desktop app embeds the library and chooses a local path. Back up with `git clone --bare --no-hardlinks books.git backup.git`, or push the vault to a Git host yourself. The host repository must use the vault's object format, SHA-256 or SHA-1. On GitHub, choose the format when creating the repository; [SHA-256 is in public preview](https://blog.github.com/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/), and the format cannot change later.
+A desktop app embeds the library and chooses a local path. Back up with `(umask 077; git clone --bare --no-hardlinks books.git backup.git)` so a plain copy stays private, or push the vault to a Git host yourself. The host repository must use the vault's object format, SHA-256 or SHA-1. Choose SHA-256 when integrity matters; plain vaults rely on Git object hashes and manifest digests, not authentication. On GitHub, choose the format when creating the repository; [SHA-256 is in public preview](https://blog.github.com/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/), and the format cannot change later.
 
-If another process saved first, `save` returns `Conflict`. Keep the original vault open and read its `changes()`, which reports net whole-row puts and deletions even after partial updates; open the latest vault separately, compare the rows, then reapply the edits you want. Close all apps using the vault before `git gc`, fetch, pull or another Git write. A pull that creates a merge commit is not safe.
+If another process saved first, `save` returns `Conflict`. Keep the original vault open and read its `changes()`, which reports net whole-row puts and deletions even after partial updates. Open the latest vault separately, compare each changed whole row with the latest row, and resolve differences before applying only the edits you choose. Replaying all puts can overwrite the other writer's fields. A clean `save` still checks for a competing head; saving a pending schema upgrade can make a commit with no net row edits. Close all apps using the vault before `git gc`, fetch, pull or another Git write. A pull that creates a merge commit is not safe.
 
 ## Planned sync server
 
@@ -37,8 +39,8 @@ If another process saved first, `save` returns `Conflict`. Keep the original vau
 
 ## Keep your data safe
 
-- Never rebase, amend or merge a vault's history. Merge commits are refused in both modes; rewriting encrypted history breaks authenticated parent links.
-- Never change a released schema version. Add a new version instead. Only code inside `change_rows` may change without changing its fingerprint.
+- Avoid rewriting or merging a vault's history. The selected commit is checked and a merge at its tip is refused; open does not inspect every ancestor. Changing a recorded parent breaks encrypted parent authentication. An amendment that changes only the tip message can preserve that parent, but is still a history rewrite.
+- Keep every released schema version in your app's code. Add a new version rather than changing an old one. The fingerprint covers model names, fields, types, indexes, references, migration names, and which collections have row callbacks. It does not cover callback code or behavior; keep released callbacks stable too.
 - Rename a collection or field with `rename_model` or `rename_field`. Dropping it and adding a new one loses its values at the next save.
 
 ## Open file format
@@ -47,16 +49,18 @@ Each commit on `main` contains a readable `manifest.json` and up to 256 JSON Lin
 
 Plain parts contain one complete JSON document per line. Encrypted parts expose each row's ID and seal the complete document, including its ID, inside `body`. Use random IDs. Encryption does not prove that a backup is the newest copy.
 
-In a working copy of a plain vault with a nonempty `books` collection, rebuild it in ID order with jq 1.7 or later. Replace `id` with the collection's primary key name if it differs:
+In a working copy of a plain vault with a nonempty `books` collection, rebuild it in ID order with jq 1.7 or later. Change the `--arg key` value to the collection's primary key name. Sorting inspects parsed IDs but emits the original lines, preserving their JSON number and string bytes:
 
 ```sh
-cat books/*.jsonl | jq -Rrs 'split("\n") | map(select(length > 0)) | sort_by(fromjson.id)[]'
+cat books/*.jsonl | jq -Rrs --arg key 'id' 'split("\n") | map(select(length > 0)) | sort_by(fromjson[$key])[]'
 ```
 
 ## Where a vault can live
 
-On macOS and Linux, `create` and `open` require a vault folder owned by the current user and set its permissions to `0700`. If that change cannot be made, opening fails. A vault on read-only media opens only if its folder is already owned by you and set to `0700`; a folder owned by another user is refused. Links and special files inside a vault are refused. On Windows, the library does not change permissions; keep the vault in your private profile folder.
+The default database policy permits one million rows and 64 MiB per collected result, with a 256 MiB encoded database cap, 1 MiB per document and a 1.5 GB estimated-memory cap. The estimate accounts for text, object fields, list capacity, rows and indexes; `Limits::max_memory_bytes` can set it lower. One million sample flat transaction rows with one index and 1,000 shared account values fit, while sufficiently large nested-object vaults are refused. At the default limits, an open vault needs up to about 1.5 GB. Changing or upgrading all rows at once can need about twice that. A fresh Linux ARM64 open of the largest admitted nested-object test vault used 1,395,532 KiB peak RSS. Smaller devices should choose lower limits and test representative data. Passwords are raw UTF-8 bytes with no normalization, so the app must decide which characters and spellings users may enter.
+
+On macOS and Linux, `create` makes a new vault folder under an existing private parent; `open` requires a folder owned by the current user. Both set the vault folder mode to `0700`. If that change cannot be made, opening fails. A vault on read-only media opens only if its folder is already owned by you and set to `0700`; a folder owned by another user is refused. Symbolic links and special files inside a vault are refused. On Windows, the library does not change permissions; keep the vault in your private profile folder.
 
 ## Start using it
 
-See the [Rust examples](examples.md) for a complete create, edit, save and reopen flow and a schema upgrade. The code blocks compile in the documentation test suite. For API details, see [database](src/lib.rs), [queries](src/query.rs), [schema](src/schema.rs), [vault](src/vault.rs) and [file codec](src/codec/files.rs). Run `cargo doc --open` for the public Rust API. Install stable Rust, rustfmt, Clippy, a native linker, Git with SHA-256 support, Node.js and `just`; add the WASM target with `rustup target add wasm32-unknown-unknown`. Then run `just check`, `just test` and `just build`.
+See the [Rust examples](examples.md) for a complete create, edit, save and reopen flow and a schema upgrade. The Rust blocks are compile-only examples. The second opens the vault made by the first. For API details, see [database](src/lib.rs), [queries](src/query.rs), [schema](src/schema.rs), [vault](src/vault.rs) and [file codec](src/codec/files.rs). Run `cargo doc --open` for the public Rust API. Install stable Rust, rustfmt, Clippy, a native linker, Git with SHA-256 support, Node.js and `just`; add the WASM target with `rustup target add wasm32-unknown-unknown`. Then run `just check`, `just test` and `just build`.

@@ -1,7 +1,8 @@
 mod selection;
 
-use json_vault::{Database, Document, Error, View};
+use json_vault::{Database, DbSchema, Document, Error, Limits, Model, Type, View};
 use selection::{item, selection_db};
+use serde_json::json;
 
 fn unchanged(db: &Database, before: &View, expected: &Document) -> Result<(), Error> {
     let id = expected["id"].as_str().unwrap();
@@ -45,6 +46,50 @@ fn one_transformed_document_has_its_own_byte_limit() -> Result<(), Error> {
             .where_eq("group", "m")
             .collect()?
             == [saved]
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_refusal_stops_before_requesting_later_callback_rows() -> Result<(), Error> {
+    let schema = DbSchema::new(1)
+        .add_model(
+            Model::closed("items")
+                .primary_key("id", Type::Text)
+                .required("group", Type::Text)
+                .index("group")
+                .required(
+                    "body",
+                    Type::array(Type::closed_object().required("a", Type::Integer)),
+                ),
+        )
+        .build()?;
+    let rows = (0..4)
+        .map(|n| {
+            (
+                "items",
+                json!({"id": n.to_string(), "group":"x", "body":[]}),
+            )
+        })
+        .collect();
+    let db =
+        Database::memory_with_limits(schema, rows, Limits::default().max_memory_bytes(20_000))?;
+    let before = db.view();
+    let query = before.collection("items")?.find().where_eq("group", "x");
+    let mut calls = 0;
+    assert!(matches!(
+        db.update_many(query, |row| {
+            calls += 1;
+            row["body"] = json!(vec![json!({"a":0}); 20]);
+            Ok(())
+        }),
+        Err(Error::LimitExceeded)
+    ));
+    assert_eq!(calls, 2);
+    assert_eq!(db.view().revision(), before.revision());
+    assert_eq!(
+        db.view().collection("items")?.get("0")?.unwrap()["body"],
+        json!([])
     );
     Ok(())
 }

@@ -147,7 +147,11 @@ impl Version {
         self
     }
     /// Convert known values and reject the rest. Preserve the ID and change only
-    /// the row. Open can still fail after this function returns.
+    /// the row. Open can still fail after this function returns. Keep every
+    /// released schema version and callback behavior in the application.
+    /// A callback is required when a new required field has no empty value
+    /// (a date or an object containing a required date), when a reference is
+    /// added or changes target, or when an existing field changes type.
     pub fn change_rows(
         mut self,
         c: &str,

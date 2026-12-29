@@ -1,5 +1,8 @@
 use crate::{Collection, Document, Error, Snapshot, Table};
-use crate::{Database, Edit, Outcome, Row};
+use crate::{
+    Database, Edit, Outcome, Row,
+    validation::{Budget, INDEX_ENTRY_MEMORY, index_value_cost},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound::{Excluded, Unbounded},
@@ -30,19 +33,47 @@ fn count(visit: Visit) {
     VISITS.set(visits);
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INDEX_BUILD_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Table {
-    pub(super) fn build_indexes(&mut self) {
+    pub(super) fn build_indexes(
+        &mut self,
+        budget: &mut Budget,
+        max_memory: usize,
+    ) -> Result<(), Error> {
         for field in &self.model.indexes {
+            #[cfg(test)]
+            INDEX_BUILD_FIELDS.set(INDEX_BUILD_FIELDS.get() + 1);
             let mut buckets = Buckets::new();
             for (id, row) in self.rows.iter() {
-                let bucket = buckets.entry(Arc::from(row.text(field))).or_default();
+                let value = row.text(field);
+                let bucket = match buckets.entry(Arc::from(value)) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        budget.add_memory(index_value_cost(value))?;
+                        budget.check_memory(max_memory)?;
+                        slot.insert(IdSet::default())
+                    }
+                    std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                };
+                budget.add_memory(INDEX_ENTRY_MEMORY)?;
+                budget.check_memory(max_memory)?;
                 Arc::make_mut(bucket).insert(id.clone());
             }
             self.indexes.insert(field.clone(), Arc::new(buckets));
         }
+        Ok(())
     }
 
-    pub(super) fn update_indexes(&mut self, id: &Arc<str>, old: Option<&Row>, new: Option<&Row>) {
+    pub(super) fn update_indexes(
+        &mut self,
+        id: &Arc<str>,
+        old: Option<&Row>,
+        new: Option<&Row>,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
         for (field, index) in &mut self.indexes {
             let before = old.map(|row| row.text(field));
             let after = new.map(|row| row.text(field));
@@ -53,15 +84,22 @@ impl Table {
             if let Some(key) = before {
                 let bucket = buckets.get_mut(key).unwrap();
                 Arc::make_mut(bucket).remove(id);
+                budget.remove_memory(INDEX_ENTRY_MEMORY);
                 if bucket.is_empty() {
                     buckets.remove(key);
+                    budget.remove_memory(index_value_cost(key));
                 }
             }
             if let Some(key) = after {
                 let bucket = buckets.entry(Arc::from(key)).or_default();
+                if bucket.is_empty() {
+                    budget.add_memory(index_value_cost(key))?;
+                }
                 Arc::make_mut(bucket).insert(id.clone());
+                budget.add_memory(INDEX_ENTRY_MEMORY)?;
             }
         }
+        Ok(())
     }
 
     pub(super) fn owned(&self, id: &str) -> Option<Document> {
@@ -105,10 +143,13 @@ impl Collection {
 
 impl Query {
     /// Start after this ID, whether or not that row still exists.
-    /// An empty ID starts at the beginning.
+    /// An empty ID leaves the current bound unchanged; a second nonempty bound is refused.
     pub fn after(mut self, id: &str) -> Self {
-        self.after = if self.after.is_ok_and(|value| value.is_none()) {
-            Ok((!id.is_empty()).then(|| id.to_owned()))
+        if id.is_empty() {
+            return self;
+        }
+        self.after = if self.after == Ok(None) {
+            Ok(Some(id.to_owned()))
         } else {
             Err(Error::UnsupportedQuery)
         };
@@ -140,22 +181,19 @@ impl Query {
 
     /// Return owned documents in ascending ID order or reject the entire result.
     /// Without a filter, list the collection. A result over the configured
-    /// row or byte limit returns no documents. Use `iter` for large lists.
+    /// byte limit returns no documents. Use `iter` for large lists.
     pub fn collect(self) -> Result<Vec<Document>, Error> {
         let rows = self.iter()?;
         let table = &rows.snapshot.tables[&rows.collection];
-        let limits = rows.snapshot.limits;
+        let selection_bytes = rows.snapshot.limits.selection_bytes;
         let mut page = Vec::new();
         let mut bytes = 0usize;
         for id in rows.ids() {
-            if page.len() == limits.rows {
-                return Err(Error::LimitExceeded);
-            }
             let row = table.rows.get(id).expect("selected row");
             bytes = bytes
                 .checked_add(row.cost.encoded)
                 .ok_or(Error::LimitExceeded)?;
-            if bytes > limits.selection_bytes {
+            if bytes > selection_bytes {
                 return Err(Error::LimitExceeded);
             }
             page.push(id);
@@ -236,7 +274,9 @@ impl Query {
 impl Database {
     /// Transform the rows selected by a view query as one atomic edit.
     /// Requires one indexed equality filter and rejects a nonempty `after` bound. A foreign or
-    /// stale query returns `Stale` before calling the callback.
+    /// stale query returns `Stale` before calling the callback. `Busy` takes
+    /// precedence over `Stale`; neither failure calls the callback. A callback
+    /// may have run before a later row fails, but no edits are published.
     pub fn update_many(
         &self,
         query: Query,

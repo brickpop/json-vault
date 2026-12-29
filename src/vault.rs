@@ -45,7 +45,8 @@ impl Options {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum VaultError {
-    /// Another writer saved first. Reopen and reapply your changes.
+    /// Another writer saved first. Keep this handle open to inspect its net
+    /// whole-row changes, then compare them with a separately opened latest vault.
     Conflict,
     /// A save or edit is in progress. Try again later.
     Busy,
@@ -70,13 +71,14 @@ pub enum VaultError {
     /// Vault content failed verification.
     Damaged,
     /// System or storage failure.
-    /// After this error from save, reopen. The save may have landed.
+    /// After this error from save, reopen; the save may have landed. After
+    /// this error from create, check whether the vault now opens.
     Io(io::ErrorKind),
 }
 impl std::fmt::Display for VaultError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Conflict => "Another writer saved first. Reopen and reapply your changes",
+            Self::Conflict => "Another writer saved first. Compare this vault's changes with a separately opened latest vault",
             Self::Busy => "A save or edit is in progress. Try again later",
             Self::Exists => "The destination already exists",
             Self::NotFound => "No repository at this path",
@@ -169,7 +171,7 @@ mod storage;
 #[cfg(test)]
 mod upgrades;
 
-const MAX_OBJECT: usize = codec::stored_limit(1_000_000, true);
+const MAX_OBJECT: usize = codec::stored_limit(crate::limits::MAX_ROWS, true);
 
 fn open_repo(path: &Path) -> Result<(git::Repository, CommitId), VaultError> {
     git::open(path, MAX_OBJECT)
@@ -212,7 +214,7 @@ fn destination(path: &Path) -> Result<PathBuf, VaultError> {
     Ok(resolved.join(name))
 }
 impl Vault {
-    /// Create an empty vault at an unused path under an existing directory.
+    /// Create an empty vault at an unused path under an existing private directory.
     /// On Linux and macOS the new root must belong to this user and have mode
     /// 0700. Creation refuses symlinks and special files in the vault.
     /// SHA-256 is recommended. Choose plain or password access explicitly.
@@ -329,9 +331,12 @@ impl Vault {
         versions.live = Arc::new(next);
         Ok(())
     }
-    /// Save a pinned view, retaining any edits made during the save.
-    /// A writable vault directory is required even with no edits.
-    /// A clean save returns the current head. Reopen after an I/O error.
+    /// Save a pinned view, retaining any edits made during the save. A writable
+    /// vault directory is required even with no edits. A clean save checks for
+    /// a competing head and returns the current one. A pending upgrade can
+    /// create a commit with no net row edits. Reopen after an I/O error. On
+    /// Conflict, keep this handle open, compare its whole-row `changes()` with
+    /// a separately opened latest vault, then apply only the edits you choose.
     pub fn save(&self) -> Result<CommitId, VaultError> {
         let _op = crate::edit::reserve(&self.operation)?;
         let _lock = git::lock(&self.path)?;

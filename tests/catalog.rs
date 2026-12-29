@@ -10,7 +10,7 @@ fn catalog_flow() -> Result<(), Error> {
     let db = Database::memory(catalog()?, rows().into())?;
     let original = db.view();
     let books = original.collection("books")?;
-    let live = db.view().collection("books")?;
+    let pinned = db.view().collection("books")?;
     let thrillers = || {
         db.view()
             .collection("books")
@@ -19,7 +19,7 @@ fn catalog_flow() -> Result<(), Error> {
             .where_eq("genre", "Thriller")
     };
     let selected = thrillers();
-    let by_ada = live.find().where_eq("authorId", "a1");
+    let by_ada = pinned.find().where_eq("authorId", "a1");
     assert!(books.get("b1")?.as_ref() == Some(&first));
     assert!(books.get("b2")?.as_ref() == Some(&second));
     let loaded = books.find().where_eq("authorId", "a1").collect()?;
@@ -36,7 +36,15 @@ fn catalog_flow() -> Result<(), Error> {
     );
     assert!(matches!(incomplete, Err(Error::Reference)));
     assert!(db.view().revision() == original.revision());
-    assert!(live.find().where_eq("authorId", "a1").collect()? == loaded);
+    assert!(pinned.find().where_eq("authorId", "a1").collect()? == loaded);
+    assert!(
+        db.view()
+            .collection("books")?
+            .find()
+            .where_eq("authorId", "a1")
+            .collect()?
+            == loaded
+    );
     assert!(db.view().collection("authors")?.get("a1")?.as_ref() == Some(&ada));
 
     let moved = db.apply(

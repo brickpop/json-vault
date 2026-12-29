@@ -119,3 +119,26 @@ fn complete_row_limit_includes_the_id_and_json_syntax() {
         Err(Error::LimitExceeded)
     ));
 }
+
+#[test]
+fn integer_negative_zero_is_not_a_valid_row() {
+    let schema = DbSchema::new(1)
+        .add_model(
+            Model::closed("numbers")
+                .primary_key("id", Type::Text)
+                .required("n", Type::Integer),
+        )
+        .build()
+        .unwrap();
+    let row: Value = serde_json::from_str(r#"{"id":"a","n":-0}"#).unwrap();
+    if std::env::var_os("JV_EXPECT_INTEGER_NEGATIVE_ZERO").is_some() {
+        let number = row["n"].as_number().unwrap();
+        assert!(number.is_i64());
+        assert_eq!(number.to_string(), "-0");
+    }
+    assert!(matches!(
+        Database::memory(schema.clone(), vec![("numbers", row)]),
+        Err(Error::Document)
+    ));
+    assert!(Database::memory(schema, vec![("numbers", json!({"id":"b","n":0}))]).is_ok());
+}

@@ -93,10 +93,15 @@ impl Shape {
 #[allow(non_upper_case_globals)]
 impl Type {
     pub const Text: Self = Self(Ok(Shape::new(Kind::Text)));
+    /// Signed 64-bit JSON integer, excluding a lexical `-0`.
     pub const Integer: Self = Self(Ok(Shape::new(Kind::Integer)));
     pub const Boolean: Self = Self(Ok(Shape::new(Kind::Boolean)));
+    /// Exact `YYYY-MM-DD` text for a valid date from year 0001 onward.
     pub const Date: Self = Self(Ok(Shape::new(Kind::Date)));
-    /// Exact decimal text. Trailing zeroes are preserved, so `1.5` and `1.50` query differently.
+    /// Decimal text with an optional minus and an optional fractional part.
+    /// The whole part has no leading zero except `0`; a fraction has digits.
+    /// Exponents, a leading plus and negative zero are refused. Trailing zeroes
+    /// are preserved, so `1.5` and `1.50` query differently.
     pub const Decimal: Self = Self(Ok(Shape::new(Kind::Decimal)));
     pub fn closed_object() -> Self {
         Self(Ok(Shape::new(Kind::Object(BTreeMap::new()))))
@@ -121,6 +126,9 @@ impl Type {
     }
 }
 
+/// A closed collection of required fields. Every row must contain exactly the declared keys.
+/// Keys are at most 256 UTF-8 bytes; the primary key must be text.
+/// Indexes apply only to top-level text, date, decimal or reference fields.
 pub struct Model(Result<Definition, Error>);
 #[derive(Clone, PartialEq)]
 pub(crate) struct Definition {
@@ -132,6 +140,9 @@ pub(crate) struct Definition {
 }
 
 impl Model {
+    /// Use 1 to 64 bytes: lowercase ASCII letters, digits, `_` or `-`.
+    /// The device names `con`, `prn`, `aux`, `nul`, `com0`–`com9` and
+    /// `lpt0`–`lpt9` are reserved.
     pub fn closed(collection: &str) -> Self {
         Self(check_collection(collection).map(|()| Definition {
             collection: collection.to_owned(),
@@ -147,6 +158,7 @@ impl Model {
             Ok(d)
         }))
     }
+    /// Declare the required text ID; each model has exactly one primary key.
     pub fn primary_key(self, key: &str, field: Type) -> Self {
         self.change(|d| {
             if !d.id.is_empty() || !matches!(field.0.as_ref().map_err(|e| *e)?.kind, Kind::Text) {
@@ -167,6 +179,7 @@ impl Model {
             Ok(())
         })
     }
+    /// Index a top-level text, date, decimal or reference field for equality queries.
     pub fn index(self, key: &str) -> Self {
         self.change(|d| {
             if d.indexes.len() >= 16 {

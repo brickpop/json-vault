@@ -112,7 +112,7 @@ fn a_deleted_cursor_and_typed_page() -> Result<(), Error> {
 }
 
 #[test]
-fn empty_bound_starts_at_beginning_and_repeated_options_are_refused() -> Result<(), Error> {
+fn empty_bound_preserves_a_bound_and_second_nonempty_is_refused() -> Result<(), Error> {
     let db = database();
     let items = db.view().collection("items")?;
     assert_eq!(
@@ -120,6 +120,23 @@ fn empty_bound_starts_at_beginning_and_repeated_options_are_refused() -> Result<
         ["a", "b", "c", "d", "e"]
     );
     assert!(items.find().after(&"x".repeat(257)).collect()?.is_empty());
+    assert_eq!(
+        ids(items.find().after("").after("b").collect()?),
+        ["c", "d", "e"]
+    );
+    assert_eq!(
+        ids(items.find().after("b").after("").collect()?),
+        ["c", "d", "e"]
+    );
+    let mut calls = 0;
+    let changed = db.update_many(items.find().where_eq("group", "x").after(""), |row| {
+        calls += 1;
+        row["group"] = json!("z");
+        Ok(())
+    })?;
+    assert_eq!(calls, 3);
+    assert_eq!(changed.changed, 3);
+    let items = db.view().collection("items")?;
     assert!(matches!(
         items.find().after("a").after("b").collect(),
         Err(Error::UnsupportedQuery)

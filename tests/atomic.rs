@@ -402,3 +402,67 @@ fn duplicate_target_precedes_missing_update_and_long_collection_is_unknown() -> 
     ));
     Ok(())
 }
+
+#[test]
+fn impossible_ids_have_read_delete_and_update_rules() -> Result<(), Error> {
+    let db = Database::memory(catalog()?, rows().into())?;
+    let books = db.view().collection("books")?;
+    for id in ["".to_owned(), "x".repeat(257)] {
+        assert!(books.get(&id)?.is_none());
+        let before = db.view().revision();
+        let deleted = db.apply(before.clone(), vec![Edit::delete("books", &id)])?;
+        assert_eq!(deleted.changed, 0);
+        assert_eq!(deleted.revision, before);
+        assert!(matches!(
+            db.apply(
+                before.clone(),
+                vec![Edit::update("books", &id, json!({"title":"x"}))]
+            ),
+            Err(Error::Missing)
+        ));
+        let mut candidate = rows()[0].1.clone();
+        candidate["id"] = json!(id);
+        let expected = if id.is_empty() {
+            Error::Document
+        } else {
+            Error::LimitExceeded
+        };
+        assert!(matches!(
+            db.apply(before.clone(), vec![Edit::put("books", candidate)]),
+            Err(error) if error == expected
+        ));
+        assert!(matches!(
+            db.apply(
+                before,
+                vec![
+                    Edit::delete("books", &id),
+                    Edit::update("books", &id, json!({}))
+                ]
+            ),
+            Err(Error::Duplicate)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn unknown_collection_names_match_across_load_read_and_edit() -> Result<(), Error> {
+    for length in [65, 257] {
+        let name = "x".repeat(length);
+        let row = json!({"id":"a"});
+        assert!(matches!(
+            Database::memory(catalog()?, vec![(name.as_str(), row)]),
+            Err(Error::Collection)
+        ));
+        let db = Database::memory(catalog()?, rows().into())?;
+        assert!(matches!(
+            db.view().collection(&name),
+            Err(Error::Collection)
+        ));
+        assert!(matches!(
+            db.apply(db.view().revision(), vec![Edit::delete(&name, "a")]),
+            Err(Error::Collection)
+        ));
+    }
+    Ok(())
+}

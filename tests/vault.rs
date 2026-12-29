@@ -493,6 +493,8 @@ fn conflict_edits_can_be_inspected_and_selected() {
         .unwrap();
     vault.save().unwrap();
     let latest = Vault::open(&path, schema(), Options::plain()).unwrap();
+    put(&latest, "other writer");
+    latest.save().unwrap();
     let update = Edit::update("books", "1", json!({"v":"new"}));
     assert!(matches!(&update, Edit::Update { collection, id, fields }
         if collection == "books" && id == "1" && fields == &json!({"v":"new"})));
@@ -503,6 +505,7 @@ fn conflict_edits_can_be_inspected_and_selected() {
             vec![update, Edit::delete("books", "2")],
         )
         .unwrap();
+    assert_eq!(vault.save(), Err(VaultError::Conflict));
     let changes = vault.changes();
     assert!(changes.iter().any(|edit| matches!(edit, Edit::Put { collection, document } if collection == "books" && document == &json!({"id":"1","v":"new"}))));
     assert!(changes.iter().any(
@@ -512,13 +515,17 @@ fn conflict_edits_can_be_inspected_and_selected() {
         .into_iter()
         .filter(|edit| matches!(edit, Edit::Delete { .. }))
         .collect();
-    latest
+    let reopened = Vault::open(&path, schema(), Options::plain()).unwrap();
+    reopened
         .db()
-        .apply(latest.db().view().revision(), selected)
+        .apply(reopened.db().view().revision(), selected)
         .unwrap();
-    assert_eq!(get(&latest), "A");
+    assert_eq!(get(&reopened), "other writer");
+    reopened.save().unwrap();
+    let confirmed = Vault::open(&path, schema(), Options::plain()).unwrap();
+    assert_eq!(get(&confirmed), "other writer");
     assert!(
-        latest
+        confirmed
             .db()
             .view()
             .collection("books")
