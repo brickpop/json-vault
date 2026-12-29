@@ -50,6 +50,17 @@ test-jvd:
 scale:
     cargo test --locked --features {{quote(features)}} --release --test vault -- --ignored --exact scale::encrypted_vault --nocapture
 
+# Push and restore a synthetic vault with JV_GITHUB_URL and JV_GITHUB_TOKEN
+[group('project')]
+github-check:
+    cargo run --locked --features remote --example github_check
+
+# Run local and remote Rust scenarios against disposable hosts
+[group('project')]
+test-docs:
+    cargo test --locked --examples
+    cargo test --locked --features remote --examples
+
 [private]
 [linux]
 [macos]
@@ -61,11 +72,6 @@ _check-jvd:
 [macos]
 _build-jvd:
     cargo build --locked --release -p jvd
-
-# Push and restore a synthetic vault with JV_GITHUB_URL and JV_GITHUB_TOKEN
-[group('project')]
-github-check:
-    cargo run --locked --features remote --example github_check
 
 # Exercise the browser and desktop against a local jvd in sandboxed Chromium
 [group('remote')]

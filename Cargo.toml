@@ -41,12 +41,20 @@ rustix = { version = "1.1.7", features = ["process", "fs"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 libc = "0.2"
 
-[workspace]
-members = ["crates/jvd"]
-default-members = ["."]
-
 [[example]]
 name = "github_check"
+required-features = ["remote"]
+
+[[example]]
+name = "sync"
+required-features = ["remote"]
+
+[[example]]
+name = "conflict"
+required-features = ["remote"]
+
+[[example]]
+name = "fresh_vault"
 required-features = ["remote"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -69,3 +77,7 @@ sha2 = { version = "0.10", optional = true }
 # Eliminate unused C allocator references on wasm32-unknown-unknown.
 [profile.dev.package.zlib-rs]
 opt-level = 3
+
+[workspace]
+members = ["crates/jvd"]
+default-members = ["."]

@@ -1,84 +1,50 @@
-# Examples
+# JSON Vault scenarios
 
-In your app's `Cargo.toml`, add `json-vault = { path = "/absolute/path/to/json-vault" }` and `serde_json = "1"` under `[dependencies]`; replace the path with your checkout. The Rust blocks go in `src/main.rs` as separate examples. On desktop, create the private parent directory first and choose an unused vault path inside it.
+The desktop Rust examples in [`examples/`](examples/) are standalone. Run `just test-docs` to compile and exercise the local cases. Remote examples also run against disposable loopback Git hosts. Live hosts are opt-in and need a dedicated empty private repository. The browser worker and Rust module run in Chromium against a disposable `jvd` host with `just test-browser`.
 
-## Create, edit, save and reopen
+## Try the in-memory database
 
-```rust,no_run
-use json_vault::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault};
-use serde_json::json;
-use std::{error::Error, path::Path};
+Use [`memory.rs`](examples/memory.rs) when the app needs typed JSON rows, indexed lookup and paging but controls persistence itself. It declares a closed `books` model, writes two rows atomically and reads them in ID order. Run `cargo run --locked --example memory`. The database disappears when the process ends.
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let path = Path::new("/path/to/private/books.git");
-    let schema = DbSchema::new(1)
-        .add_model(Model::closed("books")
-            .primary_key("id", Type::Text)
-            .required("title", Type::Text)
-            .index("title"))
-        .build()?;
-    let vault = Vault::create(path, schema.clone(),
-        Options::password("choose-a-password".into()), ObjectFormat::Sha256)?;
-    let db = vault.db();
-    db.apply(db.view().revision(),
-        vec![Edit::put("books", json!({"id":"b1","title":"Untitled"}))])?;
-    // Check an app rule against the preview before publishing the edits.
-    let view = db.view();
-    let edits = vec![Edit::update("books", "b1", json!({"title":"Dune"}))];
-    let preview = view.with(edits.clone())?;
-    if preview.collection("books")?.find().where_eq("title", "Dune").collect()?.len() > 1 {
-        return Err("Duplicate title".into());
-    }
-    drop(preview);
-    db.apply(view.revision(), edits)?;
-    let books = db.view().collection("books")?.find().where_eq("title", "Dune").collect()?;
-    assert_eq!(books.len(), 1);
-    vault.save()?;
-    drop(vault);
+## Save a desktop vault
 
-    let reopened = Vault::open(path, schema,
-        Options::password("choose-a-password".into()))?;
-    assert!(reopened.db().view().collection("books")?.get("b1")?.is_some());
-    Ok(())
-}
-```
+Use [`desktop.rs`](examples/desktop.rs) for an offline app. It creates a private local vault, edits a row, saves, drops the handle and reopens the exact saved row. Run `cargo run --locked --example desktop`. The example uses a temporary folder; choose a stable app-owned folder for real data and do disk work away from the UI thread.
 
-Replace the sample password before storing real data. The path must not already exist.
+## Back up to GitHub
 
-## Add a schema version
+Use [`github_check.rs`](examples/github_check.rs) to push a saved local vault and download an independent copy. It requires `JV_GITHUB_URL` and `JV_GITHUB_TOKEN`; the URL must name an **empty, private SHA-1 repository** dedicated to this check, and the token needs Contents read/write permission. Run `just github-check`, then remove the token from your environment. It leaves the synthetic commit on GitHub. Keep the token in the system keychain in an app. A push sends saved history, not unsaved memory edits. [Remote limits and failure rules](reference.md#back-up-to-a-git-host) apply.
 
-After running the first example, this second program opens its vault with version 2. It renames `title` to `name`, gives `read` the value `false`, adds an optional category as `null`, and records the upgrade when saved. Keep the complete version 1 declaration in your app too. In a typed row, use `Option<T>` for an optional field. Do not use `skip_serializing_if` for it: the stored row still requires the key when its value is `null`.
+## Sync two desktop devices
 
-```rust,no_run
-use json_vault::{DbSchema, Model, Options, Type, Vault};
-use std::{error::Error, path::Path};
+Use [`sync.rs`](examples/sync.rs) for two local copies with a shared Git smart HTTPS host. It pushes from the first, downloads to the second, pushes a new row there, then fetches, merges and saves on the first. Set `JV_SYNC_URL` and `JV_SYNC_TOKEN` for a dedicated **empty SHA-1 repository** and run `cargo run --locked --features remote --example sync`. The example uses a fixed demonstration password; supply the user's own password securely in an app. `jvd` can provide the host; see its [operator guide](crates/jvd/README.md).
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let v1 = DbSchema::new(1)
-        .add_model(Model::closed("books")
-            .primary_key("id", Type::Text)
-            .required("title", Type::Text)
-            .index("title"))
-        .build()?;
-    let v2 = DbSchema::from(&v1).version(2)
-        .rename_field("books", "title", "name")
-        .change_model("books", |m| m.required("read", Type::Boolean)
-            .optional("category", Type::Text))
-        .build()?;
-    let path = Path::new("/path/to/private/books.git");
-    let vault = Vault::open(path, v2, Options::password("choose-a-password".into()))?;
-    let book = vault.db().view().collection("books")?.get("b1")?.unwrap();
-    assert_eq!(book["name"], "Dune");
-    assert_eq!(book["read"], false);
-    assert_eq!(book.get("category"), Some(&serde_json::Value::Null));
-    vault.save()?;
-    Ok(())
-}
-```
+## Resolve a conflicting edit
+
+Use [`conflict.rs`](examples/conflict.rs) for a push conflict. Set `JV_SYNC_URL` and `JV_SYNC_TOKEN` for a fresh, empty private SHA-1 repository. Both copies change `b1`; the second push returns `Conflict`. The example fetches, checks the whole-row conflict, chooses the first copy's row and saves before pushing. Run `cargo run --locked --features remote --example conflict`. A local save conflict has a different [recovery path](reference.md#how-it-fits-into-an-app). A real app must show both rows and ask the user which to keep. Never silently choose one user's edit.
+
+## Upgrade a schema
+
+Use [`schema_upgrade.rs`](examples/schema_upgrade.rs) to keep version 1, rename `title` to `name` in version 2, add a required Boolean and an optional text field, then save and reopen. Run `cargo run --locked --example schema_upgrade`. Keep every released schema version and its conversion behavior in the app. An optional field is stored as a present key with `null`, so a Serde row should use `Option<T>` without `skip_serializing_if`.
+
+## Choose plain or encrypted storage
+
+Use [`encryption.rs`](examples/encryption.rs) to compare plain and password vaults with the same schema and row. Run `cargo run --locked --example encryption`. Replace the demonstration password. Password mode seals row bodies, but collection names, IDs, sizes and history remain visible. A vault password decrypts those bodies; a host device key authorizes network access and cannot decrypt them. Use random IDs when these reveal sensitive facts. Old backups remain readable with their old password after a password change.
+
+## Start a fresh vault
+
+Use [`fresh_vault.rs`](examples/fresh_vault.rs) when old history must be removed after a password change. **Test it first:** `cargo test --locked --features remote --example fresh_vault` uses two disposable repositories and independently downloads and compares the new rows.
+
+**For a live vault**, stop writes on every device. Reconcile changes you want to keep from the host and other copies into the source vault before copying; a download of the new vault cannot reveal edits left behind in the old host. The command below requires the exact encrypted version 1 `books` schema in [`examples/common/mod.rs`](examples/common/mod.rs), and its `collect()` requires all books to fit the default 64 MiB result limit. For another schema, adapt the example first: read every collection from one pinned view and apply related rows together so references validate. Repeat only the copy step for each collection, then save and push once.
+
+Set `JV_OLD_PATH`, unused `JV_NEW_PATH`, `JV_CURRENT_PASSWORD`, `JV_FRESH_PASSWORD`, `JV_NEW_URL` and `JV_NEW_TOKEN`, then run `cargo run --locked --features remote --example fresh_vault`. The new URL must name an empty private SHA-1 repository. The command opens the old vault, creates a new password vault, copies its current `books` rows, pushes and stops. Independently download and compare all rows before deleting the old local vault and host repository. Remove old backups separately; this recipe does not erase them. These environment variables are for the CLI example; an app should obtain credentials through its secure UI and storage.
+
+## When a save's result is unknown
+
+Use [`save_unknown.rs`](examples/save_unknown.rs) as a tested single-writer recovery flow. Run `cargo test --locked --example save_unknown`. Its four core cases cover an edit made while a save is in flight, an edit back to the original value, an added then deleted row, and a save that did not land. The tests arrange the post-error states; the last case also forces a real `Io` refusal. Two extra tests keep the original handle after a failed reopen and retry the original when its head advanced. Follow the [complete recovery steps](reference.md#recover-a-save-with-an-unknown-result) before using the flow in an app.
 
 ## Browser app
 
-**Run the test.** Follow the [Chromium setup](README.md#test-in-chromium) and run `just test-browser`. It starts a temporary `jvd`, creates an encrypted vault, tests recovery after interrupted requests and reopens the saved book. The temporary vault disappears when the test ends.
+**Run the test.** Follow the [Chromium setup](reference.md#test-in-chromium) and run `just test-browser`. It starts a temporary `jvd`, creates an encrypted vault, tests recovery after interrupted requests and reopens the saved book. The temporary vault disappears when the test ends.
 
 **Use your own page.** Use a dedicated demo repository. **Every successful open in the page below inserts or replaces book `b1` with “Dune” and saves it.** The vault must use the exact [version 1 books schema](examples/browser/online.rs), with a text ID and an indexed title.
 
@@ -108,4 +74,4 @@ openBooks();
 
 - **open offline** means there is no handle. Check connectivity, the URL and the allowed origin, then call `openBooks()` with the credentials available.
 - **save offline** means the automatic retry also failed. Keep the same worker alive and call `saveBooks()` when connected. Only `saved` confirms the edit. Reloading loses unsaved work.
-- **conflict** means another writer advanced the vault. Extend the worker with Rust [fetch and merge](README.md#use-a-vault-in-a-browser) to review both versions before saving.
+- **conflict** means another writer advanced the vault. Extend the worker with Rust [fetch and merge](reference.md#use-a-vault-in-a-browser) to review both versions before saving.
