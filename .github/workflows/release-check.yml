@@ -22,8 +22,12 @@ jobs:
       - name: Audit locked dependencies
         if: runner.os == 'Linux'
         run: |
-          cargo install cargo-audit --version '=0.23.0' --locked
-          cargo audit
+          tool=$(mktemp -d "$RUNNER_TEMP/audit.XXXXXXXX")
+          release=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          curl -fsSL "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$release.tgz" -o "$tool/audit.tgz"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $tool/audit.tgz" | sha256sum --check
+          tar -xzf "$tool/audit.tgz" -C "$tool" --strip-components=1 "$release/cargo-audit"
+          PATH="$tool:$PATH" cargo audit
       - run: rustup target add wasm32-unknown-unknown
       - run: just check
       - run: just test
