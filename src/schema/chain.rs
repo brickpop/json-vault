@@ -25,10 +25,11 @@ pub struct Version {
 pub struct ModelChanges {
     fields: BTreeMap<String, Field>,
     indexes: BTreeMap<String, bool>,
+    optional: BTreeMap<String, bool>,
     duplicate: bool,
 }
 enum Field {
-    Add(Type, Option<String>),
+    Add(Type, Option<String>, bool),
     Replace(Type, Option<String>),
     Drop,
 }
@@ -52,11 +53,19 @@ impl ModelChanges {
     }
     /// Add a required field with a new name.
     pub fn required(self, key: &str, t: Type) -> Self {
-        self.field(key, Field::Add(t, None))
+        self.field(key, Field::Add(t, None, false))
+    }
+    /// Add a field whose value may be `null`.
+    pub fn optional(self, key: &str, t: Type) -> Self {
+        self.field(key, Field::Add(t, None, true))
     }
     /// Add a new field that refers to a collection.
     pub fn required_reference(self, key: &str, target: &str) -> Self {
-        self.field(key, Field::Add(Type::Text, Some(target.into())))
+        self.field(key, Field::Add(Type::Text, Some(target.into()), false))
+    }
+    /// Add a reference whose value may be `null`.
+    pub fn optional_reference(self, key: &str, target: &str) -> Self {
+        self.field(key, Field::Add(Type::Text, Some(target.into()), true))
     }
     /// Replace an existing non-key field type and remove any reference.
     pub fn change_type(self, key: &str, t: Type) -> Self {
@@ -70,6 +79,18 @@ impl ModelChanges {
     pub fn drop_field(self, key: &str) -> Self {
         self.field(key, Field::Drop)
     }
+    fn set_optional(mut self, key: &str, optional: bool) -> Self {
+        self.duplicate |= self.optional.insert(key.into(), optional).is_some();
+        self
+    }
+    /// Make an existing non-key field accept `null`.
+    pub fn make_optional(self, key: &str) -> Self {
+        self.set_optional(key, true)
+    }
+    /// Require an existing optional field to hold a value after `change_rows`.
+    pub fn make_required(self, key: &str) -> Self {
+        self.set_optional(key, false)
+    }
     fn apply(self, m: &mut Definition) -> Result<(), Error> {
         if self.duplicate {
             return Err(Schema);
@@ -77,6 +98,16 @@ impl ModelChanges {
         let Kind::Object(fields) = &mut m.root.kind else {
             unreachable!()
         };
+        for (key, optional) in self.optional {
+            if key == m.id || matches!(self.fields.get(&key), Some(Field::Add(..) | Field::Drop)) {
+                return Err(Schema);
+            }
+            let field = fields.get_mut(&key).ok_or(Schema)?;
+            if field.optional == optional {
+                return Err(Schema);
+            }
+            field.optional = optional;
+        }
         for (key, add) in self.indexes {
             if m.indexes.contains(&key) == add
                 || (add && matches!(self.fields.get(&key), Some(Field::Drop)))
@@ -93,18 +124,26 @@ impl ModelChanges {
             if key == m.id || fields.contains_key(&key) == matches!(op, Field::Add(..)) {
                 return Err(Schema);
             }
+            let was_optional = fields.get(&key).is_some_and(|field| field.optional);
             m.references.remove(&key);
             match op {
                 Field::Drop => {
                     fields.remove(&key);
                     m.indexes.remove(&key);
                 }
-                Field::Add(t, target) | Field::Replace(t, target) => {
+                change => {
+                    let (t, target, optional) = match change {
+                        Field::Add(t, target, optional) => (t, target, optional),
+                        Field::Replace(t, target) => (t, target, was_optional),
+                        Field::Drop => unreachable!(),
+                    };
                     if let Some(target) = target {
                         check_collection(&target)?;
                         m.references.insert(key.clone(), target);
                     }
-                    fields.insert(name(&key)?, t.0?);
+                    let mut shape = t.0?;
+                    shape.optional = optional;
+                    fields.insert(name(&key)?, shape);
                 }
             }
         }
@@ -113,7 +152,8 @@ impl ModelChanges {
         }
         let mut root = Shape::new(Kind::Object(BTreeMap::new()));
         for (k, f) in std::mem::take(fields) {
-            root.insert(&k, Type(Ok(f)))?
+            let optional = f.optional;
+            root.insert(&k, Type(Ok(f)), optional)?
         }
         m.root = root;
         Ok(())
@@ -149,9 +189,12 @@ impl Version {
     /// Convert known values and reject the rest. Preserve the ID and change only
     /// the row. Open can still fail after this function returns. Keep every
     /// released schema version and callback behavior in the application.
-    /// A callback is required when a new required field has no empty value
-    /// (a date or an object containing a required date), when a reference is
-    /// added or changes target, or when an existing field changes type.
+    /// A callback is required when an optional field becomes required, when
+    /// an existing field changes type, or when a reference target changes.
+    /// Adding a required reference also requires a callback; an optional
+    /// reference starts at `null` without one. A new required date prevents
+    /// a default only along required object fields. Optional objects start at
+    /// `null`, and lists start empty.
     pub fn change_rows(
         mut self,
         c: &str,
@@ -309,11 +352,14 @@ impl Version {
                 {
                     return Err(Schema);
                 }
-                let changed = old.references.get(k) != new.references.get(k)
-                    || match before.get(k) {
-                        Some(previous) => previous != t,
-                        None => t.empty().is_none(),
-                    };
+                let changed = match before.get(k) {
+                    Some(previous) => {
+                        old.references.get(k) != new.references.get(k)
+                            || previous.kind != t.kind
+                            || (previous.optional && !t.optional)
+                    }
+                    None => t.empty().is_none() || (new.references.contains_key(k) && !t.optional),
+                };
                 if changed && !migration.rows.contains_key(&c) {
                     return Err(Schema);
                 }
@@ -340,6 +386,9 @@ impl Definition {
 }
 impl Shape {
     pub(crate) fn empty(&self) -> Option<Document> {
+        if self.optional {
+            return Some(Document::Null);
+        }
         Some(match &self.kind {
             Kind::Date => return None,
             Kind::Text => "".into(),

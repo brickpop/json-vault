@@ -281,8 +281,8 @@ impl State {
             let source = &old.tables[collection];
             let prior = source.rows.get(id.as_str());
             for (field, target) in &source.model.references {
-                let from = prior.map(|r| r.text(field));
-                let to = new.as_ref().map(|r| r.text(field));
+                let from = prior.and_then(|r| r.text(field));
+                let to = new.as_ref().and_then(|r| r.text(field));
                 if from == to {
                     continue;
                 }

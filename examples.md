@@ -47,7 +47,7 @@ Replace the sample password before storing real data. The path must not already 
 
 ## Add a schema version
 
-After running the first example, this second program opens its vault with version 2. It renames `title` to `name`, gives `read` the value `false`, and records the upgrade when saved. Keep the complete version 1 declaration in your app too.
+After running the first example, this second program opens its vault with version 2. It renames `title` to `name`, gives `read` the value `false`, adds an optional category as `null`, and records the upgrade when saved. Keep the complete version 1 declaration in your app too. In a typed row, use `Option<T>` for an optional field. Do not use `skip_serializing_if` for it: the stored row still requires the key when its value is `null`.
 
 ```rust,no_run
 use json_vault::{DbSchema, Model, Options, Type, Vault};
@@ -62,13 +62,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build()?;
     let v2 = DbSchema::from(&v1).version(2)
         .rename_field("books", "title", "name")
-        .change_model("books", |m| m.required("read", Type::Boolean))
+        .change_model("books", |m| m.required("read", Type::Boolean)
+            .optional("category", Type::Text))
         .build()?;
     let path = Path::new("/path/to/private/books.git");
     let vault = Vault::open(path, v2, Options::password("choose-a-password".into()))?;
     let book = vault.db().view().collection("books")?.get("b1")?.unwrap();
     assert_eq!(book["name"], "Dune");
     assert_eq!(book["read"], false);
+    assert_eq!(book.get("category"), Some(&serde_json::Value::Null));
     vault.save()?;
     Ok(())
 }

@@ -44,6 +44,7 @@ pub struct Type(Result<Shape, Error>);
 #[derive(Clone, PartialEq)]
 pub(crate) struct Shape {
     pub kind: Kind,
+    pub optional: bool,
     nodes: usize,
     depth: usize,
 }
@@ -62,6 +63,7 @@ impl Shape {
     const fn new(kind: Kind) -> Self {
         Self {
             kind,
+            optional: false,
             nodes: 1,
             depth: 1,
         }
@@ -74,8 +76,9 @@ impl Shape {
         }
         Ok(())
     }
-    fn insert(&mut self, key: &str, field: Type) -> Result<(), Error> {
-        let field = field.0?;
+    fn insert(&mut self, key: &str, field: Type, optional: bool) -> Result<(), Error> {
+        let mut field = field.0?;
+        field.optional = optional;
         self.include(&field)?;
         let Kind::Object(fields) = &mut self.kind else {
             return Err(Schema);
@@ -114,19 +117,28 @@ impl Type {
             Ok(Shape {
                 depth: item.depth + 1,
                 nodes: item.nodes + 1,
+                optional: false,
                 kind: Kind::Array(Box::new(item)),
             })
         }))
     }
     pub fn required(self, key: &str, field: Self) -> Self {
         Self(self.0.and_then(|mut s| {
-            s.insert(key, field)?;
+            s.insert(key, field, false)?;
+            Ok(s)
+        }))
+    }
+    /// Declare a field that stores a value of this type or `null`.
+    pub fn optional(self, key: &str, field: Self) -> Self {
+        Self(self.0.and_then(|mut s| {
+            s.insert(key, field, true)?;
             Ok(s)
         }))
     }
 }
 
-/// A closed collection of required fields. Every row must contain exactly the declared keys.
+/// A closed collection of required and optional fields. Every row contains exactly the declared
+/// keys. Optional fields may hold `null`; missing fields are refused.
 /// Keys are at most 256 UTF-8 bytes; the primary key must be text.
 /// Indexes apply only to top-level text, date, decimal or reference fields.
 pub struct Model(Result<Definition, Error>);
@@ -165,15 +177,28 @@ impl Model {
                 return Err(Schema);
             }
             d.id = name(key)?;
-            d.root.insert(key, field)
+            d.root.insert(key, field, false)
         })
     }
     pub fn required(self, key: &str, field: Type) -> Self {
-        self.change(|d| d.root.insert(key, field))
+        self.change(|d| d.root.insert(key, field, false))
+    }
+    /// Declare a field that stores a value of its type or `null`.
+    pub fn optional(self, key: &str, field: Type) -> Self {
+        self.change(|d| d.root.insert(key, field, true))
     }
     pub fn required_reference(self, key: &str, target: &str) -> Self {
         self.change(|d| {
-            d.root.insert(key, Type::Text)?;
+            d.root.insert(key, Type::Text, false)?;
+            check_collection(target)?;
+            d.references.insert(name(key)?, target.to_owned());
+            Ok(())
+        })
+    }
+    /// Declare a reference that may be `null`.
+    pub fn optional_reference(self, key: &str, target: &str) -> Self {
+        self.change(|d| {
+            d.root.insert(key, Type::Text, true)?;
             check_collection(target)?;
             d.references.insert(name(key)?, target.to_owned());
             Ok(())

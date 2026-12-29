@@ -81,7 +81,9 @@ fn upgrade(old: State, mut step: Migration, schema: DbSchema) -> Result<State> {
         let defaults: Vec<_> = model
             .fields()
             .iter()
-            .filter(|(k, _)| !prior.contains(*k) && !model.references.contains_key(*k))
+            .filter(|(k, t)| {
+                !prior.contains(*k) && (t.optional || !model.references.contains_key(*k))
+            })
             .filter_map(|(k, t)| Some((k.clone(), t.empty()?)))
             .collect();
         prior.retain(|k| !model.fields().contains_key(k));

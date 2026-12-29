@@ -16,7 +16,7 @@ pub(crate) fn hex(digest: impl AsRef<[u8]>) -> String {
     text
 }
 fn shape(s: &Shape) -> Value {
-    match &s.kind {
+    let value = match &s.kind {
         Kind::Text => json!("text"),
         Kind::Integer => json!("integer"),
         Kind::Boolean => json!("boolean"),
@@ -26,6 +26,11 @@ fn shape(s: &Shape) -> Value {
         Kind::Object(fields) => {
             Value::Object(fields.iter().map(|(k, v)| (k.clone(), shape(v))).collect())
         }
+    };
+    if s.optional {
+        json!(["optional", value])
+    } else {
+        value
     }
 }
 pub(crate) fn fingerprint(schema: &crate::DbSchema) -> String {

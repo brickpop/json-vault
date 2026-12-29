@@ -30,6 +30,22 @@ fn notes() -> DbSchema {
         .build()
         .unwrap()
 }
+#[test]
+fn independent_optional_vectors() {
+    let optional = DbSchema::new(1)
+        .add_model(model("notes").optional("text", Type::Text))
+        .build()
+        .unwrap();
+    let db = load(fixture("optional-plain"), optional, false, None).unwrap();
+    assert_eq!(
+        db.view().collection("notes").unwrap().get("n1").unwrap(),
+        Some(json!({"id":"n1","text":null}))
+    );
+    assert_eq!(
+        load(fixture("required-null"), notes(), false, None).err(),
+        Some(Schema(Error::Document))
+    );
+}
 fn text() -> DbSchema {
     DbSchema::new(1)
         .add_model(model("a"))

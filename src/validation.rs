@@ -29,6 +29,9 @@ fn allocation(bytes: usize) -> usize {
 pub(super) fn index_value_cost(value: &str) -> usize {
     INDEX_BUCKET_MEMORY + allocation(16 + value.len())
 }
+pub(super) fn index_key_cost(value: Option<&str>) -> usize {
+    value.map_or(INDEX_BUCKET_MEMORY + allocation(16), index_value_cost)
+}
 fn date(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 10
@@ -163,7 +166,9 @@ impl Budget {
         charge(&mut self.encoded, bytes.0, DATABASE_BYTES)?;
         check_id(id)?;
         for field in model.references.keys() {
-            check_id(row[field].as_str().ok_or(Invalid)?)?;
+            if !row[field].is_null() {
+                check_id(row[field].as_str().ok_or(Invalid)?)?;
+            }
         }
         self.check_memory(MEMORY_CEILING)?;
         Ok(id)
@@ -171,6 +176,9 @@ impl Budget {
     // A checked schema bounds recursion, even for an over-deep input.
     fn visit(&mut self, shape: &Shape, value: &Document, count: &mut usize) -> Result<(), Error> {
         charge(count, 1, 65536)?;
+        if shape.optional && value.is_null() {
+            return Ok(());
+        }
         match value {
             Document::String(text) => self.add_memory(allocation(text.len()))?,
             Document::Array(items) if !items.is_empty() => {
@@ -313,6 +321,140 @@ mod tests {
             smaller.apply(smaller.view().revision(), vec![Edit::put("m", row)]),
             Err(LimitExceeded)
         ));
+    }
+
+    #[test]
+    fn null_and_empty_index_groups_have_exact_costs() {
+        use crate::{Database, Edit, Limits};
+        let schema = DbSchema::new(1)
+            .add_model(
+                Model::closed("items")
+                    .primary_key("id", Type::Text)
+                    .optional("group", Type::Text)
+                    .index("group"),
+            )
+            .build()
+            .unwrap();
+        let rows = [
+            json!({"id":"n1","group":null}),
+            json!({"id":"n2","group":null}),
+            json!({"id":"e1","group":""}),
+        ];
+        let measured = rows
+            .iter()
+            .map(|row| {
+                let mut cost = Budget::default();
+                cost.measure(&schema.models["items"], row).unwrap();
+                cost.estimated_memory
+            })
+            .collect::<Vec<_>>();
+        let exact = measured.iter().sum::<usize>()
+            + 3 * INDEX_ENTRY_MEMORY
+            + index_key_cost(None)
+            + index_key_cost(Some(""));
+        assert_eq!(index_key_cost(None), INDEX_BUCKET_MEMORY + allocation(16));
+        let limits = Limits::default().max_memory_bytes(exact);
+        let input = || rows.iter().cloned().map(|row| ("items", row)).collect();
+        assert!(matches!(
+            Database::memory_with_limits(
+                schema.clone(),
+                input(),
+                limits.max_memory_bytes(exact - 1)
+            ),
+            Err(LimitExceeded)
+        ));
+        let empty = Database::memory_with_limits(schema.clone(), vec![], limits).unwrap();
+        empty
+            .apply(
+                empty.view().revision(),
+                rows.iter()
+                    .cloned()
+                    .map(|row| Edit::put("items", row))
+                    .collect(),
+            )
+            .unwrap();
+        assert_eq!(empty.0.snapshot().budget.estimated_memory, exact);
+        let tight = Database::memory_with_limits(
+            schema.clone(),
+            vec![],
+            limits.max_memory_bytes(exact - 1),
+        )
+        .unwrap();
+        let prior = tight.view().revision();
+        assert!(matches!(
+            tight.apply(
+                prior.clone(),
+                rows.iter()
+                    .cloned()
+                    .map(|row| Edit::put("items", row))
+                    .collect()
+            ),
+            Err(LimitExceeded)
+        ));
+        assert_eq!(tight.view().revision(), prior);
+        let db = Database::memory_with_limits(schema, input(), limits).unwrap();
+        assert_eq!(db.0.snapshot().budget.estimated_memory, exact);
+        db.apply(db.view().revision(), vec![Edit::delete("items", "n2")])
+            .unwrap();
+        let after_one = exact - measured[1] - INDEX_ENTRY_MEMORY;
+        assert_eq!(db.0.snapshot().budget.estimated_memory, after_one);
+        db.apply(db.view().revision(), vec![Edit::delete("items", "n1")])
+            .unwrap();
+        let after_last = after_one - measured[0] - INDEX_ENTRY_MEMORY - index_key_cost(None);
+        assert_eq!(db.0.snapshot().budget.estimated_memory, after_last);
+        assert_eq!(
+            db.view()
+                .collection("items")
+                .unwrap()
+                .find()
+                .where_null("group")
+                .collect()
+                .unwrap()
+                .len(),
+            0
+        );
+        db.apply(
+            db.view().revision(),
+            vec![Edit::update("items", "e1", json!({"group":null}))],
+        )
+        .unwrap();
+        assert_eq!(db.0.snapshot().budget.estimated_memory, after_last);
+        assert_eq!(
+            db.view()
+                .collection("items")
+                .unwrap()
+                .find()
+                .where_null("group")
+                .collect()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn null_reference_keeps_its_declared_cost() {
+        let schema = DbSchema::new(1)
+            .add_model(
+                Model::closed("items")
+                    .primary_key("id", Type::Text)
+                    .optional_reference("parent", "items"),
+            )
+            .build()
+            .unwrap();
+        let row = json!({"id":"a","parent":null});
+        let mut cost = Budget::default();
+        cost.measure(&schema.models["items"], &row).unwrap();
+        assert_eq!(
+            cost.estimated_memory,
+            ROW_MEMORY
+                + allocation(17)
+                + REFERENCE_MEMORY
+                + SMALL_OBJECT_MEMORY
+                + allocation(2)
+                + allocation(6)
+                + allocation(1)
+        );
     }
 
     #[test]

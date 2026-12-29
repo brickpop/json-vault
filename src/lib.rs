@@ -214,9 +214,10 @@ impl State {
                 let dest = self.tables.get_mut(target).unwrap();
                 let incoming = Arc::make_mut(&mut dest.incoming);
                 for row in rows.values() {
-                    let id = row.text(field);
-                    let (key, _) = dest.rows.get_key_value(id).ok_or(Error::Reference)?;
-                    *incoming.entry(key.clone()).or_default() += 1;
+                    if let Some(id) = row.text(field) {
+                        let (key, _) = dest.rows.get_key_value(id).ok_or(Error::Reference)?;
+                        *incoming.entry(key.clone()).or_default() += 1;
+                    }
                 }
             }
         }
@@ -246,8 +247,8 @@ impl Database {
     }
 }
 impl Row {
-    fn text(&self, key: &str) -> &str {
-        self.document[key].as_str().expect("validated text field")
+    fn text(&self, key: &str) -> Option<&str> {
+        self.document[key].as_str()
     }
 }
 impl View {

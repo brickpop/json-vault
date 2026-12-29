@@ -1,7 +1,7 @@
 use crate::{Collection, Document, Error, Snapshot, Table};
 use crate::{
     Database, Edit, Outcome, Row,
-    validation::{Budget, INDEX_ENTRY_MEMORY, index_value_cost},
+    validation::{Budget, INDEX_ENTRY_MEMORY, index_key_cost},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-type Buckets = BTreeMap<Arc<str>, IdSet>;
+type Buckets = BTreeMap<Option<Arc<str>>, IdSet>;
 pub(super) type Indexes = BTreeMap<String, Arc<Buckets>>;
 type IdSet = Arc<BTreeSet<Arc<str>>>;
 
@@ -50,9 +50,9 @@ impl Table {
             let mut buckets = Buckets::new();
             for (id, row) in self.rows.iter() {
                 let value = row.text(field);
-                let bucket = match buckets.entry(Arc::from(value)) {
+                let bucket = match buckets.entry(value.map(Arc::from)) {
                     std::collections::btree_map::Entry::Vacant(slot) => {
-                        budget.add_memory(index_value_cost(value))?;
+                        budget.add_memory(index_key_cost(value))?;
                         budget.check_memory(max_memory)?;
                         slot.insert(IdSet::default())
                     }
@@ -82,18 +82,19 @@ impl Table {
             }
             let buckets = Arc::make_mut(index);
             if let Some(key) = before {
-                let bucket = buckets.get_mut(key).unwrap();
+                let owned = key.map(Arc::from);
+                let bucket = buckets.get_mut(&owned).unwrap();
                 Arc::make_mut(bucket).remove(id);
                 budget.remove_memory(INDEX_ENTRY_MEMORY);
                 if bucket.is_empty() {
-                    buckets.remove(key);
-                    budget.remove_memory(index_value_cost(key));
+                    buckets.remove(&owned);
+                    budget.remove_memory(index_key_cost(key));
                 }
             }
             if let Some(key) = after {
-                let bucket = buckets.entry(Arc::from(key)).or_default();
+                let bucket = buckets.entry(key.map(Arc::from)).or_default();
                 if bucket.is_empty() {
-                    budget.add_memory(index_value_cost(key))?;
+                    budget.add_memory(index_key_cost(key))?;
                 }
                 Arc::make_mut(bucket).insert(id.clone());
                 budget.add_memory(INDEX_ENTRY_MEMORY)?;
@@ -116,7 +117,7 @@ impl Table {
 pub struct Query {
     snapshot: Snapshot,
     collection: String,
-    predicate: Result<Option<(String, String)>, Error>,
+    predicate: Result<Option<(String, Option<String>)>, Error>,
     after: Result<Option<String>, Error>,
 }
 
@@ -173,7 +174,16 @@ impl Query {
     /// ```
     pub fn where_eq(mut self, field: &str, value: &str) -> Self {
         self.predicate = match self.predicate {
-            Ok(None) => Ok(Some((field.to_owned(), value.to_owned()))),
+            Ok(None) => Ok(Some((field.to_owned(), Some(value.to_owned())))),
+            _ => Err(Error::UnsupportedQuery),
+        };
+        self
+    }
+
+    /// Select `null` values from one indexed field.
+    pub fn where_null(mut self, field: &str) -> Self {
+        self.predicate = match self.predicate {
+            Ok(None) => Ok(Some((field.to_owned(), None))),
             _ => Err(Error::UnsupportedQuery),
         };
         self
@@ -256,7 +266,7 @@ impl Query {
         static EMPTY: LazyLock<IdSet> = LazyLock::new(|| Arc::new(BTreeSet::new()));
         Ok(Some(
             table.indexes[field]
-                .get(value.as_str())
+                .get(&value.as_ref().map(|value| Arc::from(value.as_str())))
                 .unwrap_or_else(|| LazyLock::force(&EMPTY)),
         ))
     }
@@ -273,7 +283,7 @@ impl Query {
 
 impl Database {
     /// Transform the rows selected by a view query as one atomic edit.
-    /// Requires one indexed equality filter and rejects a nonempty `after` bound. A foreign or
+    /// Requires one indexed equality or null filter and rejects a nonempty `after` bound. A foreign or
     /// stale query returns `Stale` before calling the callback. `Busy` takes
     /// precedence over `Stale`; neither failure calls the callback. A callback
     /// may have run before a later row fails, but no edits are published.

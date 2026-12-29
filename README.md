@@ -8,7 +8,7 @@ A local vault stays in a Git repository you control: plain vaults use readable J
 
 ## What you can do
 
-- Define collections that reject undeclared fields, with typed values, indexes and references between rows.
+- Define collections that reject undeclared fields, with required or optional typed values, indexes and references between rows. Optional fields store `null`; every row still contains every declared field.
 - Read by ID or exact match on an indexed field, page through a stable view, and use Serde types.
 - Apply atomic edits and keep schema versions so a newer app can open an older local vault.
 
