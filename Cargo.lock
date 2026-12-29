@@ -1148,6 +1148,7 @@ dependencies = [
  "chrono",
  "getrandom",
  "gix",
+ "libc",
  "rust_decimal",
  "rustix",
  "serde",

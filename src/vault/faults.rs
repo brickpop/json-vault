@@ -11,12 +11,10 @@ thread_local! {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) static EUID: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
-    static SYNCS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
     static FAIL_SYNC:std::cell::RefCell<Option<PathBuf>>=const{std::cell::RefCell::new(None)};
     static POINT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 pub(crate) fn before_sync(path: &Path) -> Result<(), VaultError> {
-    SYNCS.set(SYNCS.get() + 1);
     if FAIL_SYNC.with_borrow(|p| p.as_deref() == Some(path)) {
         FAIL_SYNC.take();
         return Err(Io(io::ErrorKind::StorageFull));
@@ -442,63 +440,6 @@ fn root_chmod_failure_stops_open_and_create() {
         Some(Io(io::ErrorKind::PermissionDenied))
     );
     assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o755);
-}
-
-#[test]
-#[ignore = "10,000 rows and up to 2,560 part files"]
-fn encrypted_save_cost() {
-    use crate::{Model, Type};
-    use std::time::Instant;
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("v");
-    let opts = || Options::password("test".into());
-    let mut builder = DbSchema::new(1);
-    let mut edits = vec![];
-    let put = |collection: &str, i, value| {
-        Edit::put(
-            collection,
-            serde_json::json!({"id":format!("{i:032}"),"v":value}),
-        )
-    };
-    for c in 0..10 {
-        let name = format!("c{c}");
-        builder = builder.add_model(
-            Model::closed(&name)
-                .primary_key("id", Type::Text)
-                .required("v", Type::Text),
-        );
-        for i in 0..1000 {
-            edits.push(put(&name, i, "a".repeat(352)));
-        }
-    }
-    let schema = builder.build().unwrap();
-    let run = |label: &str, v: &Vault, edits| {
-        v.db().apply(v.db().view().revision(), edits).unwrap();
-        git::READS.take();
-        SYNCS.set(0);
-        let start = Instant::now();
-        v.save().unwrap();
-        let elapsed = start.elapsed();
-        let reads = git::READS.take().len();
-        let flushes = SYNCS.get();
-        println!("{label} {elapsed:?}, {reads} object reads, {flushes} file flushes");
-        (reads, flushes)
-    };
-    let v = Vault::create(&path, schema.clone(), opts(), ObjectFormat::Sha256).unwrap();
-    let (_, full) = run("full", &v, edits);
-    drop(v);
-    let v = Vault::open(&path, schema.clone(), opts()).unwrap();
-    let (reads, cold) = run(
-        "first edit after reopen",
-        &v,
-        vec![put("c0", 0, "b".repeat(352))],
-    );
-    let (_, warm) = run("second edit", &v, vec![put("c0", 0, "c".repeat(352))]);
-    assert!(full > 2000);
-    assert!(cold < 20 && reads < 32);
-    assert_eq!(warm, cold);
-    drop(v);
-    Vault::open(&path, schema, opts()).unwrap();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

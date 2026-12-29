@@ -21,3 +21,10 @@ test:
 build:
     cargo build --locked --release
     cargo build --locked --release --target wasm32-unknown-unknown
+
+# Measure an encrypted 100,000-row vault on Linux or macOS
+[group('project')]
+[linux]
+[macos]
+scale:
+    cargo test --locked --release --test vault -- --ignored --exact scale::encrypted_vault --nocapture

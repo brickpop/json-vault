@@ -528,3 +528,7 @@ fn conflict_edits_can_be_inspected_and_selected() {
             .is_none()
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "vault/scale.rs"]
+mod scale;
