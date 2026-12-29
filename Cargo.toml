@@ -5,6 +5,9 @@ edition = "2024"
 license = "MPL-2.0"
 publish = false
 
+[features]
+remote = ["gix/blocking-http-transport-reqwest-rust-tls", "dep:gix-pack", "dep:reqwest"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -15,6 +18,8 @@ rust_decimal = { version = "1.43", default-features = false, features = ["serde-
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256"] }
+gix-pack = { version = "0.78", default-features = false, features = ["generate", "sha256"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }
 tempfile = "3.27"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.22.1"
@@ -32,3 +37,7 @@ rustix = { version = "1.1.7", features = ["process", "fs"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 libc = "0.2"
+
+[[example]]
+name = "github_check"
+required-features = ["remote"]

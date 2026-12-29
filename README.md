@@ -22,16 +22,41 @@ Your app (Rust)
   Vault ─────── create, open, changes, save, discard
     ├─ Database ── schema versions, rows, indexes, queries, edits (also in WASM)
     ├─ Codec ───── rows ↔ manifest and JSON Lines files, plain or encrypted
-    └─ Git ─────── read and write commits in a local bare Git repository
+    └─ Git ─────── local bare repository and optional remote push and download
 ```
 
 The codec turns rows into files and back; Git storage handles the disk. `Vault` connects the database to local storage on macOS, Linux and Windows. The WASM build provides the in-memory database only.
 
 ## How it fits into an app
 
-A desktop app embeds the library and chooses a local path. Back up with `(umask 077; git clone --bare --no-hardlinks books.git backup.git)` so a plain copy stays private, or push the vault to a Git host yourself. The host repository must use the vault's object format, SHA-256 or SHA-1. Choose SHA-256 when integrity matters; plain vaults rely on Git object hashes and manifest digests, not authentication. On GitHub, choose the format when creating the repository; [SHA-256 is in public preview](https://blog.github.com/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/), and the format cannot change later.
+A desktop app embeds the library and chooses a local path. Back up with `(umask 077; git clone --bare --no-hardlinks books.git backup.git)` so a plain copy stays private, or use the optional [remote feature](#back-up-to-a-git-host). The host repository must use the vault's object format, SHA-256 or SHA-1. Choose SHA-256 when integrity matters; plain vaults rely on Git object hashes and manifest digests, not authentication. On GitHub, choose the format when creating the repository; [SHA-256 is in public preview](https://blog.github.com/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/), and the format cannot change later.
 
 If another process saved first, `save` returns `Conflict`. Keep the original vault open and read its `changes()`, which reports net whole-row puts and deletions even after partial updates. Open the latest vault separately, compare each changed whole row with the latest row, and resolve differences before applying only the edits you choose. Replaying all puts can overwrite the other writer's fields. A clean `save` still checks for a competing head; saving a pending schema upgrade can make a commit with no net row edits. Close all apps using the vault before `git gc`, fetch, pull or another Git write. A pull that creates a merge commit is not safe.
+
+## Back up to a Git host
+
+Enable the optional `remote` feature on desktop. Use an empty, private Git repository with the same object format as the vault. The host must support Git smart HTTPS and HTTP Basic authentication with a token as the password and `x-access-token` as the username. Use the final HTTPS URL. Redirects are never followed. HTTP is allowed only for literal `127.0.0.1` and `[::1]` during development. Only those two loopback addresses bypass proxy settings. A proxy that intercepts TLS using a certificate your system trusts can see the token.
+
+```rust
+use json_vault::{Remote, Vault};
+
+let remote = Remote::new("https://github.com/OWNER/REPOSITORY.git", &token)?;
+let confirmed = vault.push(&remote)?;
+let waiting_to_sync = confirmed != vault.head();
+// On another device, use a new path and the same schema and access options.
+let restored = Vault::download(&remote, &path, schema, options)?;
+```
+
+- Run both calls on a worker thread. Connections and idle download reads time out after 30 seconds. A push can block for up to an hour waiting for the upload and reply. It sends this handle's saved history, excluding unsaved edits. Compare the returned commit with `head()` to detect a newer local save. If the reply is lost, retry the same push. An identical remote head succeeds without another upload. A diverging or newer remote head returns `Conflict`. Keep both copies.
+- Download checks the single-parent history, indexes the pack in place and verifies the latest vault before installing it. A host can still serve an old copy. Use an unused path under an existing private folder. After an I/O error, check whether the vault was installed.
+- Allow space for the pack and its index. One download permits 4 GiB received, 64 GiB of reconstructed objects in total and two million objects. The advertised ref list and other non-pack replies are limited to 1 MiB each. Indexing a hostile pack can use about 670 MiB of memory. Killing the process can leave a `.vault-*` staging directory containing up to 4 GiB of pack data plus the index. For larger trusted backups, use `(umask 077; git clone --bare --no-hardlinks --branch main URL DEST)` and then `Vault::open`.
+- Keep tokens in the system keychain. The vault never stores the token or URL. It wipes its own key buffers when dropped. The caller, transport and TLS library may hold other copies. Plain vaults rely on TLS in transit and are readable by the host. Encrypted vaults still expose metadata and history.
+
+### Check the remote feature
+
+Install a C compiler for rustls's AWS-LC provider. Use the standard build tools on Linux, Xcode Command Line Tools on macOS, or MSVC with the Windows SDK on Windows. Windows ARM64 also needs `clang-cl`. The Linux TLS test also uses Python 3 and the OpenSSL command. Run `just features=remote check test build`. The tests use local servers.
+
+For an optional live check, set `JV_GITHUB_URL` to an empty private SHA-1 repository on github.com and `JV_GITHUB_TOKEN` to a token with contents read and write access. Run **`just github-check`**. It publishes synthetic data to `main`, downloads it and compares the commit and row. It leaves the backup on GitHub. Use separate empty repositories to check fine-grained and classic tokens. Remove the token from the environment afterwards.
 
 ## Planned sync server
 

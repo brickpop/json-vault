@@ -1,0 +1,239 @@
+use super::*;
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+
+fn request(socket: &mut TcpStream) {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut auth = false;
+    for line in io::BufReader::new(socket).lines() {
+        let line = line.unwrap();
+        if line.is_empty() {
+            break;
+        }
+        auth |= line.starts_with("Authorization: Basic ");
+    }
+    assert!(auth);
+}
+
+#[test]
+fn stops_reading_endless_refs() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    WATCH.set(Some(tx));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = Remote::new(
+        &format!("http://{}/v", listener.local_addr().unwrap()),
+        "test",
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nConnection: close\r\n\r\n001e# service=git-upload-pack\n0000").unwrap();
+        let start = std::time::Instant::now();
+        for n in 0.. {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "client still connected"
+            );
+            let capabilities = if n == 0 { "\0object-format=sha1" } else { "" };
+            let line = format!("{:040x} refs/heads/r{n}{capabilities}\n", n + 1);
+            if let Err(e) = write!(socket, "{:04x}{line}", line.len() + 4) {
+                assert!(!matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ));
+                break;
+            }
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(remote.download(tmp.path(), 1024), Err(Limits));
+    server.join().unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn redirect_does_not_contact_receiver() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = target.local_addr().unwrap();
+    let remote = Remote::new(
+        &format!("http://{}/v", listener.local_addr().unwrap()),
+        "test",
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        write!(socket,"HTTP/1.1 302 Found\r\nLocation: http://{addr}/v/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\n\r\n").unwrap();
+    });
+    assert!(matches!(remote.connect(Service::UploadPack), Err(Io(_))));
+    server.join().unwrap();
+    target.set_nonblocking(true).unwrap();
+    assert_eq!(
+        target.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn pack_limits() {
+    use gix_pack::data::{self, entry::Header};
+    let hash = gix::hash::Kind::Sha1;
+    let check = |bytes: &[u8], left| {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(bytes).unwrap();
+        io::Seek::rewind(&mut f).unwrap();
+        pack::count(&mut io::BufReader::new(f), hash, 1024, left)
+    };
+    let header = |n| data::header::encode(data::Version::V2, n);
+    assert_eq!(check(&header(2_000_001), 1024), Err(Limits));
+    let mut pack = header(1).to_vec();
+    Header::Blob.write_to(1025, &mut pack).unwrap();
+    assert_eq!(check(&pack, 2048), Err(Limits));
+    let mut pack = header(2).to_vec();
+    let mut append = |kind: Header, data: &[u8]| {
+        kind.write_to(data.len() as u64, &mut pack).unwrap();
+        let mut z =
+            gix::zlib::stream::deflate::Write::new(&mut pack, gix::zlib::Compression::DEFAULT);
+        z.write_all(data).unwrap();
+        z.flush().unwrap();
+    };
+    append(Header::Blob, &[0; 256]);
+    append(
+        Header::RefDelta {
+            base_id: hash.null(),
+        },
+        &[128, 2, 128, 2, 0xa0, 1],
+    );
+    pack.extend([0; 20]);
+    assert_eq!(check(&pack, 512), Ok(()));
+    assert_eq!(check(&pack, 511), Err(Limits));
+}
+
+// A sender owned only by the actual gix worker disconnects when that thread exits.
+thread_local! {
+    pub(super) static WATCH:Cell<Option<std::sync::mpsc::Sender<()>>>=const{Cell::new(None)};
+    pub(super) static WORKER:Cell<Option<std::sync::mpsc::Sender<()>>>=const{Cell::new(None)};
+}
+
+#[test]
+fn silent_download_times_out_but_slow_push_can_finish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init(tmp.path(), ObjectFormat::Sha1, 1024).unwrap();
+    let head = publish(
+        &repo,
+        None,
+        &Files::from([("f".into(), Content::Bytes(vec![1]))]),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = Remote::new(
+        &format!("http://{}/v", listener.local_addr().unwrap()),
+        "test",
+    )
+    .unwrap();
+    let (silence, release) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        release.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(socket);
+
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        let ad = format!(
+            "{:040} capabilities^{{}}\0report-status object-format=sha1\n",
+            0
+        );
+        write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-receive-pack-advertisement\r\n\r\n001f# service=git-receive-pack\n0000{:04x}{ad}0000",ad.len()+4).unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut lines = io::BufReader::new(&socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(lines.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(800));
+        loop {
+            line.clear();
+            lines.read_line(&mut line).unwrap();
+            let bytes = usize::from_str_radix(line.trim(), 16).unwrap();
+            io::Read::read_exact(&mut lines, &mut vec![0; bytes + 2]).unwrap();
+            if bytes == 0 {
+                break;
+            }
+        }
+        write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-receive-pack-result\r\n\r\n000eunpack ok\n0017ok refs/heads/main\n0000").unwrap();
+    });
+    let start = std::time::Instant::now();
+    assert!(matches!(remote.connect(Service::UploadPack), Err(Io(_))));
+    assert!(start.elapsed() < Duration::from_secs(4));
+    silence.send(()).unwrap();
+    remote.push(&repo, head, 1024).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn download_timeout_resets_on_progress_and_stops_a_stalled_pack() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    WATCH.set(Some(tx));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = Remote::new(
+        &format!("http://{}/v", listener.local_addr().unwrap()),
+        "test",
+    )
+    .unwrap();
+    let (finish, wait) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        let ad = format!(
+            "{:040x} refs/heads/main\0side-band-64k object-format=sha1\n",
+            1
+        );
+        write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n\r\n001e# service=git-upload-pack\n0000{:04x}{ad}0000",ad.len()+4).unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-upload-pack-result\r\n\r\n0008NAK\n").unwrap();
+        for byte in b"PACK" {
+            thread::sleep(Duration::from_millis(180));
+            write!(socket, "0006\x01{}", char::from(*byte)).unwrap();
+        }
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let mut file = tempfile::tempfile().unwrap();
+    let mut conn = remote.connect(Service::UploadPack).unwrap();
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        conn.receive(conn.head.unwrap(), &mut file),
+        Err(Io(_))
+    ));
+    assert_eq!(file.metadata().unwrap().len(), 4);
+    assert!(start.elapsed() < Duration::from_secs(4));
+    drop(conn);
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    finish.send(()).unwrap();
+    server.join().unwrap();
+}

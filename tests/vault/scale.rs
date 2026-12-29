@@ -138,6 +138,13 @@ fn encrypted_vault() {
         head
     };
     let first = save("first save", &vault);
+    #[cfg(feature = "remote")]
+    {
+        let host = super::remote::server::Host::new("sha256");
+        vault.push(&host.remote()).unwrap();
+        assert_eq!(host.head(), first.to_string());
+        println!("first push request bytes: {}", host.upload_bytes());
+    }
     drop(vault);
     let vault = timed("warm open", open);
     assert_eq!(vault.head(), first);

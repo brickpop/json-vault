@@ -45,14 +45,16 @@ impl Options {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum VaultError {
-    /// Another writer saved first. Keep this handle open to inspect its net
-    /// whole-row changes, then compare them with a separately opened latest vault.
+    /// The host refused access or the repository does not exist.
+    #[cfg(feature = "remote")]
+    Denied,
+    /// The destination has a different history or newer commits.
     Conflict,
     /// A save or edit is in progress. Try again later.
     Busy,
     /// The destination already exists.
     Exists,
-    /// No repository at this path.
+    /// Repository or main branch not found.
     NotFound,
     /// Wrong password or password outside 1 to 1,024 bytes.
     Password,
@@ -70,7 +72,7 @@ pub enum VaultError {
     Unsupported,
     /// Vault content failed verification.
     Damaged,
-    /// System or storage failure.
+    /// System, storage or network failure.
     /// After this error from save, reopen; the save may have landed. After
     /// this error from create, check whether the vault now opens.
     Io(io::ErrorKind),
@@ -78,10 +80,12 @@ pub enum VaultError {
 impl std::fmt::Display for VaultError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Conflict => "Another writer saved first. Compare this vault's changes with a separately opened latest vault",
+            Self::Conflict => "The destination has a different history or newer commits",
             Self::Busy => "A save or edit is in progress. Try again later",
             Self::Exists => "The destination already exists",
-            Self::NotFound => "No repository at this path",
+            #[cfg(feature = "remote")]
+            Self::Denied => "Remote access denied or repository not found",
+            Self::NotFound => "Repository or main branch not found",
             Self::Password => "Wrong password or password outside 1 to 1,024 bytes",
             Self::AccessMismatch => "Access mode does not match the vault",
             Self::NewerVault => "Update the app to open this newer vault",
@@ -91,7 +95,7 @@ impl std::fmt::Display for VaultError {
             Self::Unsupported => "Unsupported repository layout or format",
             Self::Damaged => "Vault content failed verification",
             Self::Io(io::ErrorKind::InvalidInput) => "Invalid input",
-            Self::Io(_) => "Storage error. Reopen after a failed save",
+            Self::Io(_) => "System, storage or network error",
         })
     }
 }
@@ -213,7 +217,73 @@ fn destination(path: &Path) -> Result<PathBuf, VaultError> {
     })?;
     Ok(resolved.join(name))
 }
+fn stage(parent: &Path) -> Result<tempfile::TempDir, VaultError> {
+    let mut staging = tempfile::Builder::new();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staging.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp = staging.prefix(".vault-").tempdir_in(parent)?;
+    #[cfg(test)]
+    faults::hit("staging")?;
+    git::Root::owned(tmp.path())?.protect()?;
+    Ok(tmp)
+}
+fn install(tmp: tempfile::TempDir, path: &Path) -> Result<(), VaultError> {
+    let parent = path.parent().ok_or(Exists)?;
+    git::flush_tree(tmp.path())?;
+    #[cfg(test)]
+    faults::hit("rename")?;
+    git::install(tmp.path(), path)?;
+    let _ = tmp.keep();
+    git::directory(parent)?;
+    Ok(())
+}
 impl Vault {
+    /// Upload the saved head and return the commit confirmed by the host.
+    /// This blocks during network I/O. Unsaved edits stay local.
+    ///
+    /// An empty remote can receive its first commit. On `Denied`, check the
+    /// repository URL and token. If the reply is lost (`Io`), retry the same
+    /// push. An identical remote head succeeds without another upload.
+    /// On `Conflict`, keep both copies. Download the remote to a separate
+    /// path and compare the histories before deciding what to keep.
+    #[cfg(feature = "remote")]
+    pub fn push(&self, remote: &crate::Remote) -> Result<CommitId, VaultError> {
+        let head = self.head();
+        let (repo, _) = open_repo(&self.path)?;
+        remote.push(&repo, head, MAX_OBJECT)?;
+        Ok(head)
+    }
+
+    /// Download the history of main to an unused path and verify the tip before installation.
+    ///
+    /// `Denied` means the host refused access or could not find the repository.
+    /// Check the URL and token. An accessible repository without a main branch
+    /// returns `NotFound`. After `Io`, check whether the destination already
+    /// opens before retrying. Installation may have completed.
+    #[cfg(feature = "remote")]
+    pub fn download(
+        remote: &crate::Remote,
+        path: &Path,
+        schema: DbSchema,
+        options: Options,
+    ) -> Result<Self, VaultError> {
+        let pass = password(options.access);
+        options.limits.validate()?;
+        let path = destination(path)?;
+        if path.symlink_metadata().is_ok() {
+            return Err(Exists);
+        }
+        let tmp = stage(path.parent().ok_or(Exists)?)?;
+        remote.download(tmp.path(), MAX_OBJECT)?;
+        let mut vault = Self::load(tmp.path().to_owned(), schema, options.limits, pass)?;
+        install(tmp, &path)?;
+        vault.path = path;
+        Ok(vault)
+    }
+
     /// Create an empty vault at an unused path under an existing private directory.
     /// On Linux and macOS the new root must belong to this user and have mode
     /// 0700. Creation refuses symlinks and special files in the vault.
@@ -236,25 +306,11 @@ impl Vault {
         let db = Database::memory_with_limits(schema, vec![], options.limits)?;
         let keys = pass.map(Keys::new).transpose()?;
         let (files, digests) = codec::encode(keys.as_ref(), &db.view(), None, |_, _| Err(Damaged))?;
-        let mut staging = tempfile::Builder::new();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            staging.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let tmp = staging.prefix(".vault-").tempdir_in(parent)?;
-        #[cfg(test)]
-        faults::hit("staging")?;
-        git::Root::owned(tmp.path())?.protect()?;
+        let tmp = stage(parent)?;
         let repo = git::init(tmp.path(), format, MAX_OBJECT)?;
         let head = git::publish(&repo, None, &files)?;
         drop(repo);
-        git::flush_tree(tmp.path())?;
-        #[cfg(test)]
-        faults::hit("rename")?;
-        git::install(tmp.path(), &path)?;
-        let _ = tmp.keep();
-        git::directory(parent)?;
+        install(tmp, &path)?;
         Ok(Self {
             path,
             db,
@@ -274,7 +330,14 @@ impl Vault {
     pub fn open(path: &Path, schema: DbSchema, options: Options) -> Result<Self, VaultError> {
         let pass = password(options.access);
         options.limits.validate()?;
-        let path = destination(path)?;
+        Self::load(destination(path)?, schema, options.limits, pass)
+    }
+    fn load(
+        path: PathBuf,
+        schema: DbSchema,
+        limits: crate::Limits,
+        pass: Option<Zeroizing<String>>,
+    ) -> Result<Self, VaultError> {
         git::inspect(&path)?;
         let root = git::Root::owned(&path)?;
         git::check_tree(&path)?;
@@ -284,8 +347,8 @@ impl Vault {
         let parent = tree.parent.map(|p| p.to_string());
         let layout = codec::Layout::new(&manifest, pass, parent.as_deref())?;
         let upgrade = layout.version < schema.version;
-        let (db, digests) = layout.open(schema, options.limits, || {
-            tree.list(&repo, options.limits.rows, |name| {
+        let (db, digests) = layout.open(schema, limits, || {
+            tree.list(&repo, limits.rows, |name| {
                 layout.collections.contains_key(name)
             })?;
             layout.paths(tree.paths().filter(|s| s.as_str() != codec::HEADER))?;
@@ -294,7 +357,7 @@ impl Vault {
             tree.files(
                 &repo,
                 codec::HEADER,
-                codec::stored_limit(options.limits.rows, layout.keys.is_some()),
+                codec::stored_limit(limits.rows, layout.keys.is_some()),
             )
         })?;
         let keys = layout.keys;

@@ -659,5 +659,7 @@ pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -
     Ok(CommitId(commit))
 }
 
+#[cfg(feature = "remote")]
+pub(crate) mod remote;
 #[cfg(test)]
 mod tests;

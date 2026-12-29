@@ -539,3 +539,7 @@ fn conflict_edits_can_be_inspected_and_selected() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "vault/scale.rs"]
 mod scale;
+
+#[cfg(feature = "remote")]
+#[path = "vault/remote.rs"]
+mod remote;

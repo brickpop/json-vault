@@ -269,3 +269,6 @@ impl Collection {
         Ok(self.0.tables[&self.1].owned(id))
     }
 }
+
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+pub use git::remote::Remote;
