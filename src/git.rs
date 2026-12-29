@@ -465,14 +465,17 @@ impl Batch<'_> {
         use gix::objs::Write;
         let repo = self.repo;
         let id = gix::objs::compute_hash(repo.object_hash(), kind, bytes).map_err(|_| Damaged)?;
-        if !repo.has_object(id) {
+        let existing = repo.has_object(id);
+        if !existing {
             repo.objects.write_buf(kind, bytes).map_err(io_error)?;
         }
         // An interrupted save may have left an existing loose object unflushed.
         #[cfg(windows)]
         {
             let path = loose(repo, id);
-            if path.try_exists()? {
+            // Git for Windows can supply read-only objects. FlushFileBuffers
+            // requires write access. Our own loose objects are writable.
+            if !existing || check(&path)?.is_some_and(|m| !m.permissions().readonly()) {
                 sync_file(&path)?;
             }
         }

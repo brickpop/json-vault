@@ -513,3 +513,31 @@ fn failed_objects_flush_keeps_prior_head() {
     v.save().unwrap();
     check(&open(&p), "B");
 }
+
+#[cfg(windows)]
+#[test]
+fn reused_readonly_object_keeps_its_attributes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("v");
+    let v = create(&p);
+    edit(&v, "first");
+    let first = v.save().unwrap();
+    let (repo, _) = open_repo(&p).unwrap();
+    let mut tree = git::snapshot(&repo, first).unwrap();
+    tree.list(&repo, 1, |_| true).unwrap();
+    let path = git::loose(&repo, tree.id("items/ca.jsonl").unwrap());
+    drop(repo);
+
+    let mut permissions = path.metadata().unwrap().permissions();
+    assert!(!permissions.readonly());
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&path, permissions).unwrap();
+    edit(&v, "second");
+    v.save().unwrap();
+    edit(&v, "first");
+    FAIL_SYNC.set(Some(path.clone()));
+    v.save().unwrap();
+    assert_eq!(FAIL_SYNC.take().as_ref(), Some(&path));
+    assert!(path.metadata().unwrap().permissions().readonly());
+    check(&open(&p), "first");
+}

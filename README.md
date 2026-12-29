@@ -61,6 +61,8 @@ The default database policy permits one million rows and 64 MiB per collected re
 
 On macOS and Linux, `create` makes a new vault folder under an existing private parent; `open` requires a folder owned by the current user. Both set the vault folder mode to `0700`. If that change cannot be made, opening fails. A vault on read-only media opens only if its folder is already owned by you and set to `0700`; a folder owned by another user is refused. Symbolic links and special files inside a vault are refused. On Windows, the library does not change permissions; keep the vault in your private profile folder.
 
+On Windows, a save assumes that any read-only object file it reuses is already on disk. That covers files written by Git and files copied or unzipped from another system. Windows only flushes files open for writing. New objects, and writable ones left by an interrupted save, are flushed. If power fails right after such a copy, the vault may need to be restored from a backup.
+
 ## Start using it
 
 See the [Rust examples](examples.md) for a complete create, edit, save and reopen flow and a schema upgrade. The Rust blocks are compile-only examples. The second opens the vault made by the first. For API details, see [database](src/lib.rs), [queries](src/query.rs), [schema](src/schema.rs), [vault](src/vault.rs) and [file codec](src/codec/files.rs). Run `cargo doc --open` for the public Rust API. Install stable Rust, rustfmt, Clippy, a native linker, Git with SHA-256 support, Node.js and `just`; add the WASM target with `rustup target add wasm32-unknown-unknown`. Then run `just check`, `just test` and `just build`.
