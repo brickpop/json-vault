@@ -454,26 +454,82 @@ pub fn flush_tree(path: &Path) -> Result<()> {
     directory(path)
 }
 
-fn store(repo: &Repository, kind: Kind, bytes: &[u8]) -> Result<ObjectId> {
-    use gix::objs::Write;
-    let id = gix::objs::compute_hash(repo.object_hash(), kind, bytes).map_err(|_| Damaged)?;
-    if !repo.has_object(id) {
-        repo.objects.write_buf(kind, bytes).map_err(io_error)?;
-    }
-    // A previous interrupted save may have left this loose object unflushed.
-    let path = loose(repo, id);
-    if path.try_exists()? {
-        sync_file(&path)?;
-        directory(path.parent().unwrap())?;
-    }
-    Ok(id)
+struct Batch<'a> {
+    repo: &'a Repository,
+    #[cfg(not(windows))]
+    written: std::collections::BTreeSet<ObjectId>,
 }
-fn object(repo: &Repository, value: impl gix::objs::WriteTo) -> Result<ObjectId> {
-    let mut bytes = Vec::new();
-    value.write_to(&mut bytes)?;
-    store(repo, value.kind(), &bytes)
+
+impl Batch<'_> {
+    fn store(&mut self, kind: Kind, bytes: &[u8]) -> Result<ObjectId> {
+        use gix::objs::Write;
+        let repo = self.repo;
+        let id = gix::objs::compute_hash(repo.object_hash(), kind, bytes).map_err(|_| Damaged)?;
+        if !repo.has_object(id) {
+            repo.objects.write_buf(kind, bytes).map_err(io_error)?;
+        }
+        // An interrupted save may have left an existing loose object unflushed.
+        #[cfg(windows)]
+        {
+            let path = loose(repo, id);
+            if path.try_exists()? {
+                sync_file(&path)?;
+            }
+        }
+        #[cfg(not(windows))]
+        self.written.insert(id);
+        Ok(id)
+    }
+
+    fn object(&mut self, value: impl gix::objs::WriteTo) -> Result<ObjectId> {
+        let mut bytes = Vec::new();
+        value.write_to(&mut bytes)?;
+        self.store(value.kind(), &bytes)
+    }
+
+    #[cfg(not(windows))]
+    fn flush(self) -> Result<()> {
+        let mut folders = std::collections::BTreeSet::new();
+        for id in self.written {
+            let path = loose(self.repo, id);
+            if path.try_exists()? {
+                sync_object_path(&path, false)?;
+                folders.insert(path.parent().unwrap().to_owned());
+            }
+        }
+        for folder in folders {
+            sync_object_path(&folder, false)?;
+        }
+        sync_object_path(&self.repo.git_dir().join("objects"), true)
+    }
 }
+
+// On macOS hand each write to the drive, then empty its cache once for the batch.
+#[cfg(not(windows))]
+fn sync_object_path(path: &Path, _last: bool) -> Result<()> {
+    #[cfg(test)]
+    crate::vault::faults::before_sync(path)?;
+    let file = File::open(path)?;
+    #[cfg(target_os = "macos")]
+    if _last {
+        rustix::io::retry_on_intr(|| rustix::fs::fcntl_fullfsync(&file))
+    } else {
+        rustix::io::retry_on_intr(|| rustix::fs::fsync(&file))
+    }
+    .map_err(io::Error::from)?;
+    #[cfg(not(target_os = "macos"))]
+    file.sync_all()?;
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    tests::record(path, _last);
+    Ok(())
+}
+
 pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -> Result<CommitId> {
+    let mut batch = Batch {
+        repo,
+        #[cfg(not(windows))]
+        written: Default::default(),
+    };
     let mut entries = vec![];
     let mut folders = BTreeMap::<&str, Vec<Entry>>::new();
     for (path, data) in files {
@@ -485,7 +541,7 @@ pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -
             return Err(Damaged);
         }
         let oid = match data {
-            Content::Bytes(bytes) => store(repo, Kind::Blob, bytes)?,
+            Content::Bytes(bytes) => batch.store(Kind::Blob, bytes)?,
             Content::Unchanged => {
                 let id = prior.ok_or(Damaged)?.id(path)?;
                 repo.find_header(id).map_err(read_error)?;
@@ -499,7 +555,7 @@ pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -
         });
     }
     for (name, children) in folders {
-        let oid = object(repo, Tree { entries: children })?;
+        let oid = batch.object(Tree { entries: children })?;
         entries.push(Entry {
             mode: EntryKind::Tree.into(),
             filename: name.into(),
@@ -509,7 +565,7 @@ pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -
     entries.sort();
     #[cfg(test)]
     crate::vault::faults::hit("objects")?;
-    let tree = object(repo, Tree { entries })?;
+    let tree = batch.object(Tree { entries })?;
     let signature = gix::actor::Signature {
         name: "JSON Vault".into(),
         email: "vault@json-vault.invalid".into(),
@@ -521,19 +577,17 @@ pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -
             offset: 0,
         },
     };
-    let commit = object(
-        repo,
-        gix::objs::Commit {
-            tree,
-            parents: prior.into_iter().map(|tree| tree.head.0).collect(),
-            author: signature.clone(),
-            committer: signature,
-            encoding: None,
-            extra_headers: vec![],
-            message: "Save\n".into(),
-        },
-    )?;
-    directory(&repo.git_dir().join("objects"))?;
+    let commit = batch.object(gix::objs::Commit {
+        tree,
+        parents: prior.into_iter().map(|tree| tree.head.0).collect(),
+        author: signature.clone(),
+        committer: signature,
+        encoding: None,
+        extra_headers: vec![],
+        message: "Save\n".into(),
+    })?;
+    #[cfg(not(windows))]
+    batch.flush()?;
     // Finish all object and directory flushes before reading the graph back.
     // Reused parts were verified at open or at the last save.
     let mut verified = snapshot(repo, CommitId(commit))?;

@@ -491,3 +491,25 @@ fn foreign_owner_precedes_rows_and_upgrades() {
     assert!(HOOK.with_borrow(Option::is_none));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn failed_objects_flush_keeps_prior_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("v");
+    let v = create(&p);
+    edit(&v, "A");
+    v.save().unwrap();
+    let prior = v.head();
+    edit(&v, "B");
+    FAIL_SYNC.set(Some(v.path.join("objects")));
+    assert_eq!(v.save(), Err(Io(io::ErrorKind::StorageFull)));
+    assert!(FAIL_SYNC.take().is_none());
+    assert_eq!(v.head(), prior);
+    assert_eq!(v.changes().len(), 1);
+    let prior_vault = open(&p);
+    assert_eq!(prior_vault.head(), prior);
+    check(&prior_vault, "A");
+    v.save().unwrap();
+    check(&open(&p), "B");
+}

@@ -286,3 +286,51 @@ fn fallback_rechecks_destination() {
     assert_eq!(install_checked(&from, &to), Err(Exists));
     assert!(from.is_dir() && to.is_dir());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+thread_local! {
+    static FLUSHES: std::cell::RefCell<Vec<(std::path::PathBuf,bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn record(path: &Path, full: bool) {
+    FLUSHES.with_borrow_mut(|calls| calls.push((path.to_owned(), full)));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn flush_each_object_then_each_folder_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init(dir.path(), ObjectFormat::Sha256, 64 * 1024).unwrap();
+    // More distinct blobs than fan-out folders, plus one duplicate.
+    let files = (0..258)
+        .map(|i| {
+            (
+                format!("f{i:03}"),
+                Content::Bytes((i % 257).to_string().into_bytes()),
+            )
+        })
+        .collect();
+    FLUSHES.take();
+    publish(&repo, None, &files).unwrap();
+    let calls = FLUSHES.take();
+    let root = repo.git_dir().join("objects");
+    let mut blobs = Vec::new();
+    let mut folders = Vec::new();
+    for entry in root.read_dir().unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap().len() == 2 {
+            blobs.extend(path.read_dir().unwrap().map(|file| file.unwrap().path()));
+            folders.push(path);
+        }
+    }
+    assert_eq!(blobs.len(), 257 + 2); // root tree and commit
+    blobs.sort();
+    folders.sort();
+    let mut expected: Vec<_> = blobs
+        .into_iter()
+        .chain(folders)
+        .map(|p| (p, false))
+        .collect();
+    expected.push((root, true));
+    assert_eq!(calls, expected);
+}
