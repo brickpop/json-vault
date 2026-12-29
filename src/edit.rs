@@ -1,10 +1,10 @@
-use crate::{Database, Document, Error, Key, Row, State, check_id, validation::Budget};
+use crate::{Database, Document, Error, Key, Row, State, View, check_id, validation::Budget};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, TryLockError},
 };
 
-/// Equality identifies one published snapshot, even after a net reversal.
+/// Equality identifies one snapshot, even after a net reversal.
 #[derive(Clone, Debug)]
 pub struct Revision(Arc<()>);
 impl Revision {
@@ -26,7 +26,7 @@ pub struct Outcome {
 
 /// A replayable row edit. Put replaces a whole row; Update sets top-level
 /// fields; Delete removes a row. Matching the variants exposes conflict edits.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
     Put {
         collection: String,
@@ -87,6 +87,24 @@ impl Edit {
     }
 }
 pub(super) type Changes = BTreeMap<Key, Option<Arc<Row>>>;
+
+impl View {
+    /// Preview a batch against this snapshot without publishing it. The same
+    /// row, reference and limit checks as [Database::apply] run even on an old view.
+    ///
+    /// A changed preview has its own revision. A no-op keeps this revision.
+    /// To publish, pass the original view's revision and the same edits to
+    /// [Database::apply]. On [Error::Stale], preview again on a fresh view.
+    /// Previews can be chained, but combining edits to the same row in one
+    /// batch returns [Error::Duplicate].
+    pub fn with(&self, edits: Vec<Edit>) -> Result<View, Error> {
+        let (changes, budget) = self.0.prepare(edits.into_iter().map(Ok))?;
+        if changes.is_empty() {
+            return Ok(View(self.0.clone()));
+        }
+        Ok(View(Arc::new(self.0.stage(&changes, budget)?)))
+    }
+}
 
 impl Database {
     /// Publish all changes against one current revision. A stale or foreign

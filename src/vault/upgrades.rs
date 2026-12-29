@@ -115,6 +115,7 @@ fn upgrade_direct_and_through_intermediate() {
             }
             let v = Vault::open(&path, newer(3), options(encrypted)).unwrap();
             assert!(v.changes().is_empty());
+            assert!(!v.has_changes());
             assert_eq!(v.head(), head);
             let saved = v.save().unwrap();
             assert_ne!(saved, head);

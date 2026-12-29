@@ -125,6 +125,33 @@ fn keep_local_and_take_remote_in_one_linear_save() {
 }
 
 #[test]
+fn pending_merge_can_commit_without_row_changes() {
+    let f = pair();
+    let (a, b) = (&f.a, &f.b);
+    put(a, "local");
+    let local = a.save().unwrap();
+    put(b, "remote");
+    let tip = b.save().unwrap();
+    b.push(&f.remote).unwrap();
+
+    let incoming = a.fetch(&f.remote, &[]).unwrap().unwrap();
+    let mine = incoming.conflicts().remove(0).local.unwrap();
+    a.merge(&incoming, vec![Edit::put("books", mine)]).unwrap();
+    assert!(!a.has_changes());
+    assert!(a.changes().is_empty());
+    assert_eq!(a.head(), local);
+
+    let merged = a.save().unwrap();
+    assert_ne!(merged, local);
+    assert_ne!(merged, tip);
+    assert_eq!(
+        git(&f.path, &["rev-parse", "main^"]),
+        format!("{tip}\n").as_bytes()
+    );
+    assert_eq!(get(a), "local");
+}
+
+#[test]
 fn stale_and_pending_parent() {
     let f = pair();
     let (a, b, r) = (&f.a, &f.b, &f.remote);
@@ -559,6 +586,7 @@ fn password_only_fast_forward() {
     let inc = a.fetch(remote, &["old"]).unwrap().unwrap();
     assert!(inc.changes_password() && !inc.retired_password());
     a.merge(&inc, vec![]).unwrap();
+    assert!(!a.has_changes());
     assert_eq!(a.save(), Ok(tip));
     assert_eq!(git(path, &["show", "main:manifest.json"]), manifest);
     assert_eq!(

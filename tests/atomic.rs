@@ -466,3 +466,68 @@ fn unknown_collection_names_match_across_load_read_and_edit() -> Result<(), Erro
     }
     Ok(())
 }
+
+#[test]
+fn preview_checks_the_batch_without_publishing() -> Result<(), Error> {
+    let limits = json_vault::Limits::default().max_rows(4);
+    let db = Database::memory_with_limits(catalog()?, rows().into(), limits)?;
+    let view = db.view();
+    let base = view.revision();
+    for (edit, expected) in [
+        (
+            Edit::update("books", "b1", json!({"stock":"many"})),
+            Error::Document,
+        ),
+        (Edit::delete("authors", "a1"), Error::Reference),
+        (
+            Edit::put("authors", json!({"id":"a3","name":"Kim"})),
+            Error::LimitExceeded,
+        ),
+    ] {
+        assert_eq!(view.with(vec![edit.clone()]).err(), Some(expected));
+        check_baseline(&view)?;
+        check_baseline(&db.view())?;
+        assert_eq!(db.view().revision(), base);
+        assert_eq!(db.apply(base.clone(), vec![edit]).err(), Some(expected));
+    }
+    assert_eq!(
+        view.with(vec![Edit::delete("books", "missing")])?
+            .revision(),
+        base
+    );
+    let edits = vec![
+        Edit::delete("authors", "a1"),
+        Edit::update("books", "b1", json!({"authorId":"a2"})),
+        Edit::update("books", "b2", json!({"authorId":"a2"})),
+    ];
+    let preview = view.with(edits.clone())?;
+    assert!(preview.collection("authors")?.get("a1")?.is_none());
+    let books = preview.collection("books")?;
+    assert!(by_author(&books, "a1")?.is_empty());
+    let moved = by_author(&books, "a2")?;
+    assert_eq!(moved.len(), 2);
+    assert_eq!(
+        preview.with(vec![Edit::delete("authors", "a2")]).err(),
+        Some(Error::Reference)
+    );
+    assert_eq!(
+        db.apply(preview.revision(), vec![]).err(),
+        Some(Error::Stale)
+    );
+    assert_eq!(
+        db.update_many(books.find(), |_| panic!("unexpected callback"))
+            .err(),
+        Some(Error::Stale)
+    );
+    check_baseline(&view)?;
+    check_baseline(&db.view())?;
+    assert_eq!(db.view().revision(), base);
+    db.apply(base.clone(), edits.clone())?;
+    assert_eq!(by_author(&db.view().collection("books")?, "a2")?, moved);
+    assert_eq!(
+        by_author(&view.with(edits.clone())?.collection("books")?, "a2")?,
+        moved
+    );
+    assert_eq!(db.apply(base, edits).err(), Some(Error::Stale));
+    Ok(())
+}

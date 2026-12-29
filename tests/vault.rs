@@ -66,7 +66,9 @@ fn round_trip() {
             let old = v.head();
             assert_eq!(v.save(), Ok(old));
             let other = Vault::open(&path, schema(), opt()).unwrap();
+            assert!(!v.has_changes());
             put(&v, "A");
+            assert!(v.has_changes());
             put(&other, "A");
             let id = v.save().unwrap();
             assert_ne!(old, id);
@@ -74,8 +76,14 @@ fn round_trip() {
             assert_eq!(other.head(), old);
             assert_eq!(v.head(), id);
             assert!(v.changes().is_empty());
+            assert!(!v.has_changes());
+            assert!(other.has_changes());
+            put(&v, "B");
+            put(&v, "A");
+            assert!(!v.has_changes());
             put(&v, "B");
             v.discard().unwrap();
+            assert!(!v.has_changes());
             assert_eq!(get(&v), "A");
             assert!(git(&path, &["ls-tree", "main", "empty"]).is_empty());
             git(&path, &["fsck", "--strict", "--full"]);

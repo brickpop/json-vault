@@ -22,8 +22,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let db = vault.db();
     db.apply(db.view().revision(),
         vec![Edit::put("books", json!({"id":"b1","title":"Untitled"}))])?;
-    db.apply(db.view().revision(),
-        vec![Edit::update("books", "b1", json!({"title":"Dune"}))])?;
+    // Check an app rule against the preview before publishing the edits.
+    let view = db.view();
+    let edits = vec![Edit::update("books", "b1", json!({"title":"Dune"}))];
+    let preview = view.with(edits.clone())?;
+    if preview.collection("books")?.find().where_eq("title", "Dune").collect()?.len() > 1 {
+        return Err("Duplicate title".into());
+    }
+    drop(preview);
+    db.apply(view.revision(), edits)?;
     let books = db.view().collection("books")?.find().where_eq("title", "Dune").collect()?;
     assert_eq!(books.len(), 1);
     vault.save()?;

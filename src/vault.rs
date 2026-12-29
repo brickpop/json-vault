@@ -423,6 +423,14 @@ impl Vault {
     pub fn db(&self) -> &Database {
         &self.db
     }
+    /// Whether [Self::changes] would return any edits, without copying rows.
+    /// Returns `false` when a pending merge or schema upgrade leaves the rows
+    /// unchanged. Still call [Self::save] to finish it. This can write a new
+    /// commit or advance to the remote commit.
+    pub fn has_changes(&self) -> bool {
+        !self.db.0.snapshot().dirty.is_empty()
+    }
+
     /// Net edits against this handle's saved base, excluding upgrades.
     pub fn changes(&self) -> Vec<Edit> {
         changes(&self.db.0.snapshot())
@@ -444,10 +452,11 @@ impl Vault {
     }
     /// Save a pinned view, retaining any edits made during the save. A writable
     /// vault directory is required even with no edits. A clean save checks for
-    /// a competing head and returns the current one. A pending upgrade can
-    /// create a commit with no net row edits. Reopen after an I/O error. On
-    /// Conflict, keep this handle open, compare its whole-row `changes()` with
-    /// a separately opened latest vault, then apply only the edits you choose.
+    /// a competing head and returns the current one. A pending upgrade or
+    /// merge can change the head even when [Self::has_changes] returns `false`.
+    /// Reopen after an I/O error. On Conflict, keep this handle open, compare
+    /// its whole-row `changes()` with a separately opened latest vault, then
+    /// apply only the edits you choose.
     pub fn save(&self) -> Result<CommitId, VaultError> {
         let _op = crate::edit::reserve(&self.operation)?;
         self.save_with(None)
