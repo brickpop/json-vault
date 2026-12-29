@@ -7,7 +7,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn usage() -> ! {
     eprintln!(
-        "jvd init STATE | add-vault STATE NAME [sha256|sha1] [GIT] | issue-key STATE NAME LABEL | revoke-key STATE KEY_ID | add-origin STATE NAME ORIGIN | remove-origin STATE NAME ORIGIN | list STATE | serve STATE [ADDRESS] [GIT]"
+        "jvd version | init STATE | add-vault STATE NAME [sha256|sha1] [GIT] | issue-key STATE NAME LABEL | revoke-key STATE KEY_ID | add-origin STATE NAME ORIGIN | remove-origin STATE NAME ORIGIN | list STATE | serve STATE [ADDRESS] [GIT]"
     );
     std::process::exit(2)
 }
@@ -23,6 +23,14 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or_default();
     match (command, args.as_slice()) {
+        ("version", [_]) => {
+            println!(
+                "jvd {} (control schema {})",
+                env!("CARGO_PKG_VERSION"),
+                control::SCHEMA_VERSION
+            );
+            Ok(())
+        }
         ("init", [_, state]) => control::init(Path::new(state)),
         ("add-vault", [_, state, name]) => {
             control::add_vault(Path::new(state), name, "sha256", Path::new("/usr/bin/git"))

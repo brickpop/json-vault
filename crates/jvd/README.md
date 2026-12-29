@@ -11,6 +11,8 @@ cargo build --locked --release -p jvd
 install -m 0755 target/release/jvd /usr/local/bin/jvd
 ```
 
+Run `rustup target add aarch64-apple-darwin` for the macOS compilation check in `just check`. Install Python 3 to run `just test-jvd` for the real Git client and HTTP checks. On Linux and macOS, `just check`, `just test` and `just build` include `jvd`.
+
 Run the server as a dedicated system user. Give that user an existing private parent directory; `init` creates the `STATE` child once:
 
 ```sh
@@ -20,7 +22,7 @@ jvd issue-key /var/lib/jvd/state family laptop
 jvd serve /var/lib/jvd/state 127.0.0.1:8080 /usr/bin/git
 ```
 
-`issue-key` prints a key ID and the 256-bit key once. Give the key to that device through a private channel. The control vault stores only its SHA-256 hash, device label and vault name. Give each device, including each browser, its own key. Git clients use `https://HOST/family.git` with a Basic user name such as `device` (1–64 bytes, without a colon) and the device key as password. Keep the key out of command arguments and shell history; use a credential manager or private prompt. Use `jvd revoke-key STATE KEY_ID` to stop that device; the next request fails. `jvd list STATE` shows vaults, allowed origins and key IDs without keys. `add-vault` accepts `sha256` (default) or `sha1`. Choose the format before the first upload: Git cannot sync the two formats.
+`issue-key` prints a key ID and the 256-bit key once. Give the key to that device through a private channel. The control vault stores only its SHA-256 hash, device label and vault name. Give each device, including each browser, its own key. Git clients use `https://HOST/family.git` with a Basic user name such as `device` (1–64 bytes, without a colon) and the device key as password. Keep the key out of command arguments and shell history; use a credential manager or private prompt. Use `jvd revoke-key STATE KEY_ID` to stop that device; the next request fails. `jvd list STATE` shows vaults, allowed origins and key IDs without keys. It prints each device label on one line, escaping backslashes as `\\`, carriage returns as `\r` and line feeds as `\n`. `add-vault` accepts `sha256` (default) or `sha1`. Choose the format before the first upload: Git cannot sync the two formats.
 
 If `init` fails, move aside only the new `STATE` folder created by that attempt and rerun `init`. Preserve any existing state.
 
@@ -29,6 +31,8 @@ If `add-vault` fails or loses its reply, retry the same name and format. The ser
 If Git is elsewhere, pass its absolute path as the final argument to both `add-vault` and `serve`. Use a Git version that supports the chosen object format. Vault names start with a lowercase ASCII letter and contain only lowercase ASCII letters, digits and hyphens, at most 63 bytes. Device labels are 1 to 128 bytes.
 
 ## Proxy setup
+
+`serve` accepts only loopback addresses. A proxy in a separate container has its own loopback and cannot reach this listener. Run both in the same network namespace, for example in one pod.
 
 Put a TLS reverse proxy in front of loopback port 8080; do not expose that port directly. Forward the request path, query, method, `Authorization`, `Git-Protocol`, `Content-Type`, `Content-Encoding` and body without rewriting them. Do not log `Authorization` or request bodies. Set the proxy request-body limit to allow the uploads you accept; use at least 4 GiB for the server's full range. A smaller proxy limit reduces the maximum upload. Make proxy-generated 413 replies include the allowed origin and `Vary: Origin`, using the same origin allowlist as `jvd`, so a browser can read the refusal. `jvd` also includes those headers on its own 413 for an allowed origin. Preserve the 60-second body idle limit and one-hour total body deadline. Limit connections per client address at the proxy.
 
@@ -64,8 +68,51 @@ The state folder contains the control vault, user repositories and hooks. Keep i
 
 Maintenance starts at 50 eligible packs or when a sample suggests about 6,700 loose objects. Uploads to that vault wait during repacking, including full checksum checks of old packs. Git uses one packing thread with a 256 MiB delta window. Maintenance checks for space for a second copy plus 1 GiB, verifies and flushes the replacement, then removes covered packs and duplicate loose objects. Reserve `objects/jvd-stage`, `objects/pack/tmp_*` and `objects/pack/*.jvd-retire` for recovery. The next maintenance check cleans interrupted work. Keep enough free space for concurrent vaults. A maintenance failure goes to the log and delays another attempt for that vault by an hour while the server runs. Multi-pack indexes prevent maintenance. Packs marked `.keep` or `.promisor` are left in place.
 
+Do not run `git gc` or `git pack-refs` on `control.git`. If Git packs the main ref, each request reopens the control vault until the next key, origin or vault change.
+
+## Monitor and restart
+
+Capture stderr. Expect `jvd listening on` after startup. Configure a service manager to restart on failure with backoff and a retry limit. If startup keeps failing, check the state path, permissions, Git version and whether another process still holds the lock. Never start a second writer or remove a live lock.
+
+- Alert on `jvd control`, `jvd cleanup`, `jvd maintenance` and `jvd request body NAME: Full`. Check disk space, quota, permissions and repository integrity. Track repeated 5xx responses at the proxy.
+- Alert on repeated `download failed` lines. A stream can fail after HTTP 200, so the proxy may report success.
+- A five-second wait for a Git process group is logged once. After a minute, alert on `still blocked by Git process group`. Check the reported PID group and storage for stuck I/O. The server checks every five seconds until the group exits, then cleans up and releases the vault. Other vaults remain available.
+
+## Back up and restore
+
+After each change to vaults, keys or origins, save `jvd list STATE` in a private location outside `STATE`. Keep dated copies. Stop proxy traffic, administration and the service before copying. Wait for all Git workers to exit. As the service user, use a private backup volume and a new destination each time. Run these commands from the source checkout. The [inventory script](inventory.sh) checks each listed repository and records its Git format and main commit or empty state.
+
+```sh
+umask 077
+state=/var/lib/jvd/state
+backup=/mnt/backup/jvd-001
+mkdir "$backup" &&
+  jvd version > "$backup/version" &&
+  sh crates/jvd/inventory.sh "$state" > "$backup/inventory" &&
+  cp -Rp "$state" "$backup/state"
+```
+
+Keep the matching binary and protect the backup like live data. Restore as the service user in a new private directory with the matching version. Root-owned folders prevent the service from opening the vaults. Stop on any error.
+
+```sh
+restored=$(mktemp -d /var/lib/jvd/restore.XXXXXXXX) || exit 1
+cp -Rp "$backup/state" "$restored/state" || exit 1
+sh crates/jvd/inventory.sh "$restored/state" > "$restored/inventory" || exit 1
+diff "$backup/inventory" "$restored/inventory" || exit 1
+```
+
+Do not switch if any repository is missing or its format or main commit differs.
+
+**A restore can reactivate revoked keys and removed origins.** Compare with the latest independent inventory before reopening the proxy. Revoke those keys again, remove withdrawn origins and issue replacements for missing keys. Verify vault names and formats. Run `jvd serve "$restored/state" 127.0.0.1:8081` in isolation and check a known client read and a revoked device refusal. Stop the test server. Use the complete restored state only for data loss or damage. Preserve the current state separately and account for uploads since the backup before switching.
+
+## Upgrade and downgrade
+
+You can upgrade apps and `jvd` separately. They use standard Git over HTTP. The server handles Git objects without interpreting the app’s vault data. An app that does not recognize the vault format refuses to open it and leaves the data unchanged.
+
+Check the package and control schema versions with `jvd version` and read the release notes. Releases with the same control schema can use the same state. Schema changes must be called out in release notes. Stop the service before replacing the binary because hooks use its path. Back up first and keep the previous binary. Avoid adding vaults until you accept the upgrade. A populated repository cannot be registered again with `add-vault`.
+
+To roll back, stop traffic and the service, preserve the current inventory and state, and run the previous binary on the **current state**. If it cannot read the new control schema, restore only `control.git` from the matching backup while stopped. Leave `repos/` intact so uploads survive. Follow the access checks above before reopening the proxy. If the inventory cannot be reconciled, keep traffic off and return to the newer binary and preserved state.
+
 ## Roll back an unreadable vault
 
 A key holder can push a linear commit that a JSON Vault client cannot read. If that blocks all clients, stop `jvd`, exclude other writers, identify the last verified good commit and the current bad commit, then move only that vault's `main` back with `git -C STATE/repos/NAME.git update-ref refs/heads/main GOOD BAD`. Check both commit IDs and the restored client read before restarting `jvd`. Maintenance retains unreachable objects, so rollback leaves the old commit on disk.
-
-Run `rustup target add aarch64-apple-darwin` for the macOS compilation check in `just check`. Install Python 3 to run `just test-jvd` for the real Git client and HTTP checks. On Linux and macOS, `just check`, `just test` and `just build` include `jvd`.

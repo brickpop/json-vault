@@ -34,6 +34,7 @@ jobs:
       - run: just check
       - run: just test
       - run: just features=remote check test
+      - run: just test-docs
       - run: just build
 
   macos:

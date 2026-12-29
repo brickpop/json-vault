@@ -8,6 +8,7 @@ fn fixture(script: &str) -> (tempfile::TempDir, State, GitRequest) {
     fs::write(&git, format!("#!/bin/sh\n{script}\n")).unwrap();
     fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
     let state = State {
+        control: Default::default(),
         git,
         retry: Mutex::default(),
         serve_lock: fs::File::open(&root).unwrap(),
@@ -171,4 +172,46 @@ async fn full_queue_cannot_hide_a_failed_download() {
     }
     assert!(matches!(body.frame().await, Some(Err(_))));
     assert!(body.frame().await.is_none());
+}
+
+#[test]
+fn unchanged_control_reuses_one_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("state");
+    control::init(&root).unwrap();
+    let cache = control::Cache::default();
+    let view = cache.load(&root).unwrap();
+    for _ in 0..100 {
+        let current = cache.load(&root).unwrap();
+        assert!(Arc::ptr_eq(&view, &current));
+        assert!(
+            control::key_id(&current, "demo", &"A".repeat(43))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let main = root.join("control.git/refs/heads/main");
+    let other = dir.path().join("other");
+    fs::rename(&main, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &main).unwrap();
+    assert!(cache.load(&root).is_err());
+}
+
+#[tokio::test]
+async fn alert_while_child_is_still_running() {
+    let mut child = tokio::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let mut alerts = 0;
+    let wait = wait_for_group(&mut child, pid, "demo", Duration::from_millis(100), || {
+        alerts += 1
+    });
+    assert!(timeout(Duration::from_secs(1), wait).await.is_err());
+    assert_eq!(alerts, 1);
+    assert!(child.try_wait().unwrap().is_none());
+    child.kill().await.unwrap();
 }

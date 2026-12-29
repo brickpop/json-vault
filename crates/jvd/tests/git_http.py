@@ -59,6 +59,11 @@ def request(url, key=None, origin=None, method="GET"):
 
 with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     root = pathlib.Path(temporary)
+    version = run(BINARY, "version").stdout
+    crate = pathlib.Path(__file__).resolve().parents[1]
+    package = next(line for line in (crate / "Cargo.toml").read_text().splitlines()
+                   if line.startswith("version = ")).split('"')[1]
+    assert version == f"jvd {package} (control schema 1)\n"
     state = root / "state"
     assert run(BINARY, "init", root / "failed-init", ok=False,
                env={**ENV, "JVD_TEST_FAIL_INIT_SYNC": "1"}).returncode
@@ -123,6 +128,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     (tagged / "refs/tags/first").write_text(blob + "\n")
     assert run(BINARY, "add-vault", state, "tagged", "sha1", GIT, ok=False).returncode
     assert (tagged / "refs/tags/first").read_text().strip() == blob
+    (tagged / "refs/tags/first").unlink()
     assert run(BINARY, "add-vault", state, "staged", "sha256", GIT, ok=False,
                env={**ENV, "JVD_TEST_FAIL_STAGE_SYNC": "1"}).returncode
     assert not (repos / "staged.git").exists()
@@ -190,9 +196,9 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     port.close()
     log = (root / "server.log").open("w+")
 
-    def start(extra=None, executable=GIT):
+    def start(extra=None, executable=GIT, folder=state):
         offset = os.fstat(log.fileno()).st_size
-        process = subprocess.Popen([BINARY, "serve", state, address, executable],
+        process = subprocess.Popen([BINARY, "serve", folder, address, executable],
                                    env={**ENV, **(extra or {})}, stdout=log, stderr=log,
                                    start_new_session=True)
         deadline = time.monotonic() + 10
@@ -263,6 +269,19 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         preflight = request(info, origin="https://app.example", method="OPTIONS")
         assert preflight[0] == 204 and "git-protocol" in preflight[1]["access-control-allow-headers"]
         assert request(info, origin="https://bad.example", method="OPTIONS")[0] == 401
+        control = state / "control.git"
+        main = control / "refs/heads/main"
+        original = main.read_bytes()
+        for damaged in (b"bad\n", b"1" * 64 + b"\n"):
+            main.write_bytes(damaged)
+            assert request(info, first[1])[0] == 503
+        main.write_bytes(original)
+        git(control, "pack-refs", "--all")
+        assert not main.exists() and request(info, first[1])[0] == 200
+        run(BINARY, "remove-origin", state, "alpha", "https://app.example")
+        assert request(info, origin="https://app.example", method="OPTIONS")[0] == 401
+        run(BINARY, "add-origin", state, "alpha", "https://app.example")
+        assert request(info, origin="https://app.example", method="OPTIONS")[0] == 204
         unknown = f"http://{address}/missing.git/info/refs?service=git-upload-pack"
         assert request(unknown, origin="https://bad.example", method="OPTIONS")[0] == 401
         assert request(info, method="OPTIONS")[0] == request(unknown, method="OPTIONS")[0] == 401
@@ -695,7 +714,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         drain = root / "delay-exit"
         drain.touch()
         server = start({"JVD_TEST_PRE_READY": str(paused), "JVD_TEST_PRE_VAULT": "alpha",
-                        "JVD_TEST_DRAIN": str(drain)})
+                        "JVD_TEST_DRAIN": str(drain), "JVD_TEST_SHORT_ALERT": "1"})
         alpha = repos / "alpha.git"
         git(alpha, "pack-refs", "--all")
         assert not (alpha / "refs/heads/main").exists()
@@ -719,6 +738,15 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
             time.sleep(.1)
         assert (root / "server.log").read_text().count("waiting for Git process group") == 1
         assert retry.poll() is None and all(path.exists() for path in incoming)
+        for _ in range(50):
+            if "still blocked by Git process group" in (root / "server.log").read_text():
+                break
+            time.sleep(.1)
+        alert = f"jvd alpha: still blocked by Git process group {group}, check the host"
+        assert (root / "server.log").read_text().splitlines().count(alert) == 1
+        time.sleep(5.2)
+        assert (root / "server.log").read_text().count("still blocked by Git process group") == 1
+        assert retry.poll() is None
         drain.unlink()
         retry.communicate(timeout=20)
         assert retry.returncode == 0 and not any(path.exists() for path in incoming)
@@ -891,6 +919,37 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         import maintenance
         maintenance.exercise(root, repos, start, git, commit, ENV, GIT,
                              large_source, address, pack_key)
+
+        # Restore the entire stopped state into a new location.
+        backup = root / "backup"
+        restored = root / "restored"
+        def inventory(folder, ok=True):
+            return run("sh", crate / "inventory.sh", folder, BINARY, ok=ok)
+
+        label = "phone\\nwest\r\nvault spare sha1"
+        device, secret = run(BINARY, "issue-key", state, "alpha", label).stdout.split()
+        keys.append(secret)
+        line = f"key {device} alpha " + r"phone\\nwest\r\nvault spare sha1"
+        assert line in run(BINARY, "list", state).stdout.splitlines()
+        expected = inventory(state).stdout
+        assert line in expected.splitlines()
+        assert "vault empty sha1 empty\n" in expected
+        run("cp", "-Rp", state, backup)
+        run("cp", "-Rp", backup, restored)
+        beta = restored / "repos/beta.git"
+        beta.rename(root / "omitted")
+        assert run(BINARY, "list", restored).stdout == run(BINARY, "list", state).stdout
+        assert git(restored / "repos/alpha.git", "rev-parse", "main").stdout == git(alpha, "rev-parse", "main").stdout
+        missing = inventory(restored, ok=False)
+        assert missing.returncode and "beta.git" in missing.stderr
+        (root / "omitted").rename(beta)
+        assert inventory(restored).stdout == expected
+        server = start(folder=restored)
+        assert request(info, first[1])[0] == 401
+        assert request(info, last_key)[0] == 200
+        restored_url = f"http://device:{last_key}@{address}/alpha.git"
+        git(root, "clone", "-q", restored_url, "restore-check")
+        assert git(root / "restore-check", "rev-parse", "HEAD").stdout == git(alpha, "rev-parse", "main").stdout
     finally:
         server.terminate()
         server.wait(timeout=10)

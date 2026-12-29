@@ -179,6 +179,7 @@ async fn stream_test_pause() {
 }
 
 struct State {
+    control: control::Cache,
     root: PathBuf,
     git: PathBuf,
     locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -308,7 +309,8 @@ fn hooks_at(state: &Path) -> Result<()> {
 #[tokio::main]
 pub async fn serve(state: &Path, address: &str, git: &Path) -> Result<()> {
     let root = control::state(state)?;
-    let _ = control::open(&root)?;
+    let control = control::Cache::default();
+    control.load(&root)?;
     let git = git.canonicalize()?;
     if !git.is_file() || !git.is_absolute() {
         return Err("Git executable required".into());
@@ -323,6 +325,7 @@ pub async fn serve(state: &Path, address: &str, git: &Path) -> Result<()> {
         return Err("bind only to loopback".into());
     }
     let state = Arc::new(State {
+        control,
         root,
         git,
         locks: Mutex::new(HashMap::new()),
@@ -432,9 +435,9 @@ async fn checked(
     let name_for_lookup = name.clone();
     let origin_for_lookup = origin.clone();
     let credential = credential(&req);
-    let root = state.root.clone();
+    let lookup_state = state.clone();
     let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
-        let control = control::open(&root)?;
+        let control = lookup_state.control.load(&lookup_state.root)?;
         let known = control::known(&control, &name_for_lookup)?;
         let allowed = match &origin_for_lookup {
             Some(origin) => known && control::allowed_origin(&control, &name_for_lookup, origin)?,
@@ -679,6 +682,41 @@ fn probe_group(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
+async fn wait_for_group(
+    child: &mut tokio::process::Child,
+    pid: u32,
+    name: &str,
+    alert: Duration,
+    mut on_alert: impl FnMut(),
+) {
+    let start = std::time::Instant::now();
+    let mut warned = false;
+    let mut alerted = false;
+    let mut reaped = false;
+    loop {
+        if !reaped {
+            reaped = !matches!(child.try_wait(), Ok(None));
+        }
+        if reaped && matches!(probe_group(pid), Err(e) if e.raw_os_error() == Some(libc::ESRCH)) {
+            break;
+        }
+        if !warned && start.elapsed() >= Duration::from_secs(5) {
+            eprintln!("jvd {name}: waiting for Git process group {pid} to exit");
+            warned = true;
+        }
+        if !alerted && start.elapsed() >= alert {
+            on_alert();
+            alerted = true;
+        }
+        tokio::time::sleep(if alerted {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(100)
+        })
+        .await;
+    }
+}
+
 // Return the failure to the client without admitting a second writer.
 // The task owns exclusion through child reaping, group exit and cleanup.
 fn retire(
@@ -694,16 +732,17 @@ fn retire(
     let root = state.root.clone();
     let name = name.to_owned();
     tokio::spawn(async move {
-        let _ = child.wait().await;
-        let start = std::time::Instant::now();
-        let mut warned = false;
-        while !matches!(probe_group(pid), Err(e) if e.raw_os_error() == Some(libc::ESRCH)) {
-            if !warned && start.elapsed() >= Duration::from_secs(5) {
-                eprintln!("jvd {name}: waiting for Git process group {pid} to exit");
-                warned = true;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let alert = Duration::from_secs(60);
+        #[cfg(debug_assertions)]
+        let alert = if std::env::var_os("JVD_TEST_SHORT_ALERT").is_some() {
+            Duration::from_secs(6)
+        } else {
+            alert
+        };
+        wait_for_group(&mut child, pid, &name, alert, || {
+            eprintln!("jvd {name}: still blocked by Git process group {pid}, check the host");
+        })
+        .await;
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             if let Err(error) = clean_vault(&root, &name) {

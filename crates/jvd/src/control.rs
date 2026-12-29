@@ -1,17 +1,21 @@
 use crate::Result;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use json_vault::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault};
+use json_vault::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault, View};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::{Arc, Mutex},
 };
 
+pub const SCHEMA_VERSION: u32 = 1;
+
 fn schema() -> DbSchema {
-    DbSchema::new(1)
+    DbSchema::new(SCHEMA_VERSION)
         .add_model(
             Model::closed("access")
                 .primary_key("id", Type::Text)
@@ -45,6 +49,48 @@ pub fn open(state: &Path) -> Result<Vault> {
         Options::plain(),
     )?)
 }
+#[derive(Default)]
+pub struct Cache(Mutex<Option<(String, Arc<View>)>>);
+
+impl Cache {
+    pub fn load(&self, root: &Path) -> Result<Arc<View>> {
+        let mut cached = self.0.lock().expect("control cache");
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join("control.git/refs/heads/main"))
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A packed ref needs Git's lookup on each request.
+                *cached = None;
+                return Ok(Arc::new(open(root)?.db().view()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !file.metadata()?.is_file() {
+            return Err("expected regular control ref".into());
+        }
+        let mut raw = String::new();
+        file.take(66).read_to_string(&mut raw)?;
+        let head = raw.strip_suffix('\n').unwrap_or(&raw);
+        if head.len() != 64 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid control ref".into());
+        }
+        if let Some((id, view)) = &*cached
+            && id == head
+        {
+            return Ok(view.clone());
+        }
+        // An administrator may have saved again since the ref read.
+        *cached = None;
+        let vault = open(root)?;
+        let view = Arc::new(vault.db().view());
+        *cached = Some((vault.head().to_string(), view.clone()));
+        Ok(view)
+    }
+}
+
 fn apply(vault: &Vault, edit: Edit) -> Result<()> {
     vault.db().apply(vault.db().view().revision(), vec![edit])?;
     #[cfg(debug_assertions)]
@@ -79,26 +125,24 @@ fn vault_id(name: &str) -> String {
 fn origin_id(name: &str, origin: &str) -> String {
     format!("origin-{name}-{}", digest(origin.as_bytes()))
 }
-fn config(vault: &Vault, id: &str) -> Result<Option<Value>> {
-    Ok(vault.db().view().collection("config")?.get(id)?)
+fn config(view: &View, id: &str) -> Result<Option<Value>> {
+    Ok(view.collection("config")?.get(id)?)
 }
-pub fn known(vault: &Vault, name: &str) -> Result<bool> {
-    Ok(config(vault, &vault_id(name))?.is_some())
+pub fn known(view: &View, name: &str) -> Result<bool> {
+    Ok(config(view, &vault_id(name))?.is_some())
 }
-pub fn allowed_origin(vault: &Vault, name: &str, origin: &str) -> Result<bool> {
-    Ok(config(vault, &origin_id(name, origin))?
+pub fn allowed_origin(view: &View, name: &str, origin: &str) -> Result<bool> {
+    Ok(config(view, &origin_id(name, origin))?
         .as_ref()
         .is_some_and(|row| row["value"] == origin && row["vault"] == name))
 }
-pub fn key_id(vault: &Vault, name: &str, key: &str) -> Result<Option<String>> {
+pub fn key_id(view: &View, name: &str, key: &str) -> Result<Option<String>> {
     let raw = match URL_SAFE_NO_PAD.decode(key) {
         Ok(raw) if raw.len() == 32 => raw,
         _ => return Ok(None),
     };
     let hash = digest(&raw);
-    let rows = vault
-        .db()
-        .view()
+    let rows = view
         .collection("access")?
         .find()
         .where_eq("hash", &hash)
@@ -313,7 +357,7 @@ pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<(
     directory.lock()?;
     clean_stages(&repos)?;
     let control = open(&state)?;
-    if known(&control, name)? {
+    if known(&control.db().view(), name)? {
         confirm(&control)?;
         return Err("vault already exists".into());
     }
@@ -338,7 +382,7 @@ pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<(
             break;
         }
         vault = open(&state)?;
-        if known(&vault, name)? {
+        if known(&vault.db().view(), name)? {
             // The ref moved. A clean save retries its directory flush.
             confirm(&vault)?;
             break;
@@ -356,7 +400,7 @@ pub fn issue_key(state: &Path, name: &str, label: &str) -> Result<()> {
         return Err("invalid device label".into());
     }
     let vault = open(&self::state(state)?)?;
-    if !known(&vault, name)? {
+    if !known(&vault.db().view(), name)? {
         return Err("unknown vault".into());
     }
     let mut raw = [0u8; 32];
@@ -395,7 +439,7 @@ pub fn set_origin(state: &Path, name: &str, origin: &str, add: bool) -> Result<(
         return Err("invalid origin".into());
     }
     let vault = open(&self::state(state)?)?;
-    if !known(&vault, name)? {
+    if !known(&vault.db().view(), name)? {
         return Err("unknown vault".into());
     }
     let id = origin_id(name, origin);
@@ -407,7 +451,7 @@ pub fn set_origin(state: &Path, name: &str, origin: &str, add: bool) -> Result<(
                 json!({"id":id,"kind":"origin","vault":name,"value":origin}),
             ),
         )
-    } else if config(&vault, &id)?.is_some() {
+    } else if config(&vault.db().view(), &id)?.is_some() {
         apply(&vault, Edit::delete("config", &id))
     } else {
         Err("unknown origin".into())
@@ -436,7 +480,12 @@ pub fn list(state: &Path) -> Result<()> {
             "key {} {} {}",
             row["id"].as_str().unwrap(),
             row["vault"].as_str().unwrap(),
-            row["label"].as_str().unwrap()
+            row["label"]
+                .as_str()
+                .unwrap()
+                .replace('\\', "\\\\")
+                .replace('\r', "\\r")
+                .replace('\n', "\\n")
         );
     }
     Ok(())
