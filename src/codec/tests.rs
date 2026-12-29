@@ -577,3 +577,67 @@ fn loader_requires_exact_collection_names() {
         );
     }
 }
+
+#[test]
+fn rotation_rewrites_every_row_then_reuses_unchanged_parts() {
+    use crate::{Edit, ObjectFormat, Options, Vault, git};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes");
+    let v = Vault::create(
+        &path,
+        notes(),
+        Options::password("old".into()),
+        ObjectFormat::Sha256,
+    )
+    .unwrap();
+    let snapshot = |head, pass: &str| {
+        let (repo, _) = git::open(&path, MIB).unwrap();
+        let mut tree = git::snapshot(&repo, head).unwrap();
+        tree.list(&repo, 10, |name| name == "notes").unwrap();
+        let mut manifest =
+            serde_json::from_slice(&tree.file(&repo, HEADER, MANIFEST).unwrap()).unwrap();
+        let keys = Keys::unlock(
+            &mut manifest,
+            Zeroizing::new(pass.into()),
+            tree.parent.map(|p| p.to_string()).as_deref(),
+        )
+        .unwrap();
+        (keys, tree.files(&repo, HEADER, MIB).unwrap())
+    };
+    let note = |id: &str, text: &str| Edit::put("notes", json!({"id":id,"text":text}));
+    v.db()
+        .apply(
+            v.db().view().revision(),
+            vec![note("a", "first"), note("b", "second")],
+        )
+        .unwrap();
+    let (old, before) = snapshot(v.save().unwrap(), "old");
+    let (new, after) = snapshot(v.change_password("new".into()).unwrap(), "new");
+    assert_eq!(old.vault, new.vault);
+    assert_ne!(old.salt, new.salt);
+    assert_ne!(old.sealed_key, new.sealed_key);
+    assert_eq!(after.len(), 2);
+    for (name, bytes) in &after {
+        assert_ne!(&before[name], bytes);
+        let row: Value = serde_json::from_slice(bytes).unwrap();
+        let raw = unpack(row["body"].as_str().unwrap()).unwrap();
+        let aad = new.row_aad(1, "notes", row["id"].as_str().unwrap());
+        assert!(decrypt(&new.key, &raw, &aad).is_ok());
+        assert!(decrypt(&old.key, &raw, &aad).is_err());
+    }
+    v.db()
+        .apply(v.db().view().revision(), vec![note("a", "later")])
+        .unwrap();
+    let (saved, later) = snapshot(v.save().unwrap(), "new");
+    assert_eq!(saved.sealed_key, new.sealed_key);
+    assert_eq!(later.len(), 2);
+    let a = files::path("notes", bucket("a"));
+    let b = files::path("notes", bucket("b"));
+    assert_ne!(after[&a], later[&a]);
+    assert_eq!(after[&b], later[&b]);
+    let reopened = Vault::open(&path, notes(), Options::password("new".into())).unwrap();
+    let rows = reopened.db().view().collection("notes").unwrap();
+    for (id, text) in [("a", "later"), ("b", "second")] {
+        assert_eq!(rows.get(id).unwrap(), Some(json!({"id":id,"text":text})));
+    }
+}

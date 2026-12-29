@@ -1,0 +1,709 @@
+use super::*;
+use json_vault::{Error, RowConflict};
+use std::path::PathBuf;
+
+struct Pair {
+    dir: tempfile::TempDir,
+    path: PathBuf,
+    a: Vault,
+    b: Vault,
+    remote: Remote,
+    host: Host,
+}
+fn catalog() -> DbSchema {
+    DbSchema::new(1)
+        .add_model(
+            Model::closed("books")
+                .primary_key("id", Type::Text)
+                .required("v", Type::Text),
+        )
+        .add_model(
+            Model::closed("notes")
+                .primary_key("key", Type::Text)
+                .required_reference("book", "books"),
+        )
+        .build()
+        .unwrap()
+}
+fn note(id: &str) -> Edit {
+    Edit::put("notes", json!({"key":id,"book":"1"}))
+}
+fn edit(v: &Vault, edits: Vec<Edit>) {
+    v.db().apply(v.db().view().revision(), edits).unwrap();
+}
+fn pair() -> Pair {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a");
+    let host = Host::new("sha1");
+    let remote = host.remote();
+    let a = Vault::create(&path, catalog(), Options::plain(), ObjectFormat::Sha1).unwrap();
+    assert!(matches!(a.fetch(&remote, &[]), Err(VaultError::NotFound)));
+    put(&a, "base");
+    a.save().unwrap();
+    a.push(&remote).unwrap();
+    let b = Vault::download(&remote, &dir.path().join("b"), catalog(), Options::plain()).unwrap();
+    Pair {
+        dir,
+        path,
+        a,
+        b,
+        remote,
+        host,
+    }
+}
+
+#[test]
+fn keep_local_and_take_remote_in_one_linear_save() {
+    let f = pair();
+    let (a, b, path, remote) = (f.a, f.b, f.path, f.remote);
+    assert!(a.fetch(&remote, &[]).unwrap().is_none());
+    put(&a, "local");
+    let local = a.save().unwrap();
+    assert!(a.fetch(&remote, &[]).unwrap().is_none());
+    put(&b, "remote");
+    edit(&b, vec![note("n")]);
+    let tip = b.save().unwrap();
+    b.push(&remote).unwrap();
+    let inc = a.fetch(&remote, &[]).unwrap().unwrap();
+    assert_eq!(inc.changes(), vec![note("n")]);
+    let [
+        RowConflict {
+            collection,
+            id,
+            base,
+            local: mine,
+            remote: theirs,
+        },
+    ]: [RowConflict; 1] = inc
+        .conflicts()
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected one conflict"));
+    assert_eq!((collection.as_str(), id.as_str()), ("books", "1"));
+    assert_eq!(base, Some(json!({"id":"1","v":"base"})));
+    assert_eq!(mine, Some(json!({"id":"1","v":"local"})));
+    assert_eq!(theirs, Some(json!({"id":"1","v":"remote"})));
+    for edits in [vec![], vec![Edit::update("books", "1", json!({"v":"x"}))]] {
+        assert_eq!(a.merge(&inc, edits), Err(VaultError::Unresolved));
+    }
+    assert_eq!(
+        a.merge(&inc, vec![Edit::delete("books", "1")]),
+        Err(VaultError::Schema(Error::Reference))
+    );
+    assert!(a.changes().is_empty());
+    a.merge(&inc, vec![Edit::put("books", mine.unwrap())])
+        .unwrap();
+    assert_eq!(a.changes(), vec![note("n")]);
+    assert_eq!(a.head(), local);
+    assert_eq!(a.push(&remote), Err(VaultError::Conflict));
+    assert_eq!(
+        Vault::open(&path, catalog(), Options::plain())
+            .unwrap()
+            .head(),
+        local
+    );
+    let merged = a.save().unwrap();
+    assert_ne!(merged, tip);
+    assert_eq!(
+        git(&path, &["rev-parse", "main^"]),
+        format!("{tip}\n").as_bytes()
+    );
+    let fresh = Vault::open(&path, catalog(), Options::plain()).unwrap();
+    assert_eq!(get(&fresh), "local");
+    assert!(
+        fresh
+            .db()
+            .view()
+            .collection("notes")
+            .unwrap()
+            .get("n")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(a.push(&remote), Ok(merged));
+}
+
+#[test]
+fn stale_and_pending_parent() {
+    let f = pair();
+    let (a, b, r) = (&f.a, &f.b, &f.remote);
+    let initial = a.head();
+    let requests = f.host.requests();
+    assert!(a.fetch(r, &[]).unwrap().is_none());
+    assert_eq!(f.host.requests(), requests);
+    put(b, "next");
+    b.save().unwrap();
+    b.push(r).unwrap();
+    let fetch = || a.fetch(r, &[]).unwrap().unwrap();
+    let stale = |inc| assert_eq!(a.merge(&inc, vec![]), Err(VaultError::Stale));
+    let inc = fetch();
+    assert_eq!(b.merge(&inc, vec![]), Err(VaultError::Stale));
+    put(a, "edited");
+    stale(inc);
+    let inc = fetch();
+    a.discard().unwrap();
+    stale(inc);
+    put(a, "local intermediary");
+    a.save().unwrap();
+    put(a, "next");
+    let inc = fetch();
+    a.save().unwrap();
+    stale(inc);
+    // Same rows but distinct commit history.
+    let inc = fetch();
+    assert!(inc.changes().is_empty());
+    assert!(inc.conflicts().is_empty());
+    a.merge(&inc, vec![]).unwrap();
+    stale(inc);
+    let requests = f.host.requests();
+    assert!(a.fetch(r, &[]).unwrap().is_none());
+    assert_eq!(f.host.requests(), requests);
+    let old = a.head();
+    assert_ne!(old, initial);
+    a.discard().unwrap();
+    assert_eq!(get(a), "next");
+    assert_eq!(a.save(), Ok(old));
+    a.merge(&fetch(), vec![]).unwrap();
+    put(b, "third");
+    let tip = b.save().unwrap();
+    b.push(r).unwrap();
+    let inc = fetch();
+    assert!(inc.conflicts().is_empty());
+    a.merge(&inc, vec![]).unwrap();
+    assert_eq!(a.save(), Ok(tip));
+    assert_eq!(
+        get(&Vault::open(&f.path, catalog(), Options::plain()).unwrap()),
+        "third"
+    );
+}
+
+#[test]
+fn repair_an_automatic_change() {
+    let f = pair();
+    let a = &f.a;
+    edit(a, vec![Edit::delete("books", "1")]);
+    edit(&f.b, vec![note("n")]);
+    f.b.save().unwrap();
+    f.b.push(&f.remote).unwrap();
+    let inc = a.fetch(&f.remote, &[]).unwrap().unwrap();
+    assert!(inc.conflicts().is_empty());
+    assert_eq!(
+        a.merge(&inc, vec![]),
+        Err(VaultError::Schema(Error::Reference))
+    );
+    assert_eq!(
+        a.merge(&inc, vec![Edit::update("notes", "n", json!({}))]),
+        Err(VaultError::Unresolved)
+    );
+    assert_eq!(
+        a.merge(&inc, vec![note("n"), note("n")]),
+        Err(VaultError::Schema(Error::Duplicate))
+    );
+    a.merge(&inc, vec![Edit::delete("notes", "n")]).unwrap();
+    a.save().unwrap();
+    let v = Vault::open(&f.path, catalog(), Options::plain()).unwrap();
+    assert!(
+        v.db()
+            .view()
+            .collection("notes")
+            .unwrap()
+            .get("n")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        v.db()
+            .view()
+            .collection("books")
+            .unwrap()
+            .get("1")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn fetch_only_missing_objects_or_accept_a_full_pack() {
+    let f = pair();
+    for i in 0..10 {
+        let data: String = (0..2000)
+            .map(|j| format!("{:016x}", (i * 2000 + j) as u64 * 700123))
+            .collect();
+        put(&f.a, &data);
+        f.a.save().unwrap();
+    }
+    f.a.push(&f.remote).unwrap();
+    let copy = Vault::download(
+        &f.remote,
+        &f.dir.path().join("c"),
+        catalog(),
+        Options::plain(),
+    )
+    .unwrap();
+    put(&f.a, "new");
+    let tip = f.a.save().unwrap();
+    f.a.push(&f.remote).unwrap();
+    let inc = copy.fetch(&f.remote, &[]).unwrap().unwrap();
+    let partial = f.host.received();
+    f.host.ignore_have();
+    let full = copy.fetch(&f.remote, &[]).unwrap().unwrap();
+    assert_eq!(inc.changes(), full.changes());
+    let all = f.host.received();
+    eprintln!("incremental {partial}, full {all}");
+    assert!(partial > 0 && partial * 5 < all);
+    copy.merge(&full, vec![]).unwrap();
+    assert_eq!(copy.save(), Ok(tip));
+}
+
+#[test]
+fn interrupted_merge() {
+    use std::{io::Write, process::Stdio};
+    for save in [false, true] {
+        let f = pair();
+        edit(&f.a, vec![note("local")]);
+        let mine = f.a.save().unwrap();
+        put(&f.b, "host");
+        let tip = f.b.save().unwrap();
+        f.b.push(&f.remote).unwrap();
+        let token = getrandom::u64().unwrap().to_string();
+        std::fs::write(f.dir.path().join("launch"), &token).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "remote::merge::worker", "--ignored"])
+            .current_dir(f.dir.path())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{token} {} {save}",
+            f.host.port()
+        )
+        .unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(42));
+        let disk = Vault::open(&f.path, catalog(), Options::plain()).unwrap();
+        assert!(
+            disk.db()
+                .view()
+                .collection("notes")
+                .unwrap()
+                .get("local")
+                .unwrap()
+                .is_some()
+        );
+        if save {
+            assert_eq!(get(&disk), "host");
+            assert_eq!(
+                git(&f.path, &["rev-parse", "main^"]),
+                format!("{tip}\n").as_bytes()
+            );
+        } else {
+            assert_eq!(disk.head(), mine);
+            assert_eq!(get(&disk), "base");
+        }
+    }
+}
+
+#[test]
+#[ignore = "launched by interrupted_merge"]
+fn worker() {
+    assert!(
+        std::env::args()
+            .skip(1)
+            .eq(["--exact", "remote::merge::worker", "--ignored"])
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let fields: Vec<_> = line.split_whitespace().collect();
+    assert_eq!(fields[0], std::fs::read_to_string("launch").unwrap());
+    let port = fields[1].parse::<u16>().unwrap();
+    let remote = Remote::new(&format!("http://127.0.0.1:{port}/v.git"), "fixture").unwrap();
+    let v = Vault::open(Path::new("a"), catalog(), Options::plain()).unwrap();
+    let inc = v.fetch(&remote, &[]).unwrap().unwrap();
+    v.merge(&inc, vec![]).unwrap();
+    assert_eq!(get(&v), "host");
+    if fields[2].parse::<bool>().unwrap() {
+        v.save().unwrap();
+    }
+    std::process::exit(42);
+}
+
+fn password(p: &str) -> Options {
+    Options::password(p.into())
+}
+fn encrypted() -> Pair {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a");
+    let host = Host::new("sha1");
+    let remote = host.remote();
+    let a = Vault::create(&path, catalog(), password("old"), ObjectFormat::Sha1).unwrap();
+    put(&a, "base");
+    a.save().unwrap();
+    a.push(&remote).unwrap();
+    let b = Vault::download(&remote, &dir.path().join("b"), catalog(), password("old")).unwrap();
+    Pair {
+        dir,
+        path,
+        a,
+        b,
+        remote,
+        host,
+    }
+}
+#[test]
+fn password_choices() {
+    for local in [false, true] {
+        for published in [false, true] {
+            let Pair {
+                a, b, remote, path, ..
+            } = &encrypted();
+            edit(a, vec![note("saved")]);
+            if local {
+                a.change_password("local".into()).unwrap();
+            } else {
+                a.save().unwrap();
+            }
+            edit(a, vec![note("live")]);
+            put(b, "published");
+            if published {
+                b.change_password("host".into()).unwrap();
+            } else {
+                b.save().unwrap();
+            }
+            b.push(remote).unwrap();
+            let revision = a.db().view().revision();
+            if published || local {
+                for list in [&[][..], &["wrong"]] {
+                    assert!(matches!(a.fetch(remote, list), Err(VaultError::Password)));
+                }
+            }
+            if local && published {
+                assert!(matches!(
+                    a.fetch(remote, &["host"]),
+                    Err(VaultError::Password)
+                ));
+            }
+            let inc = a.fetch(remote, &["host", "old"]).unwrap().unwrap();
+            assert_eq!(a.db().view().revision(), revision);
+            assert_eq!(get(a), "base");
+            assert_eq!(
+                (inc.changes_password(), inc.retired_password()),
+                (published, local)
+            );
+            a.merge(&inc, vec![]).unwrap();
+            put(b, "next");
+            b.save().unwrap();
+            b.push(remote).unwrap();
+            let second = a.fetch(remote, &[]).unwrap().unwrap();
+            assert_eq!(
+                (second.changes_password(), second.retired_password()),
+                (published, local && !published)
+            );
+            a.merge(&second, vec![]).unwrap();
+            a.save().unwrap();
+            let expected = if published {
+                "host"
+            } else if local {
+                "local"
+            } else {
+                "old"
+            };
+            for p in ["old", "local", "host"] {
+                let opened = Vault::open(path, catalog(), password(p));
+                if p != expected {
+                    assert!(matches!(opened, Err(VaultError::Password)));
+                    continue;
+                }
+                let v = opened.unwrap();
+                assert_eq!(get(&v), "next");
+                for id in ["saved", "live"] {
+                    assert!(
+                        v.db()
+                            .view()
+                            .collection("notes")
+                            .unwrap()
+                            .get(id)
+                            .unwrap()
+                            .is_some()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn password_only_merge() {
+    let Pair {
+        a, b, remote, path, ..
+    } = &encrypted();
+    b.change_password("intermediate".into()).unwrap();
+    let tip = b.change_password("host".into()).unwrap();
+    b.push(remote).unwrap();
+    let inc = a.fetch(remote, &["host"]).unwrap().unwrap();
+    assert!(inc.changes().is_empty() && inc.changes_password());
+    a.merge(&inc, vec![]).unwrap();
+    for p in ["old", "host"] {
+        assert_eq!(a.change_password(p.into()), Err(VaultError::Password));
+    }
+    a.discard().unwrap();
+    put(a, "edited");
+    a.save().unwrap();
+    assert_eq!(
+        get(&Vault::open(path, catalog(), password("old")).unwrap()),
+        "edited"
+    );
+    let stale = a.fetch(remote, &["host"]).unwrap().unwrap();
+    a.change_password("host".into()).unwrap();
+    assert_eq!(a.merge(&stale, vec![]), Err(VaultError::Stale));
+    let inc = a.fetch(remote, &["host", "old"]).unwrap().unwrap();
+    assert!(inc.changes_password() && inc.retired_password());
+    a.merge(&inc, vec![]).unwrap();
+    a.change_password("final".into()).unwrap();
+    assert_eq!(
+        git(path, &["rev-parse", "main^"]),
+        format!("{tip}\n").as_bytes()
+    );
+    for p in ["host", "old"] {
+        assert!(matches!(
+            Vault::open(path, catalog(), password(p)),
+            Err(VaultError::Password)
+        ));
+    }
+    assert_eq!(
+        get(&Vault::open(path, catalog(), password("final")).unwrap()),
+        "edited"
+    );
+}
+
+#[test]
+fn check_history_and_identity_before_passwords() {
+    let f = encrypted();
+    let other = f.dir.path().join("other");
+    let different =
+        Vault::create(&other, catalog(), password("unknown"), ObjectFormat::Sha1).unwrap();
+    let unrelated = Host::new("sha1");
+    different.push(&unrelated.remote()).unwrap();
+    assert!(matches!(
+        f.a.fetch(&unrelated.remote(), &["candidate"]),
+        Err(VaultError::Unrelated)
+    ));
+    let plain = f.dir.path().join("plain");
+    Vault::create(&plain, catalog(), Options::plain(), ObjectFormat::Sha1).unwrap();
+    f.host.graft(&other);
+    assert!(matches!(
+        f.a.fetch(&f.remote, &[]),
+        Err(VaultError::Damaged)
+    ));
+    f.host.graft(&plain);
+    assert!(matches!(
+        f.a.fetch(&f.remote, &[]),
+        Err(VaultError::AccessMismatch)
+    ));
+    assert_eq!(get(&f.a), "base");
+}
+
+#[test]
+fn local_rotation_preserves_review_and_rewrites_remote_rows() {
+    let Pair {
+        a, b, remote, path, ..
+    } = &encrypted();
+    a.change_password("new".into()).unwrap();
+    put(b, "old key");
+    let tip = b.save().unwrap();
+    b.push(remote).unwrap();
+    let inc = a.fetch(remote, &["old"]).unwrap().unwrap();
+    assert!(inc.retired_password() && !inc.changes_password());
+    assert_eq!(
+        inc.changes(),
+        vec![Edit::put("books", json!({"id":"1","v":"old key"}))]
+    );
+    assert_eq!(get(a), "base");
+    a.merge(&inc, vec![]).unwrap();
+    assert_ne!(a.save().unwrap(), tip);
+    assert_ne!(
+        git(path, &["show", "main:books/6b.jsonl"]),
+        git(path, &["show", "main^:books/6b.jsonl"])
+    );
+    assert_eq!(
+        get(&Vault::open(path, catalog(), password("new")).unwrap()),
+        "old key"
+    );
+    assert!(matches!(
+        Vault::open(path, catalog(), password("old")),
+        Err(VaultError::Password)
+    ));
+}
+
+#[test]
+fn password_only_fast_forward() {
+    let Pair {
+        a,
+        b,
+        remote,
+        path,
+        dir,
+        ..
+    } = &encrypted();
+    b.change_password("temporary".into()).unwrap();
+    let tip = b.change_password("old".into()).unwrap();
+    let manifest = git(&dir.path().join("b"), &["show", "main:manifest.json"]);
+    b.push(remote).unwrap();
+    let inc = a.fetch(remote, &["old"]).unwrap().unwrap();
+    assert!(inc.changes_password() && !inc.retired_password());
+    a.merge(&inc, vec![]).unwrap();
+    assert_eq!(a.save(), Ok(tip));
+    assert_eq!(git(path, &["show", "main:manifest.json"]), manifest);
+    assert_eq!(
+        Vault::open(path, catalog(), password("old"))
+            .unwrap()
+            .head(),
+        tip
+    );
+}
+
+#[test]
+fn retry_pending_after_ref_error() {
+    let f = pair();
+    let Pair {
+        a,
+        b,
+        remote,
+        path,
+        host,
+        ..
+    } = &f;
+    let prior = Host::new("sha1");
+    a.push(&prior.remote()).unwrap();
+    put(b, "tip");
+    let tip = b.save().unwrap();
+    b.push(remote).unwrap();
+    let before = a.head();
+    let mut pack = b"PACK\0\0\0\x02".to_vec();
+    pack.extend(2_000_001u32.to_be_bytes());
+    host.replace_pack(pack);
+    assert!(matches!(a.fetch(remote, &[]), Err(VaultError::Limits)));
+    assert_eq!(a.head(), before);
+    assert_eq!(get(a), "base");
+    let inc = a.fetch(remote, &[]).unwrap().unwrap();
+    a.merge(&inc, vec![]).unwrap();
+    assert!(a.fetch(&prior.remote(), &[]).unwrap().is_none());
+    let other = Vault::download(
+        &prior.remote(),
+        &f.dir.path().join("fork"),
+        catalog(),
+        Options::plain(),
+    )
+    .unwrap();
+    put(&other, "fork");
+    other.save().unwrap();
+    other.push(&prior.remote()).unwrap();
+    assert!(matches!(
+        a.fetch(&prior.remote(), &[]),
+        Err(VaultError::Unrelated)
+    ));
+    let lock = path.join("refs/heads/main.lock");
+    std::fs::create_dir(&lock).unwrap();
+    assert!(matches!(a.save(), Err(VaultError::Io(_))));
+    assert_eq!(a.head(), before);
+    assert_eq!(get(a), "tip");
+    std::fs::remove_dir(lock).unwrap();
+    assert_eq!(a.save(), Ok(tip));
+}
+
+#[test]
+fn upgrade_both_sides_before_comparing() {
+    let Pair {
+        a, b, path, remote, ..
+    } = &pair();
+    let schema = DbSchema::from(&catalog())
+        .version(2)
+        .rename_field("books", "v", "title")
+        .build()
+        .unwrap();
+    let local = Vault::open(path, schema.clone(), Options::plain()).unwrap();
+    let book = |id: &str, title: &str| json!({"id":id,"title":title});
+    edit(&local, vec![Edit::put("books", book("1", "mine"))]);
+    edit(
+        b,
+        vec![
+            Edit::delete("books", "1"),
+            Edit::put("books", json!({"id":"2","v":"host"})),
+        ],
+    );
+    let tip = b.save().unwrap();
+    b.push(remote).unwrap();
+    let inc = local.fetch(remote, &[]).unwrap().unwrap();
+    assert_eq!(inc.changes(), vec![Edit::put("books", book("2", "host"))]);
+    assert_eq!(
+        inc.conflicts(),
+        vec![RowConflict {
+            collection: "books".into(),
+            id: "1".into(),
+            base: Some(book("1", "base")),
+            local: Some(book("1", "mine")),
+            remote: None
+        }]
+    );
+    local.merge(&inc, vec![Edit::delete("books", "1")]).unwrap();
+    let saved = local.save().unwrap();
+    assert_ne!(saved, tip);
+    assert_eq!(
+        git(path, &["rev-parse", "main^"]),
+        format!("{tip}\n").as_bytes()
+    );
+    let reopened = Vault::open(path, schema, Options::plain()).unwrap();
+    let books = reopened.db().view().collection("books").unwrap();
+    assert_eq!(books.get("1").unwrap(), None);
+    assert_eq!(books.get("2").unwrap(), Some(book("2", "host")));
+    assert_eq!(reopened.save(), Ok(saved));
+    assert_ne!(a.head(), saved);
+}
+
+#[test]
+fn repair_incomplete_pack_install() {
+    use std::fs;
+    for damage in ["pack", "idx", "interrupt"] {
+        let f = pair();
+        put(&f.b, "next");
+        let tip = f.b.save().unwrap();
+        f.b.push(&f.remote).unwrap();
+        let inc = f.a.fetch(&f.remote, &[]).unwrap().unwrap();
+        f.a.merge(&inc, vec![]).unwrap();
+        let stage = fs::read_dir(f.dir.path())
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(".vault-"))
+            .unwrap()
+            .path();
+        let source = fs::read_dir(stage.join("objects/pack"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "pack"))
+            .unwrap();
+        let expected = ["pack", "idx"].map(|ext| fs::read(source.with_extension(ext)).unwrap());
+        let dir = f.path.join("objects/pack");
+        fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join(source.file_name().unwrap());
+        let idx = pack.with_extension("idx");
+        if damage == "interrupt" {
+            let prior = f.a.head();
+            fs::create_dir(&idx).unwrap();
+            assert!(f.a.save().is_err());
+            assert_eq!(f.a.head(), prior);
+            assert_eq!(fs::read(&pack).unwrap(), fs::read(&source).unwrap());
+            fs::remove_dir(&idx).unwrap();
+        } else {
+            let original = fs::read(source.with_extension(damage)).unwrap();
+            fs::write(pack.with_extension(damage), &original[..8]).unwrap();
+        }
+        assert_eq!(f.a.save(), Ok(tip));
+        assert_eq!(
+            ["pack", "idx"].map(|ext| fs::read(pack.with_extension(ext)).unwrap()),
+            expected
+        );
+        assert_eq!(
+            get(&Vault::open(&f.path, catalog(), Options::plain()).unwrap()),
+            "next"
+        );
+    }
+}

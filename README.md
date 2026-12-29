@@ -47,10 +47,25 @@ let waiting_to_sync = confirmed != vault.head();
 let restored = Vault::download(&remote, &path, schema, options)?;
 ```
 
-- Run both calls on a worker thread. Connections and idle download reads time out after 30 seconds. A push can block for up to an hour waiting for the upload and reply. It sends this handle's saved history, excluding unsaved edits. Compare the returned commit with `head()` to detect a newer local save. If the reply is lost, retry the same push. An identical remote head succeeds without another upload. A diverging or newer remote head returns `Conflict`. Keep both copies.
+- Run both calls on a worker thread. Connections and idle download reads time out after 30 seconds. A push can block for up to an hour waiting for the upload and reply. It sends this handle's saved history, excluding unsaved edits. Compare the returned commit with `head()` to detect a newer local save. If the reply is lost, retry the same push. An identical remote head succeeds without another upload. A diverging or newer remote head returns `Conflict`. Fetch and review the changes before merging. For unrelated histories, download to a separate path to compare both copies.
 - Download checks the single-parent history, indexes the pack in place and verifies the latest vault before installing it. A host can still serve an old copy. Use an unused path under an existing private folder. After an I/O error, check whether the vault was installed.
 - Allow space for the pack and its index. One download permits 4 GiB received, 64 GiB of reconstructed objects in total and two million objects. The advertised ref list and other non-pack replies are limited to 1 MiB each. Indexing a hostile pack can use about 670 MiB of memory. Killing the process can leave a `.vault-*` staging directory containing up to 4 GiB of pack data plus the index. For larger trusted backups, use `(umask 077; git clone --bare --no-hardlinks --branch main URL DEST)` and then `Vault::open`.
 - Keep tokens in the system keychain. The vault never stores the token or URL. It wipes its own key buffers when dropped. The caller, transport and TLS library may hold other copies. Plain vaults rely on TLS in transit and are readable by the host. Encrypted vaults still expose metadata and history.
+
+### Merge after a push conflict
+
+Call `vault.fetch(&remote, &[])?` on a worker thread. Check the destination first. When requesting a pack, fetch sends a sample of saved commit IDs, including unpushed ones, so the host can skip shared history. Even a wrong host can learn which commits you hold and roughly how long your history is. Each incoming version can keep up to 4 GiB plus its index in a private `.vault-*` folder beside the vault. Drop unused comparisons. A merged version stays staged until save or discard. Allow space for another copy during save. A killed process may leave staging folders behind. Fetch verifies the history and opens the common base and host tip with your schema. Intermediate commits need no password. Fetch changes no rows. Use deterministic `change_rows` callbacks that produce the same result on every device.
+
+- `None` means the host has nothing new. `Unrelated` means no shared history, or that the host diverged from a version already merged in memory. Check the destination. Before discarding a merge to fetch again, preserve any local edits.
+- On `Password`, the host tip or common base may need another password, or a manifest may have been altered. Ask for the other password and retry with `&[&entered]`. If both devices changed passwords, the host and the common base can need different passwords. Supply both together. The vault tries keys it already holds first.
+- With `Some(incoming)`, show `incoming.changes()` and `incoming.conflicts()`. Each conflict contains the base, local and remote row. A missing base means both devices added the same ID. A missing local or remote row means that side deleted it. If `retired_password()` is true, the local key changed since the base. Review **all** incoming changes, including those made using the old password.
+- Pass `vault.merge(&incoming, edits)?` one whole-row put or delete for every conflict, even to keep your version. Other incoming changes apply automatically unless overridden with a put or delete. You can include extra edits to repair references. A missing choice or partial update to an incoming row returns `Unresolved`. You can retry after correcting choices or invalid rows. On `Stale`, fetch again. A failed merge applies nothing.
+
+Merge updates memory only. Until you save, `head()` stays unchanged and `push()` sends only the last local save. `vault.changes()` shows the net difference between live rows and that save, including merged rows. A merge can need saving even with no row differences. Discard drops the merge and restores the saved key. A second fetch compares against the merged host version.
+
+Call `save()`, then `push()`. The save advances to the host commit if rows, key and schema match. Otherwise it writes one child of that commit. Unpushed local saves leave the branch and Git may eventually remove them. Their surviving edits are in the merged result. If the host moved again, repeat the process.
+
+A published password change wins. If only this device changed the password, saving keeps it and encrypts every incoming row again. `changes_password()` compares the next key envelope with the last local save, even when two devices chose identical password text. After saving, check which password opens the vault before updating the keychain. To change passwords, fetch and merge first, then change and push promptly. With a pending merge, `change_password` rejects both the saved and proposed passwords and writes the chosen new key on top of the host commit.
 
 ### Check the remote feature
 
@@ -58,9 +73,31 @@ Install a C compiler for rustls's AWS-LC provider. Use the standard build tools 
 
 For an optional live check, set `JV_GITHUB_URL` to an empty private SHA-1 repository on github.com and `JV_GITHUB_TOKEN` to a token with contents read and write access. Run **`just github-check`**. It publishes synthetic data to `main`, downloads it and compares the commit and row. It leaves the backup on GitHub. Use separate empty repositories to check fine-grained and classic tokens. Remove the token from the environment afterwards.
 
+## Change a password
+
+Ask for the current password and check it by opening the vault separately. An unlocked handle alone can call `vault.change_password(new_password)?`, so the app must authorize the change. It accepts 1 to 1,024 bytes and rejects the current password. It cannot detect reuse of an earlier password. A plain vault returns `AccessMismatch`. To encrypt plain data, copy its rows to a new encrypted vault.
+
+The call saves all pending edits and schema upgrades in one commit, even for an empty vault. It generates a new data key and encrypts every row again. Allow time and space for a full save. Edits made after the snapshot stay unsaved. On success, the same handle uses the new key.
+
+**Warn the user before confirming.** The old password still opens earlier versions, including history on this device, the host and backups. To remove that history, create a new vault and delete the old copies. An old password can also open a backup from before the change. A successful open cannot prove freshness.
+
+After device theft, revoke its access to the Git host first. With the old password and host access, someone could publish forged edits or change the password first. If that happens, ask the host operator to restore a trusted version or back up your trusted local vault to a new empty repository.
+
+### Recover from an interrupted password change
+
+Record `head()` before calling. On `Conflict`, keep both versions and compare them. The other writer may have changed the password. After a crash, try the new password and then the old one. A failed change can leave unreferenced encrypted objects for Git garbage collection.
+
+After `Io`, keep the original handle open and pause further edits.
+
+1. If its head advanced, the change landed but the last flush failed. Retry `save()` on that handle.
+2. Otherwise open the vault separately with the new password, then try the old password if needed. If neither works, keep the original handle and retry opening later.
+3. If both heads match, close the second handle and retry `change_password` on the original. A plain save would keep the old password.
+4. If they differ, compare **both live views** across all collections. An edit that returned a row to its original value during the call can leave `changes()` empty. If yours is the only writer, apply the original view's differing rows and deletions as a batch on the reopened vault. Otherwise let the user choose.
+5. Save the reopened vault before closing the original. If only the old password worked, change the password on the reopened vault too.
+
 ## Planned sync server
 
-`jvd` will be a sync server that speaks Git smart HTTPS and stores each user vault as a Git repository. It will issue one access key per device and vault; each browser counts as a device. It will handle Git objects and access checks without decoding user records or needing the vault password. Desktop apps will be able to sync through `jvd` or another Git host. Browser apps will read and write through `jvd` while keeping the open vault in memory. None of this is in v0.1; password changes are also unavailable.
+`jvd` will be a sync server that speaks Git smart HTTPS and stores each user vault as a Git repository. It will issue one access key per device and vault; each browser counts as a device. It will handle Git objects and access checks without decoding user records or needing the vault password. Desktop apps will be able to sync through `jvd` or another Git host. Browser apps will read and write through `jvd` while keeping the open vault in memory. None of this is in v0.1.
 
 ## Keep your data safe
 

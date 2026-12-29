@@ -15,6 +15,7 @@ thread_local! {
     static POINT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 }
 pub(crate) fn before_sync(path: &Path) -> Result<(), VaultError> {
+    hit("object-sync")?;
     if FAIL_SYNC.with_borrow(|p| p.as_deref() == Some(path)) {
         FAIL_SYNC.take();
         return Err(Io(io::ErrorKind::StorageFull));
@@ -202,7 +203,10 @@ fn worker() {
     std::io::stdin().read_line(&mut line).unwrap();
     let (token, stop) = line.trim().split_once(' ').unwrap();
     assert_eq!(std::fs::read_to_string("launch").unwrap(), token);
+    let (mode, stop) = stop.split_once(' ').unwrap();
     let point = match stop {
+        "object-sync" => "object-sync",
+        "published" => "published",
         "rename" => "rename",
         "objects" => "objects",
         "prepared" => "prepared",
@@ -218,7 +222,11 @@ fn worker() {
         panic!("lost supervisor")
     });
     let path = Path::new("v");
-    if point == "rename" {
+    if mode == "rotate" {
+        let v = Vault::open(path, schema(), Options::password("old".into())).unwrap();
+        edit(&v, "B");
+        v.change_password("new".into()).unwrap();
+    } else if point == "rename" {
         create(path);
     } else {
         let v = open(path);
@@ -230,70 +238,87 @@ fn worker() {
 #[test]
 fn interrupted() {
     for point in ["rename", "objects", "prepared", "flush"] {
-        let scratch = tempfile::tempdir().unwrap();
-        let p = scratch.path().join("v");
-        if point != "rename" {
-            let v = create(&p);
-            edit(&v, "A");
-            v.save().unwrap();
-        }
-        let token = crate::serialization::hex(getrandom::u64().unwrap().to_be_bytes());
-        std::fs::write(scratch.path().join("launch"), &token).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "vault::faults::worker",
-                "--ignored",
-                "--nocapture",
-            ])
-            .current_dir(scratch.path())
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "core.bare")
-            .env("GIT_CONFIG_VALUE_0", "false")
-            .env("GIT_DIR", "absent")
-            .env("GIT_OBJECT_DIRECTORY", "other-objects")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut pipe = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
-                if line == "paused" {
-                    let _ = tx.send(());
-                }
-            }
-        });
-        writeln!(pipe, "{token} {point}").unwrap();
-        let paused = rx.recv_timeout(Duration::from_secs(15));
-        let concurrent = if point != "rename" && paused.is_ok() {
-            let v = open(&p);
-            edit(&v, "local");
-            Some((v.save(), v.discard(), v.changes().is_empty()))
-        } else {
-            None
-        };
-        let killed = child.kill();
-        let status = child.wait().unwrap();
-        reader.join().unwrap();
-        assert!(!status.success());
-        paused.unwrap();
-        killed.unwrap();
-        if point == "rename" {
-            assert!(!p.exists());
-            create(&p);
-        } else {
-            assert_eq!(concurrent, Some((Err(Busy), Ok(()), true)));
-            assert_eq!(p.join("refs/heads/main.lock").exists(), point == "prepared");
-            check(&open(&p), if point == "flush" { "B" } else { "A" });
-        }
-        let v = open(&p);
-        edit(&v, "C");
-        v.save().unwrap();
-        check(&open(&p), "C");
+        interrupt("save", point);
     }
+}
+
+#[test]
+fn interrupted_rotation() {
+    for point in ["objects", "object-sync", "prepared", "published", "flush"] {
+        interrupt("rotate", point);
+    }
+}
+
+fn interrupt(mode: &str, point: &str) {
+    let rotate = mode == "rotate";
+    let scratch = tempfile::tempdir().unwrap();
+    let p = scratch.path().join("v");
+    if point != "rename" {
+        let v = if rotate { encrypted(&p) } else { create(&p) };
+        edit(&v, "A");
+        v.save().unwrap();
+    }
+    let token = crate::serialization::hex(getrandom::u64().unwrap().to_be_bytes());
+    std::fs::write(scratch.path().join("launch"), &token).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "vault::faults::worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(scratch.path())
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.bare")
+        .env("GIT_CONFIG_VALUE_0", "false")
+        .env("GIT_DIR", "absent")
+        .env("GIT_OBJECT_DIRECTORY", "other-objects")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line == "paused" {
+                let _ = tx.send(());
+            }
+        }
+    });
+    writeln!(pipe, "{token} {mode} {point}").unwrap();
+    let paused = rx.recv_timeout(Duration::from_secs(15));
+    let concurrent = if !rotate && point != "rename" && paused.is_ok() {
+        let v = open(&p);
+        edit(&v, "local");
+        Some((v.save(), v.discard(), v.changes().is_empty()))
+    } else {
+        None
+    };
+    let killed = child.kill();
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    assert!(!status.success());
+    paused.unwrap();
+    killed.unwrap();
+    if rotate {
+        let switched = matches!(point, "published" | "flush");
+        check(&reopen(&p, switched), if switched { "B" } else { "A" });
+        return;
+    }
+    if point == "rename" {
+        assert!(!p.exists());
+        create(&p);
+    } else {
+        assert_eq!(concurrent, Some((Err(Busy), Ok(()), true)));
+        assert_eq!(p.join("refs/heads/main.lock").exists(), point == "prepared");
+        check(&open(&p), if point == "flush" { "B" } else { "A" });
+    }
+    let v = open(&p);
+    edit(&v, "C");
+    v.save().unwrap();
+    check(&open(&p), "C");
 }
 
 #[test]
@@ -541,4 +566,158 @@ fn reused_readonly_object_keeps_its_attributes() {
     assert_eq!(FAIL_SYNC.take().as_ref(), Some(&path));
     assert!(path.metadata().unwrap().permissions().readonly());
     check(&open(&p), "first");
+}
+
+fn encrypted(path: &Path) -> Vault {
+    Vault::create(
+        path,
+        schema(),
+        Options::password("old".into()),
+        ObjectFormat::Sha256,
+    )
+    .unwrap()
+}
+
+fn reopen(path: &Path, rotated: bool) -> Vault {
+    let (right, wrong) = if rotated {
+        ("new", "old")
+    } else {
+        ("old", "new")
+    };
+    let attempt = |s: &str| Vault::open(path, schema(), Options::password(s.into()));
+    assert!(matches!(attempt(wrong), Err(Password)));
+    attempt(right).unwrap()
+}
+
+#[test]
+fn rotation_failures_before_switch() {
+    for point in ["objects", "object-sync", "prepared"] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v");
+        let v = encrypted(&p);
+        edit(&v, "A");
+        let prior = v.save().unwrap();
+        edit(&v, "B");
+        at(point, || Err(Io(io::ErrorKind::StorageFull)));
+        assert_eq!(
+            v.change_password("new".into()),
+            Err(Io(io::ErrorKind::StorageFull))
+        );
+        assert_eq!(v.head(), prior);
+        assert_eq!(v.changes(), vec![put("a", "B")]);
+        let disk = reopen(&p, false);
+        assert_eq!(disk.head(), prior);
+        check(&disk, "A");
+        drop(disk);
+        let retry = point == "prepared";
+        if retry {
+            v.change_password("new".into()).unwrap();
+        } else {
+            v.save().unwrap();
+        }
+        check(&reopen(&p, retry), "B");
+    }
+}
+
+#[test]
+fn rotation_after_switch_before_acknowledgement() {
+    for last in ["B", "C", "A"] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v");
+        let v = Arc::new(encrypted(&p));
+        edit(&v, "A");
+        let prior = v.save().unwrap();
+        edit(&v, "B");
+        let live = v.clone();
+        at("published", move || {
+            if last != "B" {
+                edit(&live, last);
+            }
+            Err(Io(io::ErrorKind::Other))
+        });
+        assert_eq!(
+            v.change_password("new".into()),
+            Err(Io(io::ErrorKind::Other))
+        );
+        assert_eq!(v.head(), prior);
+        let expected = if last == "A" {
+            vec![]
+        } else {
+            vec![put("a", last)]
+        };
+        assert_eq!(v.changes(), expected);
+        let landed = open_repo(&p).unwrap().1;
+        assert_eq!(v.save(), Err(Conflict));
+        let disk = reopen(&p, true);
+        assert_eq!(disk.head(), landed);
+        assert_ne!(disk.head(), prior);
+        check(&disk, "B");
+        check(&v, last);
+        if last == "B" {
+            continue;
+        }
+        // Recover the user's live row even when changes() is empty.
+        let row = |v: &Vault| {
+            v.db()
+                .view()
+                .collection("items")
+                .unwrap()
+                .get("a")
+                .unwrap()
+                .unwrap()
+        };
+        assert_ne!(row(&v), row(&disk));
+        disk.db()
+            .apply(
+                disk.db().view().revision(),
+                vec![Edit::put("items", row(&v))],
+            )
+            .unwrap();
+        disk.save().unwrap();
+        check(&reopen(&p, true), last);
+    }
+}
+
+#[test]
+fn rotation_final_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("v");
+    let v = encrypted(&p);
+    edit(&v, "A");
+    let prior = v.head();
+    at("flush", || Err(Io(io::ErrorKind::StorageFull)));
+    assert_eq!(
+        v.change_password("new".into()),
+        Err(Io(io::ErrorKind::StorageFull))
+    );
+    let head = v.head();
+    assert_ne!(head, prior);
+    assert!(v.changes().is_empty());
+    assert_eq!(v.save(), Ok(head));
+    check(&reopen(&p, true), "A");
+    edit(&v, "B");
+    v.discard().unwrap();
+    check(&v, "A");
+    edit(&v, "C");
+    v.save().unwrap();
+    check(&reopen(&p, true), "C");
+}
+
+#[test]
+fn rotation_keeps_later_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("v");
+    let v = Arc::new(encrypted(&p));
+    edit(&v, "A");
+    let other = v.clone();
+    at("prepared", move || {
+        assert_eq!(other.change_password("next".into()), Err(Busy));
+        edit(&other, "B");
+        Ok(())
+    });
+    v.change_password("new".into()).unwrap();
+    check(&reopen(&p, true), "A");
+    assert_eq!(v.changes(), vec![put("a", "B")]);
+    v.save().unwrap();
+    check(&reopen(&p, true), "B");
 }

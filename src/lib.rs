@@ -272,3 +272,10 @@ impl Collection {
 
 #[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
 pub use git::remote::Remote;
+
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+mod merge;
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+pub use merge::RowConflict;
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+pub use vault::Incoming;

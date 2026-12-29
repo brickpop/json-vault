@@ -201,7 +201,7 @@ pub(super) fn count(
     Ok(())
 }
 
-pub(super) fn index(path: &Path, hash: gix::hash::Kind, max: usize) -> Result<()> {
+pub(super) fn index(path: &Path, hash: gix::hash::Kind, max: usize) -> Result<std::path::PathBuf> {
     let mut source = BufReader::new(File::open(path)?);
     count(&mut source, hash, max as u64, UNPACKED)?;
     source.rewind()?;
@@ -242,5 +242,5 @@ pub(super) fn index(path: &Path, hash: gix::hash::Kind, max: usize) -> Result<()
     let base = path.with_file_name(format!("pack-{}", result.data_hash));
     fs::rename(path, base.with_extension("pack"))?;
     fs::rename(idx, base.with_extension("idx"))?;
-    Ok(())
+    Ok(base)
 }

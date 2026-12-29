@@ -18,6 +18,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 mod count;
+mod fetch;
+pub(crate) use fetch::Fetched;
 mod pack;
 use count::{Budget, Counted};
 
@@ -197,29 +199,40 @@ impl Remote {
     }
 
     pub(crate) fn download(&self, path: &Path, max: usize) -> Result<()> {
-        let mut connection = self.connect(Service::UploadPack)?;
+        let connection = self.connect(Service::UploadPack)?;
         let id = connection.head.ok_or(NotFound)?;
-        let format = match id.kind() {
-            gix::hash::Kind::Sha1 => ObjectFormat::Sha1,
-            gix::hash::Kind::Sha256 => ObjectFormat::Sha256,
-            _ => return Err(Unsupported),
-        };
-        let repo = init(path, format, max)?;
-        let objects = repo.git_dir().join("objects/pack");
-        fs::create_dir_all(&objects)?;
-        let incoming = objects.join("incoming");
-        let mut file = File::create_new(&incoming)?;
-        connection.receive(id, &mut file)?;
-        drop(connection);
-        drop(file);
-        pack::index(&incoming, id.kind(), max)?;
-        drop(repo);
+        receive_pack(connection, id, path, max, &[])?;
         let repo = options(max).open(path).map_err(io_error)?;
         pack::History::walk(&repo, id, None, max)?;
         repo.reference(MAIN, id, PreviousValue::MustNotExist, "Download")
             .map_err(io_error)?;
         Ok(())
     }
+}
+
+fn receive_pack(
+    mut connection: Connection,
+    id: ObjectId,
+    path: &Path,
+    max: usize,
+    have: &[ObjectId],
+) -> Result<std::path::PathBuf> {
+    let format = match id.kind() {
+        gix::hash::Kind::Sha1 => ObjectFormat::Sha1,
+        gix::hash::Kind::Sha256 => ObjectFormat::Sha256,
+        _ => return Err(Unsupported),
+    };
+    let repo = init(path, format, max)?;
+    let objects = repo.git_dir().join("objects/pack");
+    fs::create_dir_all(&objects)?;
+    let incoming = objects.join("incoming");
+    let mut file = File::create_new(&incoming)?;
+    connection.receive(id, &mut file, have)?;
+    drop(connection);
+    drop(file);
+    let pack = pack::index(&incoming, id.kind(), max)?;
+    drop(repo);
+    Ok(pack)
 }
 
 impl Connection {
@@ -274,7 +287,7 @@ impl Connection {
         }
     }
 
-    fn receive(&mut self, head: ObjectId, file: &mut File) -> Result<()> {
+    fn receive(&mut self, head: ObjectId, file: &mut File, have: &[ObjectId]) -> Result<()> {
         let mut req = self
             .wire
             .request(
@@ -285,12 +298,35 @@ impl Connection {
             .map_err(|_| self.budget.error())?;
         req.write_all(format!("want {head} side-band-64k ofs-delta no-progress").as_bytes())?;
         req.write_message(MessageKind::Flush)?;
+        for id in have {
+            req.write_all(format!("have {id}").as_bytes())?;
+        }
         let mut reply = req.into_read()?;
-        let mut status = String::new();
-        reply
-            .readline_str(&mut status)
-            .map_err(|_| self.budget.error())?;
-        if status.trim_end() != "NAK" {
+        let mut ack = false;
+        for _ in 0..=have.len() {
+            let line = reply
+                .peek_data_line()
+                .and_then(|r| r.ok()?.ok())
+                .ok_or_else(|| self.budget.error())?;
+            if !line.starts_with(b"ACK ") && line != b"NAK\n" {
+                break;
+            }
+            let mut status = String::new();
+            reply
+                .readline_str(&mut status)
+                .map_err(|_| self.budget.error())?;
+            if status.trim_end() == "NAK" {
+                ack = true;
+                break;
+            }
+            let id = ObjectId::from_hex(status[4..].trim_end().as_bytes())
+                .map_err(|_| self.budget.error())?;
+            if !have.contains(&id) {
+                return Err(self.budget.error());
+            }
+            ack = true;
+        }
+        if !ack {
             return Err(self.budget.error());
         }
         reply.set_progress_handler(Some(Box::new(|_, _| std::ops::ControlFlow::Continue(()))));

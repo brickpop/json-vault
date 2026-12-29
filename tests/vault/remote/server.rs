@@ -20,6 +20,9 @@ struct State {
     pack: std::sync::Mutex<Option<Vec<u8>>>,
     upload: AtomicUsize,
     posts: AtomicUsize,
+    full: AtomicBool,
+    download: AtomicUsize,
+    requests: AtomicUsize,
     competitor: std::sync::Mutex<Option<std::path::PathBuf>>,
     status: AtomicU16,
     stop: AtomicBool,
@@ -78,6 +81,18 @@ impl Host {
             .unwrap()
             .trim()
             .into()
+    }
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+    pub fn ignore_have(&self) {
+        self.state.full.store(true, SeqCst);
+    }
+    pub fn requests(&self) -> usize {
+        self.state.requests.load(SeqCst)
+    }
+    pub fn received(&self) -> usize {
+        self.state.download.load(SeqCst)
     }
     pub fn posts(&self) -> usize {
         self.state.posts.load(SeqCst)
@@ -225,6 +240,15 @@ fn serve(mut stream: TcpStream, root: &Path, state: &State) {
     if path.ends_with("git-receive-pack") && state.refusal.swap(false, SeqCst) {
         return refuse(stream);
     }
+    let download = method == "POST" && path.ends_with("git-upload-pack");
+    if download {
+        state.requests.fetch_add(1, SeqCst);
+    }
+    if download && state.full.swap(false, SeqCst) {
+        let first = body.windows(5).position(|s| s == b"have ").unwrap() - 4;
+        body.truncate(first);
+        body.extend_from_slice(b"0009done\n");
+    }
     let mut git = Command::new("git")
         .arg("http-backend")
         .env("GIT_PROJECT_ROOT", root)
@@ -247,6 +271,9 @@ fn serve(mut stream: TcpStream, root: &Path, state: &State) {
     let reply = git.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
     assert!(reply.status.success());
+    if download {
+        state.download.store(reply.stdout.len(), SeqCst);
+    }
     if method == "POST" && state.race.swap(false, SeqCst) {
         return refuse(stream);
     }
@@ -267,4 +294,37 @@ fn serve(mut stream: TcpStream, root: &Path, state: &State) {
 fn refuse(mut stream: TcpStream) {
     let message = "ng refs/heads/main denied\n";
     write!(stream,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-receive-pack-result\r\n\r\n000eunpack ok\n{:04x}{message}0000",message.len()+4).unwrap();
+}
+
+impl Host {
+    // Put another vault's tree on top of the original shared history.
+    pub fn graft(&self, source: &Path) {
+        let dir = self.root.path().join("v.git");
+        git(&dir, &["fetch", source.to_str().unwrap(), "main"]);
+        let commit = git(
+            &dir,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit-tree",
+                "FETCH_HEAD^{tree}",
+                "-p",
+                "main",
+                "-m",
+                "fixture",
+            ],
+        );
+        git(
+            &dir,
+            &[
+                "update-ref",
+                "refs/heads/main",
+                std::str::from_utf8(&commit).unwrap().trim(),
+            ],
+        );
+    }
 }

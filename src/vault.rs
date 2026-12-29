@@ -48,6 +48,15 @@ pub enum VaultError {
     /// The host refused access or the repository does not exist.
     #[cfg(feature = "remote")]
     Denied,
+    /// No shared history, or the host no longer contains the merged version.
+    #[cfg(feature = "remote")]
+    Unrelated,
+    /// Fetch again because the handle or its live rows changed.
+    #[cfg(feature = "remote")]
+    Stale,
+    /// Supply a Put or Delete for every conflict and every overridden incoming change.
+    #[cfg(feature = "remote")]
+    Unresolved,
     /// The destination has a different history or newer commits.
     Conflict,
     /// A save or edit is in progress. Try again later.
@@ -56,7 +65,7 @@ pub enum VaultError {
     Exists,
     /// Repository or main branch not found.
     NotFound,
-    /// Wrong password or password outside 1 to 1,024 bytes.
+    /// Wrong password, current password reused or password outside 1 to 1,024 bytes.
     Password,
     /// Access mode does not match the vault.
     AccessMismatch,
@@ -64,7 +73,7 @@ pub enum VaultError {
     NewerVault,
     /// Open and save with an earlier release first.
     OlderVault,
-    /// Schema mismatch or upgrade failure.
+    /// Invalid schema, upgrade or merged rows.
     Schema(Error),
     /// Invalid limits or vault exceeds limits.
     Limits,
@@ -85,12 +94,22 @@ impl std::fmt::Display for VaultError {
             Self::Exists => "The destination already exists",
             #[cfg(feature = "remote")]
             Self::Denied => "Remote access denied or repository not found",
+            #[cfg(feature = "remote")]
+            Self::Unrelated => "No shared history or the merged version is missing",
+            #[cfg(feature = "remote")]
+            Self::Stale => "The vault changed. Fetch again",
+            #[cfg(feature = "remote")]
+            Self::Unresolved => {
+                "Choose a whole row or deletion for each conflict or overridden incoming change"
+            }
             Self::NotFound => "Repository or main branch not found",
-            Self::Password => "Wrong password or password outside 1 to 1,024 bytes",
+            Self::Password => {
+                "Wrong password, current password reused or password outside 1 to 1,024 bytes"
+            }
             Self::AccessMismatch => "Access mode does not match the vault",
             Self::NewerVault => "Update the app to open this newer vault",
             Self::OlderVault => "Open and save with an earlier release first",
-            Self::Schema(_) => "Schema mismatch or upgrade failure",
+            Self::Schema(_) => "Invalid schema, upgrade or merged rows",
             Self::Limits => "Invalid limits or vault exceeds limits",
             Self::Unsupported => "Unsupported repository layout or format",
             Self::Damaged => "Vault content failed verification",
@@ -124,14 +143,7 @@ impl From<io::Error> for VaultError {
 }
 
 fn changes(state: &State) -> Vec<Edit> {
-    state
-        .dirty
-        .iter()
-        .map(|key| match state.document(key) {
-            Some(doc) => Edit::put(&key.0, doc.clone()),
-            None => Edit::delete(&key.0, &key.1),
-        })
-        .collect()
+    state.dirty.iter().map(|key| state.edit(key)).collect()
 }
 impl Database {
     fn accept(&self, mut pinned: Snapshot) {
@@ -181,7 +193,15 @@ fn open_repo(path: &Path) -> Result<(git::Repository, CommitId), VaultError> {
     git::open(path, MAX_OBJECT)
 }
 
+#[cfg(feature = "remote")]
+mod incoming;
+#[cfg(feature = "remote")]
+pub use incoming::Incoming;
+
 struct Saved {
+    #[cfg(feature = "remote")]
+    pending: Option<Arc<incoming::Pending>>,
+    keys: Option<Arc<Keys>>,
     head: CommitId,
     digests: codec::Digests,
     upgrade: bool,
@@ -190,9 +210,10 @@ struct Saved {
 /// that write to this repository must run with every vault handle closed.
 /// An older, intact copy is valid. Authentication does not prove freshness.
 pub struct Vault {
+    #[cfg(feature = "remote")]
+    schema: DbSchema,
     path: PathBuf,
     db: Database,
-    keys: Option<Keys>,
     saved: RwLock<Saved>,
     operation: Mutex<()>,
 }
@@ -247,8 +268,9 @@ impl Vault {
     /// An empty remote can receive its first commit. On `Denied`, check the
     /// repository URL and token. If the reply is lost (`Io`), retry the same
     /// push. An identical remote head succeeds without another upload.
-    /// On `Conflict`, keep both copies. Download the remote to a separate
-    /// path and compare the histories before deciding what to keep.
+    /// On `Conflict`, call [Self::fetch], review the changes and conflicts,
+    /// then merge, save and retry. For unrelated histories, download the
+    /// remote to a separate path and compare the two copies.
     #[cfg(feature = "remote")]
     pub fn push(&self, remote: &crate::Remote) -> Result<CommitId, VaultError> {
         let head = self.head();
@@ -303,7 +325,7 @@ impl Vault {
         if path.symlink_metadata().is_ok() {
             return Err(Exists);
         }
-        let db = Database::memory_with_limits(schema, vec![], options.limits)?;
+        let db = Database::memory_with_limits(schema.clone(), vec![], options.limits)?;
         let keys = pass.map(Keys::new).transpose()?;
         let (files, digests) = codec::encode(keys.as_ref(), &db.view(), None, |_, _| Err(Damaged))?;
         let tmp = stage(parent)?;
@@ -313,9 +335,13 @@ impl Vault {
         install(tmp, &path)?;
         Ok(Self {
             path,
+            #[cfg(feature = "remote")]
+            schema,
             db,
-            keys,
             saved: RwLock::new(Saved {
+                #[cfg(feature = "remote")]
+                pending: None,
+                keys: keys.map(Arc::new),
                 head,
                 digests,
                 upgrade: false,
@@ -342,36 +368,49 @@ impl Vault {
         let root = git::Root::owned(&path)?;
         git::check_tree(&path)?;
         let (repo, head) = open_repo(&path)?;
-        let mut tree = git::snapshot(&repo, head)?;
+        let tree = git::snapshot(&repo, head)?;
         let manifest = tree.file(&repo, codec::HEADER, codec::MANIFEST)?;
         let parent = tree.parent.map(|p| p.to_string());
         let layout = codec::Layout::new(&manifest, pass, parent.as_deref())?;
         let upgrade = layout.version < schema.version;
-        let (db, digests) = layout.open(schema, limits, || {
-            tree.list(&repo, limits.rows, |name| {
+        let (db, digests) = Self::decode(&repo, tree, &layout, schema.clone(), limits)?;
+        let keys = layout.keys;
+        root.protect()?;
+        Ok(Self {
+            path,
+            #[cfg(feature = "remote")]
+            schema,
+            db,
+            saved: RwLock::new(Saved {
+                #[cfg(feature = "remote")]
+                pending: None,
+                keys: keys.map(Arc::new),
+                head,
+                digests,
+                upgrade,
+            }),
+            operation: Mutex::new(()),
+        })
+    }
+    fn decode(
+        repo: &git::Repository,
+        mut tree: git::SnapshotTree,
+        layout: &codec::Layout,
+        schema: DbSchema,
+        limits: crate::Limits,
+    ) -> Result<(Database, codec::Digests), VaultError> {
+        layout.open(schema, limits, || {
+            tree.list(repo, limits.rows, |name| {
                 layout.collections.contains_key(name)
             })?;
             layout.paths(tree.paths().filter(|s| s.as_str() != codec::HEADER))?;
             #[cfg(test)]
             faults::hit("rows")?;
             tree.files(
-                &repo,
+                repo,
                 codec::HEADER,
                 codec::stored_limit(limits.rows, layout.keys.is_some()),
             )
-        })?;
-        let keys = layout.keys;
-        root.protect()?;
-        Ok(Self {
-            path,
-            db,
-            keys,
-            saved: RwLock::new(Saved {
-                head,
-                digests,
-                upgrade,
-            }),
-            operation: Mutex::new(()),
         })
     }
     pub fn db(&self) -> &Database {
@@ -388,6 +427,8 @@ impl Vault {
     pub fn discard(&self) -> Result<(), VaultError> {
         let _op = crate::edit::reserve(&self.operation)?;
         let _writer = crate::edit::reserve(&self.db.0.writer)?;
+        #[cfg(feature = "remote")]
+        self.saved.write().unwrap().pending.take();
         let mut versions = self.db.0.versions.write().unwrap();
         let mut next = versions.base.as_ref().clone();
         next.revision = Revision::fresh();
@@ -402,6 +443,36 @@ impl Vault {
     /// a separately opened latest vault, then apply only the edits you choose.
     pub fn save(&self) -> Result<CommitId, VaultError> {
         let _op = crate::edit::reserve(&self.operation)?;
+        self.save_with(None)
+    }
+
+    /// Save this encrypted vault with a fresh data key and re-encrypt all rows.
+    /// The new password must be 1 to 1,024 bytes and differ from the current one.
+    /// The caller must authorize the change. Earlier commits still open with
+    /// their old passwords. Edits made after the snapshot stay unsaved.
+    ///
+    /// On `Io`, compare [Self::head] with its value before the call. If it
+    /// advanced, retry [Self::save] to flush. Otherwise keep this handle open
+    /// and reopen separately with the new password, then the old one if needed.
+    /// If heads match, retry the change. If they differ, reconcile both live
+    /// views before saving on the reopened handle. See the README for details.
+    pub fn change_password(&self, new: String) -> Result<CommitId, VaultError> {
+        let new = Zeroizing::new(new);
+        let _op = crate::edit::reserve(&self.operation)?;
+        let saved = self.saved.read().unwrap();
+        let current = saved.keys.as_deref().ok_or(AccessMismatch)?;
+        #[cfg(feature = "remote")]
+        if let Some(next) = saved.pending.as_ref().and_then(|p| p.next.as_deref())
+            && !current.same(next)
+        {
+            next.check_new(&new)?;
+        }
+        let keys = current.rotate(new)?;
+        drop(saved);
+        self.save_with(Some(keys))
+    }
+
+    fn save_with(&self, replacement: Option<Keys>) -> Result<CommitId, VaultError> {
         let _lock = git::lock(&self.path)?;
         let view = self.db.view();
         let (repo, head) = open_repo(&self.path)?;
@@ -409,28 +480,64 @@ impl Vault {
         if saved.head != head {
             return Err(Conflict);
         }
-        let mut tree = git::snapshot(&repo, head)?;
-        if view.0.dirty.is_empty() && !saved.upgrade {
+        #[cfg(feature = "remote")]
+        let pending = saved.pending.as_deref();
+        #[cfg(feature = "remote")]
+        let repo = if let Some(p) = pending {
+            p.pack.install(&repo, MAX_OBJECT)?
+        } else {
+            repo
+        };
+        let base = View(self.db.0.versions.read().unwrap().base.clone());
+        let source = (head, &base, &saved.digests, saved.upgrade);
+        #[cfg(feature = "remote")]
+        let source = pending.map_or(source, |p| (p.pack.head, &p.view, &p.digests, p.upgrade));
+        let (parent_id, base, digests, upgrade) = source;
+        let keys = saved.keys.clone();
+        #[cfg(feature = "remote")]
+        let keys = pending.map_or(keys, |p| p.next.clone());
+        let rewrite = upgrade || replacement.is_some();
+        #[cfg(feature = "remote")]
+        let rewrite = rewrite || pending.is_some_and(|p| p.rekey);
+        let keys = replacement.map(Arc::new).or(keys);
+        let mut tree = git::snapshot(&repo, parent_id)?;
+        if head == parent_id && view.0.dirty.is_empty() && !rewrite {
             return self.flush_head(head);
         }
-        tree.list(&repo, view.0.limits.rows, |name| {
-            saved.digests.contains_key(name)
-        })?;
-        let base = View(self.db.0.versions.read().unwrap().base.clone());
-        let parent = codec::Parent {
-            id: &head.to_string(),
-            view: &base,
-            digests: (!saved.upgrade).then_some(&saved.digests),
+        #[cfg(feature = "remote")]
+        let advance = pending.is_some() && !rewrite && view.0.same_rows(&base.0);
+        #[cfg(not(feature = "remote"))]
+        let advance = false;
+        let (head, digests) = if advance {
+            (
+                git::move_main(&repo, Some(head), parent_id)?,
+                digests.clone(),
+            )
+        } else {
+            tree.list(&repo, view.0.limits.rows, |name| digests.contains_key(name))?;
+            let parent = codec::Parent {
+                id: &parent_id.to_string(),
+                view: base,
+                digests: (!rewrite).then_some(digests),
+            };
+            let (files, digests) =
+                codec::encode(keys.as_deref(), &view, Some(parent), |name, max| {
+                    tree.file(&repo, name, max)
+                })?;
+            (
+                git::publish_on(&repo, Some(&tree), Some(head), &files)?,
+                digests,
+            )
         };
-        let (files, digests) =
-            codec::encode(self.keys.as_ref(), &view, Some(parent), |name, max| {
-                tree.file(&repo, name, max)
-            })?;
-        let head = git::publish(&repo, Some(&tree), &files)?;
+        #[cfg(test)]
+        faults::hit("published")?;
         drop(saved);
         let mut saved = self.saved.write().unwrap();
         self.db.accept(view.0);
         *saved = Saved {
+            keys,
+            #[cfg(feature = "remote")]
+            pending: None,
             head,
             digests,
             upgrade: false,

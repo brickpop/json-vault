@@ -543,3 +543,73 @@ mod scale;
 #[cfg(feature = "remote")]
 #[path = "vault/remote.rs"]
 mod remote;
+
+#[test]
+fn change_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = Vault::create(
+        &dir.path().join("plain"),
+        schema(),
+        Options::plain(),
+        ObjectFormat::Sha256,
+    )
+    .unwrap();
+    let head = plain.head();
+    assert_eq!(
+        plain.change_password("new".into()),
+        Err(VaultError::AccessMismatch)
+    );
+    assert_eq!(plain.head(), head);
+
+    let path = dir.path().join("vault");
+    let open = |pass: &str| Vault::open(&path, schema(), Options::password(pass.into()));
+    let v = Vault::create(
+        &path,
+        schema(),
+        Options::password("old".into()),
+        ObjectFormat::Sha1,
+    )
+    .unwrap();
+    let stale = open("old").unwrap();
+    let old = v.head();
+    let first = v.change_password("x".into()).unwrap();
+    assert_ne!(old, first);
+    assert_eq!(open("x").unwrap().head(), first);
+    assert!(matches!(open("old"), Err(VaultError::Password)));
+    assert_eq!(stale.save(), Err(VaultError::Conflict));
+    assert_eq!(
+        stale.change_password("other".into()),
+        Err(VaultError::Conflict)
+    );
+    put(&v, "pending");
+    let long = "é".repeat(512);
+    for invalid in [String::new(), "x".into(), format!("{long}x")] {
+        assert_eq!(v.change_password(invalid), Err(VaultError::Password));
+        assert_eq!(v.head(), first);
+        assert_eq!(v.changes().len(), 1);
+    }
+    assert_eq!(open("x").unwrap().head(), first);
+    let second = v.change_password(long.clone()).unwrap();
+    assert!(v.changes().is_empty());
+    assert_eq!(get(&open(&long).unwrap()), "pending");
+    assert!(matches!(open("x"), Err(VaultError::Password)));
+    assert_eq!(
+        git(&path, &["rev-list", "main"]),
+        format!("{second}\n{first}\n{old}\n").as_bytes()
+    );
+    git(
+        dir.path(),
+        &["clone", "--bare", "--no-hardlinks", "vault", "previous"],
+    );
+    let copy = dir.path().join("previous");
+    git(
+        &copy,
+        &["update-ref", "refs/heads/main", &first.to_string()],
+    );
+    assert_eq!(
+        Vault::open(&copy, schema(), Options::password("x".into()))
+            .unwrap()
+            .head(),
+        first
+    );
+}

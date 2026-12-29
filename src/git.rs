@@ -538,6 +538,15 @@ fn sync_object_path(path: &Path, _last: bool) -> Result<()> {
 }
 
 pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -> Result<CommitId> {
+    publish_on(repo, prior, prior.map(|t| t.head), files)
+}
+
+pub fn publish_on(
+    repo: &Repository,
+    prior: Option<&SnapshotTree>,
+    expected: Option<CommitId>,
+    files: &Files,
+) -> Result<CommitId> {
     let mut batch = Batch {
         repo,
         #[cfg(not(windows))]
@@ -622,11 +631,15 @@ pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -
             }
         }
     }
+    move_main(repo, expected, CommitId(commit))
+}
+
+pub fn move_main(repo: &Repository, prior: Option<CommitId>, next: CommitId) -> Result<CommitId> {
     let expected = match prior {
-        Some(tree) => PreviousValue::MustExistAndMatch(tree.head.0.into()),
+        Some(head) => PreviousValue::MustExistAndMatch(head.0.into()),
         None => PreviousValue::MustNotExist,
     };
-    let edit = RefEdit::update(MAIN.try_into().unwrap(), commit, expected, "Save");
+    let edit = RefEdit::update(MAIN.try_into().unwrap(), next.0, expected, "Save");
     use gix::lock::acquire::Fail;
     let stale = repo.git_dir().join(LOCK);
     if stale.try_exists()? {
@@ -641,7 +654,7 @@ pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -
                 .find_reference(MAIN)
                 .ok()
                 .and_then(|r| r.try_id().map(|id| CommitId(id.detach())))
-                != prior.map(|tree| tree.head)
+                != prior
             {
                 Conflict
             } else {
@@ -656,7 +669,7 @@ pub fn publish(repo: &Repository, prior: Option<&SnapshotTree>, files: &Files) -
     #[cfg(test)]
     crate::vault::faults::hit("prepared")?;
     tx.commit(None).map_err(io_error)?;
-    Ok(CommitId(commit))
+    Ok(next)
 }
 
 #[cfg(feature = "remote")]

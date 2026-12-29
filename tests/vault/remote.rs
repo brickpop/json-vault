@@ -371,3 +371,6 @@ fn competing_writer_wins_after_advertisement() {
     assert_eq!(local.head(), mine);
     assert_eq!(get(&local), "local");
 }
+
+#[path = "remote/merge.rs"]
+mod merge;

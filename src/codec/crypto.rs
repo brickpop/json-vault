@@ -16,7 +16,9 @@ pub(super) fn random<const N: usize>() -> Result<String> {
     fill(&mut bytes)?;
     Ok(hex(bytes))
 }
-pub(super) fn derive(password: Zeroizing<String>, salt: &str) -> Result<Secret> {
+pub(super) fn derive(password: &str, salt: &str) -> Result<Secret> {
+    #[cfg(all(test, feature = "remote"))]
+    DERIVATIONS.set(DERIVATIONS.get() + 1);
     let params = Params::new(65536, 3, 4, Some(32)).map_err(|_| Damaged)?;
     let mut key = Secret::default();
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)

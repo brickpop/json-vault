@@ -622,3 +622,36 @@ fn shared_history_and_fingerprint() {
         );
     }
 }
+
+#[test]
+fn password_change_commits_pending_upgrade_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v");
+    let v = Vault::create(&path, old(), options(true), ObjectFormat::Sha256).unwrap();
+    v.db()
+        .apply(
+            v.db().view().revision(),
+            vec![Edit::put("old", json!({"key":"a","v":"yes","text":"old"}))],
+        )
+        .unwrap();
+    let prior = v.save().unwrap();
+    let v = Vault::open(&path, newer(2), options(true)).unwrap();
+    let next = v.change_password("new".into()).unwrap();
+    let (repo, head) = open_repo(&path).unwrap();
+    assert_eq!(head, next);
+    assert_eq!(git::snapshot(&repo, head).unwrap().parent, Some(prior));
+    let fresh = Vault::open(&path, newer(2), Options::password("new".into())).unwrap();
+    assert_eq!(
+        fresh
+            .db()
+            .view()
+            .collection("items")
+            .unwrap()
+            .get("a")
+            .unwrap()
+            .unwrap()["flag"],
+        true
+    );
+    assert_eq!(fresh.save(), Ok(next));
+    assert_eq!(v.save(), Ok(next));
+}

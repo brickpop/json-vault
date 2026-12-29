@@ -223,7 +223,7 @@ fn download_timeout_resets_on_progress_and_stops_a_stalled_pack() {
     let mut conn = remote.connect(Service::UploadPack).unwrap();
     let start = std::time::Instant::now();
     assert!(matches!(
-        conn.receive(conn.head.unwrap(), &mut file),
+        conn.receive(conn.head.unwrap(), &mut file, &[]),
         Err(Io(_))
     ));
     assert_eq!(file.metadata().unwrap().len(), 4);
@@ -235,5 +235,56 @@ fn download_timeout_resets_on_progress_and_stops_a_stalled_pack() {
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     );
     finish.send(()).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn unrelated_fetch_skips_derivation() {
+    use crate::{DbSchema, Model, Options, Type, Vault, codec::DERIVATIONS};
+    let dir = tempfile::tempdir().unwrap();
+    let create = |name: &str| {
+        let schema = DbSchema::new(1)
+            .add_model(Model::closed("items").primary_key("id", Type::Text))
+            .build()
+            .unwrap();
+        Vault::create(
+            &dir.path().join(name),
+            schema,
+            Options::password(name.into()),
+            ObjectFormat::Sha1,
+        )
+        .unwrap()
+    };
+    let local = create("local");
+    DERIVATIONS.set(0);
+    let head = create("foreign").head();
+    assert_eq!(DERIVATIONS.get(), 1);
+    let (repo, _) = open(&dir.path().join("foreign"), 1 << 20).unwrap();
+    let mut bytes = Vec::new();
+    pack::History::walk(&repo, head.0, None, 1 << 20)
+        .unwrap()
+        .write(&repo, &mut bytes, 1 << 20)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = Remote::new(
+        &format!("http://{}/v", listener.local_addr().unwrap()),
+        "test",
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        let ad = format!("{head} refs/heads/main\0side-band-64k object-format=sha1\n");
+        write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n\r\n001e# service=git-upload-pack\n0000{:04x}{ad}0000",ad.len()+4).unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-upload-pack-result\r\n\r\n0008NAK\n{:04x}\x01",bytes.len()+5).unwrap();
+        socket.write_all(&bytes).unwrap();
+        socket.write_all(b"0000").unwrap();
+    });
+    DERIVATIONS.set(0);
+    assert!(matches!(local.fetch(&remote, &["foreign"]), Err(Unrelated)));
+    assert_eq!(DERIVATIONS.get(), 0);
     server.join().unwrap();
 }

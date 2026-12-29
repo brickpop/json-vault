@@ -43,6 +43,27 @@ pub enum Edit {
     },
 }
 impl Edit {
+    pub(crate) fn key(&self, state: &State) -> Result<Key, Error> {
+        let name = match self {
+            Edit::Put { collection, .. }
+            | Edit::Update { collection, .. }
+            | Edit::Delete { collection, .. } => collection.clone(),
+        };
+        let table = state.tables.get(&name).ok_or(Error::Collection)?;
+        let id = match self {
+            Edit::Put { document, .. } => document
+                .get(&table.model.id)
+                .and_then(Document::as_str)
+                .ok_or(Error::Document)?,
+            Edit::Update { id, .. } | Edit::Delete { id, .. } => id,
+        }
+        .to_owned();
+        if matches!(self, Edit::Put { .. }) {
+            check_id(&id)?;
+        }
+        Ok((name, id))
+    }
+
     /// Insert a row or replace the whole row with the same primary key.
     pub fn put(collection: &str, document: Document) -> Self {
         Self::Put {
@@ -92,11 +113,22 @@ impl Database {
                 revision: base,
             });
         }
+        self.publish(&current, changes, budget)
+    }
+
+    // The caller holds the writer reservation and checked the base revision.
+    pub(crate) fn publish(
+        &self,
+        current: &crate::Snapshot,
+        changes: Changes,
+        budget: Budget,
+    ) -> Result<Outcome, Error> {
+        let changed = changes.len();
         let mut next = current.stage(&changes, budget)?;
         // A save can replace the baseline during a callback or while staging.
         // Only this writer can change the live rows.
         let mut versions = self.0.versions.write().unwrap();
-        if !Arc::ptr_eq(&current, &versions.live) {
+        if !Arc::ptr_eq(current, &versions.live) {
             next.dirty.clone_from(&versions.live.dirty);
         }
         for key in changes.keys() {
@@ -129,6 +161,14 @@ pub(super) fn reserve(
 }
 
 impl State {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn edit(&self, key: &Key) -> Edit {
+        match self.document(key) {
+            Some(doc) => Edit::put(&key.0, doc.clone()),
+            None => Edit::delete(&key.0, &key.1),
+        }
+    }
+
     pub(super) fn document(&self, (name, id): &Key) -> Option<&Document> {
         self.tables[name].rows.get(id.as_str()).map(|r| &r.document)
     }
@@ -169,24 +209,9 @@ impl State {
         let mut output = Budget::default();
         for edit in edits {
             let edit = edit?;
-            let name = match &edit {
-                Edit::Put { collection, .. }
-                | Edit::Update { collection, .. }
-                | Edit::Delete { collection, .. } => collection.clone(),
-            };
-            let table = self.tables.get(&name).ok_or(Error::Collection)?;
-            let id = match &edit {
-                Edit::Put { document, .. } => document
-                    .get(&table.model.id)
-                    .and_then(Document::as_str)
-                    .ok_or(Error::Document)?,
-                Edit::Update { id, .. } | Edit::Delete { id, .. } => id,
-            }
-            .to_owned();
-            if matches!(&edit, Edit::Put { .. }) {
-                check_id(&id)?;
-            }
-            let key = (name, id.clone());
+            let key = edit.key(self)?;
+            let table = &self.tables[&key.0];
+            let id = &key.1;
             if !seen.insert(key.clone()) {
                 return Err(Error::Duplicate);
             }
