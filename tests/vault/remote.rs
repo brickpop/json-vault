@@ -349,11 +349,12 @@ fn https_proxy_sees_only_the_tunnel() {
         }
         panic!("incomplete CONNECT");
     });
+    let url = format!("http://{addr}");
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "remote::https_proxy_sees_only_the_tunnel"])
         .env(CHILD, "1")
-        .env("HTTPS_PROXY", format!("http://{addr}"))
-        .env_remove("https_proxy")
+        .env("HTTPS_PROXY", &url)
+        .env("https_proxy", &url)
         .env("no_proxy", "")
         .env("NO_PROXY", "")
         .output()
