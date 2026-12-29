@@ -10,6 +10,10 @@ Choose JSON Vault when an app owns a bounded set of JSON records, needs exact sc
 
 Passwords seal row bodies; collection names, row IDs, manifest metadata, Git commits and file sizes remain visible. A plain vault is readable by its Git host. Encryption does not prove a remote copy is the newest. See [protection and format details](reference.md#open-file-format).
 
+Plain vault content and device keys rely on TLS in transit; have your proxy offer the hybrid post-quantum group X25519MLKEM768 (negotiation is best effort), and prefer encrypted vaults for long-lived data.
+
+Store money as `Type::Decimal` strings (for example, `"12.34"`): JavaScript numbers lose integer precision above 2^53.
+
 ## Why JSON Vault
 
 - **Save offline on desktop and sync later.** Git keeps history with the data, including deleted rows.

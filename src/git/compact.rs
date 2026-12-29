@@ -165,7 +165,9 @@ fn remove_pack(dir: &Path, name: &str) -> Result<()> {
     }
     remove(&dir.join(format!("{name}.pack")))
 }
+// Windows only: clear the read-only attribute before deletion or rename.
 #[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
 fn writable(path: &Path) -> Result<()> {
     let mut mode = path.metadata()?.permissions();
     if mode.readonly() {
