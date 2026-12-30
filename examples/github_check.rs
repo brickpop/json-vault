@@ -35,13 +35,15 @@ fn run(remote: &Remote) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use zeroize::Zeroizing;
-    let url = std::env::var("JV_GITHUB_URL").map_err(|_| "Set JV_GITHUB_URL")?;
+    let url = std::env::var("LSONDB_GITHUB_URL").map_err(|_| "Set LSONDB_GITHUB_URL")?;
     if !url.starts_with("https://github.com/") {
         return Err("Use an HTTPS repository URL on github.com".into());
     }
-    let key = Zeroizing::new(std::env::var("JV_GITHUB_TOKEN").map_err(|_| "Set JV_GITHUB_TOKEN")?);
+    let key = Zeroizing::new(
+        std::env::var("LSONDB_GITHUB_TOKEN").map_err(|_| "Set LSONDB_GITHUB_TOKEN")?,
+    );
     if key.is_empty() {
-        return Err("Empty JV_GITHUB_TOKEN".into());
+        return Err("Empty LSONDB_GITHUB_TOKEN".into());
     }
     let remote = Remote::new(&url, &key)?;
     drop(key);

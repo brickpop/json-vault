@@ -8,7 +8,7 @@ fn books(count: usize, padding: usize) -> Database {
         .required("genre", Type::Text)
         .index("genre")
         .required("title", Type::Text)
-        .required_reference("parent", "books")
+        .required("parent", Type::reference("books"))
         .index("parent");
     let schema = DbSchema::new(1).add_model(model).build().unwrap();
     let rows = (0..count + 30)

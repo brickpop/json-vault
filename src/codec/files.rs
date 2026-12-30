@@ -58,7 +58,7 @@ impl Layout {
         schema: DbSchema,
         limits: Limits,
         read_files: impl FnOnce() -> Result<BTreeMap<String, Vec<u8>>>,
-    ) -> Result<(Database, Digests)> {
+    ) -> Result<(Load, Digests)> {
         let mut load = Load::new(schema, limits, self.version, &self.binding)?;
         require(self.collections.keys().eq(load.state.tables.keys()))?;
         let mut files = read_files()?;
@@ -92,7 +92,7 @@ impl Layout {
             }
         }
         require(files.is_empty())?;
-        Ok((load.finish()?, digests))
+        Ok((load, digests))
     }
 }
 

@@ -89,7 +89,7 @@ fn long_indexed_values_match_nothing() -> Result<(), Error> {
     let id = "界".repeat(85) + "a";
     let model = Model::closed("nodes")
         .primary_key("id", Type::Text)
-        .required_reference(&name, "nodes")
+        .required(&name, Type::reference("nodes"))
         .index(&name);
     let schema = DbSchema::new(1).add_model(model).build()?;
     let node = json!({"id": id, (&name): id});

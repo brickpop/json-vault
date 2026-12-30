@@ -134,7 +134,7 @@ fn resizing_only_a_title_crosses_the_selection_limit_both_ways() -> Result<(), E
 fn unindexed_incoming_links_are_checked_in_the_final_state() -> Result<(), Error> {
     let node = Model::closed("nodes")
         .primary_key("id", Type::Text)
-        .required_reference("parent", "nodes");
+        .required("parent", Type::reference("nodes"));
     let schema = DbSchema::new(1).add_model(node).build()?;
     let db = Database::memory(
         schema,

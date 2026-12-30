@@ -251,7 +251,7 @@ fn optional_reference_and_nested_defaults_upgrade_without_callback() {
     let second = DbSchema::from(&first)
         .version(2)
         .change_model("items", |m| {
-            m.optional_reference("account", "accounts")
+            m.optional("account", Type::reference("accounts"))
                 .required(
                     "details",
                     Type::closed_object().optional("date", Type::Date),
@@ -306,7 +306,7 @@ fn making_a_reference_optional_keeps_its_target_checks() {
         .add_model(
             Model::closed("items")
                 .primary_key("id", Type::Text)
-                .required_reference("account", "accounts"),
+                .required("account", Type::reference("accounts")),
         )
         .build()
         .unwrap();

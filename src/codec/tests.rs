@@ -9,7 +9,7 @@ fn catalog() -> DbSchema {
     let books = Model::closed("books")
         .primary_key("id", Type::Text)
         .required("title", Type::Text)
-        .required_reference("authorId", "authors")
+        .required("authorId", Type::reference("authors"))
         .index("authorId");
     let authors = Model::closed("authors")
         .primary_key("id", Type::Text)
@@ -100,7 +100,10 @@ fn load(
         parent,
     )?;
     layout.paths(files.keys())?;
-    Ok(layout.open(schema, Limits::default(), || Ok(files))?.0)
+    layout
+        .open(schema, Limits::default(), || Ok(files))?
+        .0
+        .finish()
 }
 #[test]
 fn vectors() {

@@ -134,7 +134,7 @@ fn denied() {
 
 #[test]
 fn loopback_ignores_proxy() {
-    const CHILD: &str = "JV_LOOPBACK_TEST";
+    const CHILD: &str = "LSONDB_LOOPBACK_TEST";
     if std::env::var_os(CHILD).is_some() {
         let mut hosts = vec![Host::new("sha1")];
         if let Ok(listener) = std::net::TcpListener::bind("[::1]:0") {
@@ -191,12 +191,12 @@ fn push_uses_the_callers_saved_head() {
 #[test]
 fn tls_trust() {
     // Isolate the temporary trust store from all other tests.
-    if let Ok(port) = std::env::var("JV_TLS_TEST_PORT") {
+    if let Ok(port) = std::env::var("LSONDB_TLS_TEST_PORT") {
         let port: u16 = port.parse().unwrap();
         let r = Remote::new(&format!("https://127.0.0.1:{port}/v"), "fixture").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let result = Vault::download(&r, &tmp.path().join("v"), schema(), Options::plain());
-        if std::env::var_os("JV_TLS_TRUST").is_some() {
+        if std::env::var_os("LSONDB_TLS_TRUST").is_some() {
             assert!(matches!(result, Err(VaultError::Denied)));
         } else {
             assert!(matches!(result, Err(VaultError::Io(_))));
@@ -317,7 +317,7 @@ fn incomplete_history_never_installs() {
 
 #[test]
 fn https_proxy_sees_only_the_tunnel() {
-    const CHILD: &str = "JV_PROXY_TEST";
+    const CHILD: &str = "LSONDB_PROXY_TEST";
     if std::env::var_os(CHILD).is_some() {
         let remote = Remote::new("https://localhost/v.git", "fixture").unwrap();
         let dir = tempfile::tempdir().unwrap();

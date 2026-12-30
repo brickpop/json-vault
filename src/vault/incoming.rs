@@ -213,9 +213,10 @@ impl Session {
             passwords,
         )?;
         let (base, _) = Session::decode(repo, &mut tree, &old, self.schema.clone(), limits)?;
+        let base = base.comparison()?;
         let (host, digests) =
             Session::decode(repo, &mut tip, &layout, self.schema.clone(), limits)?;
-        let view = host.view();
+        let view = host.finish()?.view();
 
         // Prefer a published change. If only this device rotated, never restore the old key.
         let host = layout.keys.map(Arc::new);
@@ -231,7 +232,7 @@ impl Session {
         Ok(Verified {
             #[cfg(target_arch = "wasm32")]
             source: git::Version::retain(repo, tip)?,
-            base: base.0.snapshot(),
+            base,
             head,
             view,
             digests,

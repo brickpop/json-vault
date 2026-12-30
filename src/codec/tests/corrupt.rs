@@ -28,7 +28,10 @@ fn open(mut files: Blobs, schema: DbSchema, encrypted: bool, shared: Option<&Lay
         },
     };
     layout.paths(files.keys()).is_ok()
-        && layout.open(schema, Limits::default(), || Ok(files)).is_ok()
+        && layout
+            .open(schema, Limits::default(), || Ok(files))
+            .and_then(|(load, _)| load.finish())
+            .is_ok()
 }
 
 fn changed(files: &Blobs, file: &str, bytes: Option<Vec<u8>>) -> Blobs {

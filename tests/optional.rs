@@ -23,7 +23,7 @@ fn schema() -> DbSchema {
                         .required("flag", Type::Boolean)
                         .optional("note", Type::Text),
                 )
-                .optional_reference("account", "accounts")
+                .optional("account", Type::reference("accounts"))
                 .index("account"),
         )
         .build()
@@ -361,7 +361,7 @@ fn type_and_reference_changes_combine_with_toggles_in_both_orders() {
         .add_model(
             Model::closed("items")
                 .primary_key("id", Type::Text)
-                .required_reference("target", "one"),
+                .required("target", Type::reference("one")),
         )
         .build()
         .unwrap();
@@ -371,7 +371,7 @@ fn type_and_reference_changes_combine_with_toggles_in_both_orders() {
         .add_model(
             Model::closed("items")
                 .primary_key("id", Type::Text)
-                .optional_reference("target", "one"),
+                .optional("target", Type::reference("one")),
         )
         .build()
         .unwrap();
@@ -454,13 +454,17 @@ fn type_and_reference_changes_combine_with_toggles_in_both_orders() {
                     };
                     let version = version.change_model("items", |m| {
                         if (reverse, required) == (true, true) {
-                            m.change_reference(field, "two").make_required(field)
+                            m.change_type(field, Type::reference("two"))
+                                .make_required(field)
                         } else if (reverse, required) == (false, true) {
-                            m.make_required(field).change_reference(field, "two")
+                            m.make_required(field)
+                                .change_type(field, Type::reference("two"))
                         } else if reverse {
-                            m.change_reference(field, "two").make_optional(field)
+                            m.change_type(field, Type::reference("two"))
+                                .make_optional(field)
                         } else {
-                            m.make_optional(field).change_reference(field, "two")
+                            m.make_optional(field)
+                                .change_type(field, Type::reference("two"))
                         }
                     });
                     let version = if callback {
@@ -604,14 +608,146 @@ fn optional_reference_addition_needs_no_callback() {
         .unwrap();
     DbSchema::from(&first)
         .version(2)
-        .change_model("items", |m| m.optional_reference("account", "accounts"))
+        .change_model("items", |m| {
+            m.optional("account", Type::reference("accounts"))
+        })
         .build()
         .unwrap();
     assert!(matches!(
         DbSchema::from(&first)
             .version(2)
-            .change_model("items", |m| m.required_reference("account", "accounts"))
+            .change_model("items", |m| m
+                .required("account", Type::reference("accounts")))
             .build(),
         Err(Error::Schema)
     ));
+}
+
+#[test]
+fn nested_links_count_every_occurrence() {
+    let make = || {
+        nested_schema(Type::array(
+            Type::closed_object().optional("to", Type::reference("items")),
+        ))
+        .unwrap()
+    };
+    let target = json!({"id":"b","v":[]});
+    let source = |last: Value| json!({"id":"a","v":[{"to":null},{"to":"a"},{"to":last}]});
+    assert!(matches!(
+        Database::memory(make(), vec![("items", source(json!("b")))]),
+        Err(Error::Reference)
+    ));
+    for reverse in [false, true] {
+        let db = Database::memory(make(), vec![]).unwrap();
+        let apply = |edits| db.apply(db.view().revision(), edits);
+        assert!(matches!(
+            apply(vec![Edit::put("items", source(json!("b")))]),
+            Err(Error::Reference)
+        ));
+        let mut edits = vec![
+            Edit::put("items", source(json!("b"))),
+            Edit::put("items", target.clone()),
+        ];
+        if reverse {
+            edits.reverse();
+        }
+        apply(edits).unwrap();
+        let before = db.view();
+        let err = db
+            .update_many(
+                before
+                    .collection("items")
+                    .unwrap()
+                    .find()
+                    .where_eq("id", "a"),
+                |row| {
+                    row["v"] = json!([{"to":"private-missing-id"}]);
+                    Ok(())
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err, Error::Reference);
+        assert_eq!(err.to_string(), "Missing referenced row");
+        assert_eq!(before.revision(), db.view().revision());
+        let twice = json!({"id":"a","v":[{"to":"b"},{"to":"b"}]});
+        apply(vec![Edit::put("items", twice)]).unwrap();
+        apply(vec![Edit::put("items", source(json!("b")))]).unwrap();
+        let held = db.view();
+        assert!(matches!(
+            held.with(vec![Edit::delete("items", "b")]),
+            Err(Error::Reference)
+        ));
+        assert!(matches!(
+            apply(vec![Edit::delete("items", "b")]),
+            Err(Error::Reference)
+        ));
+        assert_eq!(held.revision(), db.view().revision());
+        apply(vec![
+            Edit::put("items", source(Value::Null)),
+            Edit::delete("items", "b"),
+        ])
+        .unwrap();
+    }
+}
+
+#[test]
+fn nested_targets_follow_model_renames() {
+    assert!(matches!(
+        nested_schema(Type::array(Type::reference("gone"))),
+        Err(Error::Schema)
+    ));
+    let first = nested_schema(Type::array(Type::reference("items"))).unwrap();
+    let next = DbSchema::from(&first)
+        .version(2)
+        .rename_model("items", "next")
+        .build()
+        .unwrap();
+    Database::memory(next, vec![("next", json!({"id":"a","v":["a"]}))]).unwrap();
+}
+
+fn nested_schema(t: Type) -> Result<DbSchema, Error> {
+    DbSchema::new(1)
+        .add_model(
+            Model::closed("items")
+                .primary_key("id", Type::Text)
+                .required("v", t)
+                .index("id"),
+        )
+        .build()
+}
+
+#[test]
+fn nested_reference_schema_changes() {
+    let model = |name: &str| Model::closed(name).primary_key("id", Type::Text);
+    let field = |name: &str| Type::closed_object().required("target", Type::reference(name));
+    let v1 = DbSchema::new(1)
+        .add_model(model("a"))
+        .add_model(model("b").required("data", field("a")))
+        .build()
+        .unwrap();
+    assert!(matches!(
+        DbSchema::new(1)
+            .add_model(Model::closed("a").primary_key("id", Type::reference("a")))
+            .build(),
+        Err(Error::Schema)
+    ));
+    let next = || DbSchema::from(&v1).version(2);
+    assert!(matches!(next().drop_model("a").build(), Err(Error::Schema)));
+    assert!(matches!(
+        next()
+            .change_model("b", |m| m.change_type("data", field("b")))
+            .build(),
+        Err(Error::Schema)
+    ));
+    assert!(matches!(
+        next()
+            .change_model("b", |m| m.required("other", field("a")))
+            .build(),
+        Err(Error::Schema)
+    ));
+    next()
+        .change_model("b", |m| m.required("list", Type::array(field("a"))))
+        .build()
+        .unwrap();
 }

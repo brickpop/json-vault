@@ -12,7 +12,7 @@ pub fn catalog() -> Result<DbSchema, Error> {
 
     let book = Model::closed("books")
         .primary_key("id", Type::Text)
-        .required_reference("authorId", "authors")
+        .required("authorId", Type::reference("authors"))
         .required("title", Type::Text)
         .required("genre", Type::Text)
         .required("stock", Type::Integer)

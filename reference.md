@@ -121,6 +121,21 @@ If Playwright cannot find Chrome, point `CHROME` to an installed browser, for ex
 
 The recipe builds its own `lsond` and runs it on loopback with synthetic data. Keep the browser sandbox enabled and at least 1 GiB free on the temporary volume. `lsond` returns HTTP 507 for low space or disk or quota exhaustion while receiving or expanding a request body. The browser reports this as `Io`. HTTP 413 means the body exceeded a size limit.
 
+## References inside records
+
+Use `Type::reference("accounts")` for the ID of an existing account. A reference can appear inside an object or a list. For example, each movement here needs an account.
+
+```rust
+use lsondb::Type;
+let movements = Type::array(
+    Type::closed_object().required("account", Type::reference("accounts")),
+);
+```
+
+The database checks the final state of a batch. You can add a movement and its account together in either order. To delete an account, remove or redirect every reference to it in the same batch or earlier. An optional reference can hold `null`. Each non-null reference adds 80 bytes to the memory estimate.
+
+When upgrading a schema, `rename_model` redirects references at any depth. Changing a target otherwise requires `change_rows`. Each version must satisfy its own rules. During a merge, the common ancestor is only used for comparison. Its rows must pass type checks, but missing targets there do not prevent merging two valid versions.
+
 ## Keep your data safe
 
 - Avoid rewriting vault history with Git or running `git merge` on its repository. The selected commit is checked and a merge at its tip is refused; open does not inspect every ancestor. Changing a recorded parent breaks encrypted parent authentication. An amendment that changes only the tip message can preserve that parent, but is still a history rewrite. For device sync, use the [library's fetch and merge flow](#merge-after-a-push-conflict).

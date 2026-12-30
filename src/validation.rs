@@ -157,19 +157,12 @@ impl Budget {
             .get(&model.id)
             .and_then(Document::as_str)
             .ok_or(Invalid)?;
-        self.add_memory(
-            ROW_MEMORY + allocation(16 + id.len()) + REFERENCE_MEMORY * model.references.len(),
-        )?;
+        self.add_memory(ROW_MEMORY + allocation(16 + id.len()))?;
         self.visit(&model.root, row, &mut 0)?;
         let mut bytes = Size::default();
         serde_json::to_writer(&mut bytes, row).map_err(|_| LimitExceeded)?;
         charge(&mut self.encoded, bytes.0, DATABASE_BYTES)?;
         check_id(id)?;
-        for field in model.references.keys() {
-            if !row[field].is_null() {
-                check_id(row[field].as_str().ok_or(Invalid)?)?;
-            }
-        }
         self.check_memory(MEMORY_CEILING)?;
         Ok(id)
     }
@@ -203,6 +196,10 @@ impl Budget {
             (Kind::Integer, Document::Number(n))
                 if n.is_i64() && (n.as_i64() != Some(0) || n.to_string() != "-0") => {}
             (Kind::Boolean, Document::Bool(_)) => (),
+            (Kind::Reference(_), Document::String(id)) => {
+                check_id(id)?;
+                self.add_memory(REFERENCE_MEMORY)?
+            }
             (Kind::Text, Document::String(_)) => (),
             (Kind::Date, Document::String(s)) if date(s) => (),
             (Kind::Decimal, Document::String(s)) if decimal(s) => (),
@@ -433,12 +430,33 @@ mod tests {
     }
 
     #[test]
-    fn null_reference_keeps_its_declared_cost() {
+    fn large_reference_list_cost() {
+        let row = json!({"id":"a","to":vec!["a";60000]});
+        let cost = |item| {
+            let schema = DbSchema::new(1)
+                .add_model(
+                    Model::closed("items")
+                        .primary_key("id", Type::Text)
+                        .required("to", Type::array(item)),
+                )
+                .build()
+                .unwrap();
+            let mut budget = Budget::default();
+            budget.measure(&schema.models["items"], &row).unwrap();
+            budget.estimated_memory
+        };
+        assert_eq!(
+            cost(Type::reference("items")) - cost(Type::Text),
+            60000 * 80
+        );
+    }
+    #[test]
+    fn null_reference_has_no_link_cost() {
         let schema = DbSchema::new(1)
             .add_model(
                 Model::closed("items")
                     .primary_key("id", Type::Text)
-                    .optional_reference("parent", "items"),
+                    .optional("parent", Type::reference("items")),
             )
             .build()
             .unwrap();
@@ -449,7 +467,6 @@ mod tests {
             cost.estimated_memory,
             ROW_MEMORY
                 + allocation(17)
-                + REFERENCE_MEMORY
                 + SMALL_OBJECT_MEMORY
                 + allocation(2)
                 + allocation(6)

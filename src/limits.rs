@@ -39,6 +39,7 @@ impl Limits {
     }
 
     /// Estimated memory for validated rows, lists, objects and indexes.
+    /// Counter maps are excluded from estimated_memory and bounded by the number of target rows.
     /// Set this from 1 byte to 1.5 GB. The estimate is not a process RSS cap.
     pub fn max_memory_bytes(mut self, bytes: usize) -> Self {
         self.memory_bytes = bytes;

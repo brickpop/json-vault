@@ -18,7 +18,7 @@ check:
 test:
     cargo test --locked --features {{quote(features)}}
     {{ if os() == "windows" { "exit 0" } else { "just test-lsond" } }}
-    JV_EXPECT_INTEGER_NEGATIVE_ZERO=1 cargo test --locked --features {{quote(features)}} --features serde_json/arbitrary_precision --test loader integer_negative_zero
+    LSONDB_EXPECT_INTEGER_NEGATIVE_ZERO=1 cargo test --locked --features {{quote(features)}} --features serde_json/arbitrary_precision --test loader integer_negative_zero
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="node scripts/run-tests.mjs" cargo test --locked --features {{quote(features)}} --target wasm32-unknown-unknown --tests
 
 # Damage vault files with many seeds and check they are refused: just corrupt 20
@@ -48,9 +48,9 @@ test-lsond:
 [linux]
 [macos]
 scale:
-    cargo test --locked --features {{quote(features)}} --release --test vault -- --ignored --exact scale::encrypted_vault --nocapture
+    cargo test --locked --features {{quote(features)}} --release --test vault -- --ignored scale:: --test-threads=1 --nocapture
 
-# Push and restore a synthetic vault with JV_GITHUB_URL and JV_GITHUB_TOKEN
+# Push and restore a synthetic vault with LSONDB_GITHUB_URL and LSONDB_GITHUB_TOKEN
 [group('project')]
 github-check:
     cargo run --locked --features remote --example github_check

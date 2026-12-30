@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Document, Error, schema::Migration};
 
-pub(super) struct Load {
+pub(crate) struct Load {
     pub(super) state: State,
     steps: Vec<(Migration, DbSchema)>,
 }
@@ -49,6 +49,15 @@ impl Load {
         self.state.insert(name, &mut doc)?;
         Ok(())
     }
+    // A merge base is only compared. Each row still passes type and budget
+    // checks at every version, but cross-row rules apply to the two tips.
+    #[cfg(feature = "remote")]
+    pub fn comparison(mut self) -> Result<crate::Snapshot> {
+        while let Some((step, schema)) = self.steps.pop() {
+            self.state = upgrade(self.state, step, schema)?;
+        }
+        Ok(std::sync::Arc::new(self.state))
+    }
     pub fn finish(mut self) -> Result<Database> {
         while let Some((step, schema)) = self.steps.pop() {
             self.state.link()?;
@@ -81,9 +90,7 @@ fn upgrade(old: State, mut step: Migration, schema: DbSchema) -> Result<State> {
         let defaults: Vec<_> = model
             .fields()
             .iter()
-            .filter(|(k, t)| {
-                !prior.contains(*k) && (t.optional || !model.references.contains_key(*k))
-            })
+            .filter(|(k, _)| !prior.contains(*k))
             .filter_map(|(k, t)| Some((k.clone(), t.empty()?)))
             .collect();
         prior.retain(|k| !model.fields().contains_key(k));

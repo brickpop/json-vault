@@ -369,7 +369,8 @@ impl Vault {
         let parent = tree.parent.map(|p| p.to_string());
         let layout = codec::Layout::new(&manifest, pass, parent.as_deref())?;
         let upgrade = layout.version < schema.version;
-        let (db, digests) = Session::decode(&repo, &mut tree, &layout, schema.clone(), limits)?;
+        let (load, digests) = Session::decode(&repo, &mut tree, &layout, schema.clone(), limits)?;
+        let db = load.finish()?;
         let keys = layout.keys;
         root.protect()?;
         Ok(Self {
@@ -496,7 +497,7 @@ impl Session {
         layout: &codec::Layout,
         schema: DbSchema,
         limits: crate::Limits,
-    ) -> Result<(Database, codec::Digests), VaultError> {
+    ) -> Result<(codec::Load, codec::Digests), VaultError> {
         layout.open(schema, limits, || {
             tree.list(repo, limits.rows, |name| {
                 layout.collections.contains_key(name)

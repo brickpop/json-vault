@@ -196,7 +196,7 @@ fn references_and_names_are_bounded_before_use() {
         Err(Error::LimitExceeded)
     ));
     let db = DbSchema::new(1)
-        .add_model(model().required_reference("parent", "a"))
+        .add_model(model().required("parent", Type::reference("a")))
         .build()
         .unwrap();
     assert!(matches!(
@@ -285,9 +285,72 @@ fn portable_collection_names() {
     assert!(matches!(build(&"z".repeat(65)), Err(Error::LimitExceeded)));
     let bad_ref = Model::closed("items")
         .primary_key("id", Type::Text)
-        .required_reference("parent", &"x".repeat(65));
+        .required("parent", Type::reference(&"x".repeat(65)));
     assert!(matches!(
         DbSchema::new(1).add_model(bad_ref).build(),
         Err(Error::LimitExceeded)
     ));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stable_reference_fingerprints() {
+    assert_eq!(
+        DbSchema::new(1)
+            .add_model(
+                Model::closed("items")
+                    .primary_key("id", Type::Text)
+                    .required("v", Type::reference("items"))
+            )
+            .build()
+            .unwrap()
+            .binding,
+        "66efd9034873fd0de89c4e9106dd3b29dd09198f66719303c6d549bd25a87510"
+    );
+    assert_eq!(
+        DbSchema::new(1)
+            .add_model(
+                Model::closed("items")
+                    .primary_key("id", Type::Text)
+                    .optional("v", Type::reference("items"))
+            )
+            .build()
+            .unwrap()
+            .binding,
+        "abe77eff6f0e39ab720d786db4f985daaf316d94c3a7420a3d9025f0cf1a3bd3"
+    );
+    assert_ne!(
+        schema(Type::array(Type::reference("items")))
+            .unwrap()
+            .binding,
+        schema(Type::array(Type::Text)).unwrap().binding
+    );
+
+    let movement = Type::closed_object().required("account", Type::reference("accounts"));
+    let ledger = DbSchema::new(1)
+        .add_model(Model::closed("accounts").primary_key("id", Type::Text))
+        .add_model(
+            Model::closed("transactions")
+                .primary_key("id", Type::Text)
+                .required("movements", Type::array(movement)),
+        )
+        .build()
+        .unwrap();
+    assert_eq!(
+        ledger.binding,
+        "fd70ad05e47640b05d3c63d3dac42e279abb9500135dc30a98584c774b808163"
+    );
+    let fingerprint = |target: &str| {
+        DbSchema::new(1)
+            .add_model(Model::closed("a").primary_key("id", Type::Text))
+            .add_model(
+                Model::closed("b")
+                    .primary_key("id", Type::Text)
+                    .required("list", Type::array(Type::reference(target))),
+            )
+            .build()
+            .unwrap()
+            .binding
+    };
+    assert_ne!(fingerprint("a"), fingerprint("b"));
 }

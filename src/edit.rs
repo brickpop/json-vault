@@ -280,26 +280,27 @@ impl State {
         for ((collection, id), new) in changes {
             let source = &old.tables[collection];
             let prior = source.rows.get(id.as_str());
-            for (field, target) in &source.model.references {
-                let from = prior.and_then(|r| r.text(field));
-                let to = new.as_ref().and_then(|r| r.text(field));
-                if from == to {
-                    continue;
-                }
-                let dest = self.tables.get_mut(target).unwrap();
-                let counts = Arc::make_mut(&mut dest.incoming);
-                if let Some(key) = from {
-                    let n = counts.get_mut(key).unwrap();
-                    *n -= 1;
-                    if *n == 0 {
-                        counts.remove(key);
+
+            source.model.root.links(
+                prior.map(|r| &r.document).unwrap_or(&Document::Null),
+                new.as_ref().map(|r| &r.document).unwrap_or(&Document::Null),
+                &mut |target, from, to| {
+                    let dest = self.tables.get_mut(target).unwrap();
+                    let counts = Arc::make_mut(&mut dest.incoming);
+                    if let Some(key) = from {
+                        let n = counts.get_mut(key).unwrap();
+                        *n -= 1;
+                        if *n == 0 {
+                            counts.remove(key);
+                        }
                     }
-                }
-                if let Some(key) = to {
-                    let (key, _) = dest.rows.get_key_value(key).ok_or(Error::Reference)?;
-                    *counts.entry(key.clone()).or_default() += 1;
-                }
-            }
+                    if let Some(key) = to {
+                        let (key, _) = dest.rows.get_key_value(key).ok_or(Error::Reference)?;
+                        *counts.entry(key.clone()).or_default() += 1;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         // A deletion may affect unchanged documents in unrelated tables.
         for ((collection, id), new) in changes {

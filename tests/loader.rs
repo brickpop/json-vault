@@ -97,7 +97,7 @@ fn schema_requires_a_key_and_known_reference_targets() {
     ));
     let book = Model::closed("books")
         .primary_key("id", Type::Text)
-        .required_reference("authorId", "authors");
+        .required("authorId", Type::reference("authors"));
     assert!(matches!(
         DbSchema::new(1).add_model(book).build(),
         Err(Error::Schema)
@@ -131,7 +131,7 @@ fn integer_negative_zero_is_not_a_valid_row() {
         .build()
         .unwrap();
     let row: Value = serde_json::from_str(r#"{"id":"a","n":-0}"#).unwrap();
-    if std::env::var_os("JV_EXPECT_INTEGER_NEGATIVE_ZERO").is_some() {
+    if std::env::var_os("LSONDB_EXPECT_INTEGER_NEGATIVE_ZERO").is_some() {
         let number = row["n"].as_number().unwrap();
         assert!(number.is_i64());
         assert_eq!(number.to_string(), "-0");

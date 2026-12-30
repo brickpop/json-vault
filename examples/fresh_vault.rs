@@ -56,15 +56,15 @@ fn run(
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let remote = Remote::new(
-        &std::env::var("JV_NEW_URL")?,
-        &std::env::var("JV_NEW_TOKEN")?,
+        &std::env::var("LSONDB_NEW_URL")?,
+        &std::env::var("LSONDB_NEW_TOKEN")?,
     )?;
     run(
-        Path::new(&std::env::var("JV_OLD_PATH")?),
-        Path::new(&std::env::var("JV_NEW_PATH")?),
+        Path::new(&std::env::var("LSONDB_OLD_PATH")?),
+        Path::new(&std::env::var("LSONDB_NEW_PATH")?),
         &remote,
-        &std::env::var("JV_CURRENT_PASSWORD")?,
-        &std::env::var("JV_FRESH_PASSWORD")?,
+        &std::env::var("LSONDB_CURRENT_PASSWORD")?,
+        &std::env::var("LSONDB_FRESH_PASSWORD")?,
     )
 }
 

@@ -174,8 +174,8 @@ fn upgrade_references() {
     let v2 = DbSchema::from(&v1)
         .version(2)
         .change_model("old", |m| {
-            m.change_reference("text", "gone")
-                .required_reference("parent", "old")
+            m.change_type("text", Type::reference("gone"))
+                .required("parent", Type::reference("old"))
         })
         .change_rows("old", |row| {
             row["parent"] = row["key"].clone();
@@ -273,7 +273,7 @@ fn refusal_leaves_previous_head() {
             .version(2)
             .change_model("old", |m| {
                 m.required("date", Type::Date)
-                    .required_reference("parent", "old")
+                    .required("parent", Type::reference("old"))
             })
             .change_rows("old", |r| {
                 assert!(r.get("date").is_none());
@@ -316,7 +316,7 @@ fn refusal_leaves_previous_head() {
     for through in [true, false] {
         let b = DbSchema::from(&v1)
             .version(2)
-            .change_model("old", |m| m.change_reference("text", "gone"))
+            .change_model("old", |m| m.change_type("text", Type::reference("gone")))
             .change_rows("old", |_| Ok(()));
         let b = if through {
             b
@@ -361,7 +361,7 @@ fn invalid_versions() {
     let v1 = old();
     let linked = DbSchema::from(&v1)
         .version(2)
-        .change_model("old", |m| m.change_reference("text", "gone"))
+        .change_model("old", |m| m.change_type("text", Type::reference("gone")))
         .change_rows("old", |_| Ok(()))
         .build()
         .unwrap();
@@ -380,7 +380,7 @@ fn invalid_versions() {
             .build(),
         DbSchema::from(&linked)
             .version(3)
-            .change_model("old", |m| m.change_reference("text", "old"))
+            .change_model("old", |m| m.change_type("text", Type::reference("old")))
             .build(),
         DbSchema::from(&v1)
             .version(2)
@@ -389,7 +389,7 @@ fn invalid_versions() {
             .build(),
         DbSchema::from(&v1)
             .version(2)
-            .change_model("old", |m| m.required_reference("text", "gone"))
+            .change_model("old", |m| m.required("text", Type::reference("gone")))
             .change_rows("old", |_| Ok(()))
             .build(),
         DbSchema::from(&v1)
@@ -463,11 +463,11 @@ fn invalid_versions() {
             .build(),
         DbSchema::from(&v1)
             .version(2)
-            .change_model("old", |m| m.required_reference("p", "old"))
+            .change_model("old", |m| m.required("p", Type::reference("old")))
             .build(),
         DbSchema::from(&v1)
             .version(2)
-            .change_model("old", |m| m.change_reference("text", "old"))
+            .change_model("old", |m| m.change_type("text", Type::reference("old")))
             .build(),
         DbSchema::from(&v1)
             .version(2)
@@ -509,7 +509,7 @@ fn renames_preserve_indexes_and_references() {
         .add_model(
             Model::closed("a")
                 .primary_key("id", Type::Text)
-                .required_reference("parent", "a")
+                .required("parent", Type::reference("a"))
                 .index("parent"),
         )
         .build()
@@ -522,7 +522,7 @@ fn renames_preserve_indexes_and_references() {
         .unwrap();
     let db = crate::Database::memory(schema, vec![("b", json!({"id":"x","p":"x"}))]).unwrap();
     let table = &db.view().0.tables["b"];
-    assert_eq!(table.model.references["p"], "b");
+    assert!(matches!(&table.model.fields()["p"].kind,crate::schema::Kind::Reference(t) if t=="b"));
     assert!(table.model.indexes.contains("p"));
 }
 
@@ -655,4 +655,87 @@ fn password_change_commits_pending_upgrade_once() {
     );
     assert_eq!(fresh.save(), Ok(next));
     assert_eq!(v.save(), Ok(next));
+}
+
+#[test]
+fn nested_counts_match_reopened_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let schema = DbSchema::new(1)
+        .add_model(
+            Model::closed("nodes")
+                .primary_key("id", Type::Text)
+                .required("label", Type::Text)
+                .index("label")
+                .required("links", Type::array(Type::reference("nodes"))),
+        )
+        .build()
+        .unwrap();
+    let vault = Vault::create(
+        &path,
+        schema.clone(),
+        Options::plain(),
+        ObjectFormat::Sha256,
+    )
+    .unwrap();
+    let db = vault.db();
+    let mut seed = 17u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 16) % 8
+    };
+    let row = |i: u32, label: u32, links: Vec<String>| {
+        Edit::put(
+            "nodes",
+            json!({"id":i.to_string(),"label":label.to_string(),"links":links}),
+        )
+    };
+    db.apply(
+        db.view().revision(),
+        (0..8).map(|i| row(i, i, vec![])).collect(),
+    )
+    .unwrap();
+    let check = |edits| {
+        db.apply(db.view().revision(), edits).unwrap();
+        vault.save().unwrap();
+        let fresh = Vault::open(&path, schema.clone(), Options::plain()).unwrap();
+        let live = db.view();
+        let reopened = fresh.db().view();
+        let a = &live.0.tables["nodes"];
+        let b = &reopened.0.tables["nodes"];
+        assert_eq!(a.incoming, b.incoming);
+        assert_eq!(a.indexes, b.indexes);
+    };
+    let refuse = |edit| {
+        let before = db.view();
+        assert!(matches!(
+            db.apply(before.revision(), vec![edit]),
+            Err(Error::Reference)
+        ));
+        let after = db.view();
+        assert_eq!(before.revision(), after.revision());
+        assert_eq!(
+            before.0.tables["nodes"].incoming,
+            after.0.tables["nodes"].incoming
+        );
+    };
+    for round in 0..32 {
+        let links = (0..next()).map(|_| next().to_string()).collect();
+        check(vec![row(next(), next(), links)]);
+        // Only this source can point to the temporary ninth node.
+        let source = next();
+        let own = source.to_string();
+        check(vec![
+            row(8, next(), vec![]),
+            row(source, next(), vec![own.clone(), "8".into(), "8".into()]),
+        ]);
+        check(vec![row(source, next(), vec![own.clone(), "8".into()])]);
+        refuse(row(source, next(), vec!["missing".into()]));
+        refuse(Edit::delete("nodes", "8"));
+        let mut edits = vec![row(source, next(), vec![own]), Edit::delete("nodes", "8")];
+        if round % 2 == 0 {
+            edits.reverse();
+        }
+        check(edits);
+    }
 }

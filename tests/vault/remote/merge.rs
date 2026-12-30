@@ -20,7 +20,7 @@ fn catalog() -> DbSchema {
         .add_model(
             Model::closed("notes")
                 .primary_key("key", Type::Text)
-                .required_reference("book", "books"),
+                .required("book", Type::reference("books")),
         )
         .build()
         .unwrap()
@@ -848,4 +848,71 @@ fn compact_download_and_abandoned_history() {
     let inc = b.fetch(&f.remote, &[]).unwrap().unwrap();
     b.merge(&inc, vec![]).unwrap();
     assert_eq!(b.save(), Ok(merged));
+}
+
+#[test]
+fn comparison_base_checks_types_but_not_links() {
+    let Pair {
+        a, b, path, remote, ..
+    } = &pair();
+    let upgraded = |bad_type: bool| {
+        DbSchema::from(&catalog())
+            .version(2)
+            .change_model("books", |m| {
+                m.change_type("v", Type::array(Type::reference("books")))
+            })
+            .change_rows("books", move |row| {
+                if !bad_type || row["v"] != "base" {
+                    row["v"] = json!([row["v"]]);
+                }
+                Ok(())
+            })
+            .build()
+            .unwrap()
+    };
+    assert!(matches!(
+        Vault::open(path, upgraded(false), Options::plain()),
+        Err(VaultError::Schema(Error::Reference))
+    ));
+    put(a, "1");
+    a.save().unwrap();
+    put(b, "missing");
+    b.save().unwrap();
+    b.push(remote).unwrap();
+    assert!(matches!(
+        Vault::download(
+            remote,
+            &path.with_file_name("bad"),
+            upgraded(false),
+            Options::plain()
+        ),
+        Err(VaultError::Schema(Error::Reference))
+    ));
+    let local = Vault::open(path, upgraded(false), Options::plain()).unwrap();
+    assert!(matches!(
+        local.fetch(remote, &[]),
+        Err(VaultError::Schema(Error::Reference))
+    ));
+    put(b, "1");
+    edit(b, vec![note("extra")]);
+    b.save().unwrap();
+    b.push(remote).unwrap();
+    let open = |bad| Vault::open(path, upgraded(bad), Options::plain()).unwrap();
+    assert!(matches!(
+        open(true).fetch(remote, &[]),
+        Err(VaultError::Schema(Error::Document))
+    ));
+    let local = open(false);
+    let incoming = local.fetch(remote, &[]).unwrap().unwrap();
+    local.merge(&incoming, vec![]).unwrap();
+    assert!(
+        local
+            .db()
+            .view()
+            .collection("notes")
+            .unwrap()
+            .get("extra")
+            .unwrap()
+            .is_some()
+    );
 }

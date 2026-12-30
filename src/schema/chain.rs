@@ -29,8 +29,8 @@ pub struct ModelChanges {
     duplicate: bool,
 }
 enum Field {
-    Add(Type, Option<String>, bool),
-    Replace(Type, Option<String>),
+    Add(Type, bool),
+    Replace(Type),
     Drop,
 }
 
@@ -43,7 +43,7 @@ impl ModelChanges {
         self.duplicate |= self.indexes.insert(key.into(), add).is_some();
         self
     }
-    /// Add an index on a text, decimal or date field.
+    /// Add an index on a top-level text, decimal, date or reference field.
     pub fn index(self, key: &str) -> Self {
         self.toggle(key, true)
     }
@@ -53,27 +53,15 @@ impl ModelChanges {
     }
     /// Add a required field with a new name.
     pub fn required(self, key: &str, t: Type) -> Self {
-        self.field(key, Field::Add(t, None, false))
+        self.field(key, Field::Add(t, false))
     }
     /// Add a field whose value may be `null`.
     pub fn optional(self, key: &str, t: Type) -> Self {
-        self.field(key, Field::Add(t, None, true))
+        self.field(key, Field::Add(t, true))
     }
-    /// Add a new field that refers to a collection.
-    pub fn required_reference(self, key: &str, target: &str) -> Self {
-        self.field(key, Field::Add(Type::Text, Some(target.into()), false))
-    }
-    /// Add a reference whose value may be `null`.
-    pub fn optional_reference(self, key: &str, target: &str) -> Self {
-        self.field(key, Field::Add(Type::Text, Some(target.into()), true))
-    }
-    /// Replace an existing non-key field type and remove any reference.
+    /// Replace an existing non-key field type.
     pub fn change_type(self, key: &str, t: Type) -> Self {
-        self.field(key, Field::Replace(t, None))
-    }
-    /// Make an existing non-key field refer to the target collection.
-    pub fn change_reference(self, key: &str, target: &str) -> Self {
-        self.field(key, Field::Replace(Type::Text, Some(target.into())))
+        self.field(key, Field::Replace(t))
     }
     /// Remove a non-key field and its index after callbacks.
     pub fn drop_field(self, key: &str) -> Self {
@@ -125,22 +113,18 @@ impl ModelChanges {
                 return Err(Schema);
             }
             let was_optional = fields.get(&key).is_some_and(|field| field.optional);
-            m.references.remove(&key);
+
             match op {
                 Field::Drop => {
                     fields.remove(&key);
                     m.indexes.remove(&key);
                 }
                 change => {
-                    let (t, target, optional) = match change {
-                        Field::Add(t, target, optional) => (t, target, optional),
-                        Field::Replace(t, target) => (t, target, was_optional),
+                    let (t, optional) = match change {
+                        Field::Add(t, optional) => (t, optional),
+                        Field::Replace(t) => (t, was_optional),
                         Field::Drop => unreachable!(),
                     };
-                    if let Some(target) = target {
-                        check_collection(&target)?;
-                        m.references.insert(key.clone(), target);
-                    }
                     let mut shape = t.0?;
                     shape.optional = optional;
                     fields.insert(name(&key)?, shape);
@@ -190,11 +174,10 @@ impl Version {
     /// the row. Open can still fail after this function returns. Keep every
     /// released schema version and callback behavior in the application.
     /// A callback is required when an optional field becomes required, when
-    /// an existing field changes type, or when a reference target changes.
-    /// Adding a required reference also requires a callback; an optional
-    /// reference starts at `null` without one. A new required date prevents
-    /// a default only along required object fields. Optional objects start at
-    /// `null`, and lists start empty.
+    /// an existing field changes type, or when a reference changes target at
+    /// any depth. Renaming the target collection preserves the reference.
+    /// A new required date or reference has no default, including inside
+    /// required objects. Optional fields start at `null` and lists start empty.
     pub fn change_rows(
         mut self,
         c: &str,
@@ -278,11 +261,7 @@ impl Version {
             }
         }
         for model in aligned.values_mut() {
-            for target in model.references.values_mut() {
-                if let Some(new) = migration.models.get(target) {
-                    target.clone_from(new)
-                }
-            }
+            model.root.redirect(&migration.models);
         }
         for (c, renames) in &migration.fields {
             let m = aligned.get_mut(c).ok_or(Schema)?;
@@ -300,9 +279,6 @@ impl Version {
                 }
                 if m.indexes.remove(old) {
                     m.indexes.insert(new.clone());
-                }
-                if let Some(target) = m.references.remove(old) {
-                    m.references.insert(new.clone(), target);
                 }
             }
         }
@@ -353,12 +329,8 @@ impl Version {
                     return Err(Schema);
                 }
                 let changed = match before.get(k) {
-                    Some(previous) => {
-                        old.references.get(k) != new.references.get(k)
-                            || previous.kind != t.kind
-                            || (previous.optional && !t.optional)
-                    }
-                    None => t.empty().is_none() || (new.references.contains_key(k) && !t.optional),
+                    Some(previous) => previous.kind != t.kind || (previous.optional && !t.optional),
+                    None => t.empty().is_none(),
                 };
                 if changed && !migration.rows.contains_key(&c) {
                     return Err(Schema);
@@ -390,7 +362,7 @@ impl Shape {
             return Some(Document::Null);
         }
         Some(match &self.kind {
-            Kind::Date => return None,
+            Kind::Date | Kind::Reference(_) => return None,
             Kind::Text => "".into(),
             Kind::Decimal => "0".into(),
             Kind::Integer => 0.into(),

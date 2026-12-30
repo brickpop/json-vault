@@ -90,8 +90,8 @@ fn run(url: &str, token: &str) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     run(
-        &std::env::var("JV_SYNC_URL")?,
-        &std::env::var("JV_SYNC_TOKEN")?,
+        &std::env::var("LSONDB_SYNC_URL")?,
+        &std::env::var("LSONDB_SYNC_TOKEN")?,
     )
 }
 

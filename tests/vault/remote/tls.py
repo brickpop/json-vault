@@ -18,10 +18,10 @@ with socket.socket() as listener:
     listener.listen()
     listener.settimeout(10)
     for trust in (False, True):
-        env = dict(os.environ, JV_TLS_TEST_PORT=str(listener.getsockname()[1]))
-        env.pop("JV_TLS_TRUST", None)
+        env = dict(os.environ, LSONDB_TLS_TEST_PORT=str(listener.getsockname()[1]))
+        env.pop("LSONDB_TLS_TRUST", None)
         if trust:
-            env.update(SSL_CERT_FILE=os.path.abspath("cert"), JV_TLS_TRUST="1")
+            env.update(SSL_CERT_FILE=os.path.abspath("cert"), LSONDB_TLS_TRUST="1")
         with subprocess.Popen([sys.argv[1], "--exact", "remote::tls_trust"], env=env) as child:
             try:
                 connection, _ = listener.accept()

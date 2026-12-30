@@ -88,7 +88,8 @@ impl RemoteVault {
         let parent = tree.parent.map(|p| p.to_string());
         let layout = codec::Layout::new(&manifest, pass, parent.as_deref())?;
         let upgrade = layout.version < schema.version;
-        let (db, digests) = Session::decode(&repo, &mut tree, &layout, schema.clone(), limits)?;
+        let (load, digests) = Session::decode(&repo, &mut tree, &layout, schema.clone(), limits)?;
+        let db = load.finish()?;
         let version = git::Version::retain(&repo, tree)?;
         Ok(Self {
             remote,

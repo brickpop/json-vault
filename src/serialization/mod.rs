@@ -15,17 +15,22 @@ pub(crate) fn hex(digest: impl AsRef<[u8]>) -> String {
     }
     text
 }
-fn shape(s: &Shape) -> Value {
+fn shape(s: &Shape, depth: u8) -> Value {
     let value = match &s.kind {
+        Kind::Reference(_) if depth == 1 => json!("text"),
+        Kind::Reference(target) => json!(["reference", target]),
         Kind::Text => json!("text"),
         Kind::Integer => json!("integer"),
         Kind::Boolean => json!("boolean"),
         Kind::Date => json!("date"),
         Kind::Decimal => json!("decimal"),
-        Kind::Array(inner) => Value::Array(vec![shape(inner)]),
-        Kind::Object(fields) => {
-            Value::Object(fields.iter().map(|(k, v)| (k.clone(), shape(v))).collect())
-        }
+        Kind::Array(inner) => Value::Array(vec![shape(inner, depth + 1)]),
+        Kind::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), shape(v, depth + 1)))
+                .collect(),
+        ),
     };
     if s.optional {
         json!(["optional", value])
@@ -37,7 +42,20 @@ pub(crate) fn fingerprint(schema: &crate::DbSchema) -> String {
     let models: Vec<_> = schema
         .models
         .iter()
-        .map(|(name, m)| json!([name, m.id, shape(&m.root), m.references, m.indexes]))
+        .map(|(name, m)| {
+            // Preserve the original separate map for top-level references.
+            let Kind::Object(fields) = &m.root.kind else {
+                unreachable!()
+            };
+            let refs: std::collections::BTreeMap<_, _> = fields
+                .iter()
+                .filter_map(|(k, f)| match &f.kind {
+                    Kind::Reference(target) => Some((k, target)),
+                    _ => None,
+                })
+                .collect();
+            json!([name, m.id, shape(&m.root, 0), refs, m.indexes])
+        })
         .collect();
     let (steps, parent) = match schema.previous.as_deref() {
         None => (json!([[], [], []]), None),

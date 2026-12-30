@@ -45,12 +45,14 @@ pub struct Type(Result<Shape, Error>);
 pub(crate) struct Shape {
     pub kind: Kind,
     pub optional: bool,
+    links: bool,
     nodes: usize,
     depth: usize,
 }
 #[derive(Clone, PartialEq)]
 pub(crate) enum Kind {
     Text,
+    Reference(String),
     Integer,
     Boolean,
     Date,
@@ -60,8 +62,72 @@ pub(crate) enum Kind {
 }
 
 impl Shape {
+    fn targets_exist(&self, models: &BTreeMap<String, Definition>) -> bool {
+        match &self.kind {
+            Kind::Reference(target) => models.contains_key(target),
+            Kind::Object(fields) => fields.values().all(|f| f.targets_exist(models)),
+            Kind::Array(item) => item.targets_exist(models),
+            _ => true,
+        }
+    }
+    fn redirect(&mut self, names: &BTreeMap<String, String>) {
+        match &mut self.kind {
+            Kind::Reference(target) => {
+                if let Some(new) = names.get(target) {
+                    target.clone_from(new)
+                }
+            }
+            Kind::Object(fields) => {
+                for field in fields.values_mut() {
+                    field.redirect(names)
+                }
+            }
+            Kind::Array(item) => item.redirect(names),
+            _ => {}
+        }
+    }
+    // Visit only reference-bearing branches of validated rows. A missing side
+    // represents an insertion or deletion, including changes in list length.
+    // Schema validation guarantees the target table. link() walks from null,
+    // so every change adds an ID. Edits use this same walk, so every removed
+    // occurrence has a counter. See nested_counts_match_reopened_vault.
+    pub(crate) fn links(
+        &self,
+        old: &crate::Document,
+        new: &crate::Document,
+        visit: &mut impl FnMut(&str, Option<&str>, Option<&str>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if !self.links {
+            return Ok(());
+        }
+        match &self.kind {
+            Kind::Reference(target) => {
+                let (a, b) = (old.as_str(), new.as_str());
+                if a != b {
+                    visit(target, a, b)?
+                }
+            }
+            Kind::Object(fields) => {
+                for (k, f) in fields {
+                    if f.links {
+                        f.links(&old[k], &new[k], visit)?
+                    }
+                }
+            }
+            Kind::Array(item) => {
+                let len = |v: &crate::Document| v.as_array().map_or(0, Vec::len);
+                for i in 0..len(old).max(len(new)) {
+                    item.links(&old[i], &new[i], visit)?
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     const fn new(kind: Kind) -> Self {
         Self {
+            links: matches!(kind, Kind::Reference(_)),
             kind,
             optional: false,
             nodes: 1,
@@ -69,6 +135,7 @@ impl Shape {
         }
     }
     fn include(&mut self, field: &Shape) -> Result<(), Error> {
+        self.links |= field.links;
         self.nodes += field.nodes;
         self.depth = self.depth.max(field.depth + 1);
         if self.depth > DEPTH || self.nodes > NODES {
@@ -106,6 +173,11 @@ impl Type {
     /// Exponents, a leading plus and negative zero are refused. Trailing zeroes
     /// are preserved, so `1.5` and `1.50` query differently.
     pub const Decimal: Self = Self(Ok(Shape::new(Kind::Decimal)));
+    /// The ID must exist in the named collection after the batch.
+    /// A reference cannot be the primary key.
+    pub fn reference(target: &str) -> Self {
+        Self(check_collection(target).map(|_| Shape::new(Kind::Reference(target.into()))))
+    }
     pub fn closed_object() -> Self {
         Self(Ok(Shape::new(Kind::Object(BTreeMap::new()))))
     }
@@ -116,6 +188,7 @@ impl Type {
             }
             Ok(Shape {
                 depth: item.depth + 1,
+                links: item.links,
                 nodes: item.nodes + 1,
                 optional: false,
                 kind: Kind::Array(Box::new(item)),
@@ -147,7 +220,6 @@ pub(crate) struct Definition {
     collection: String,
     pub root: Shape,
     pub id: String,
-    pub references: BTreeMap<String, String>,
     pub indexes: BTreeSet<String>,
 }
 
@@ -160,7 +232,6 @@ impl Model {
             collection: collection.to_owned(),
             root: Shape::new(Kind::Object(BTreeMap::new())),
             id: String::new(),
-            references: BTreeMap::new(),
             indexes: BTreeSet::new(),
         }))
     }
@@ -186,23 +257,6 @@ impl Model {
     /// Declare a field that stores a value of its type or `null`.
     pub fn optional(self, key: &str, field: Type) -> Self {
         self.change(|d| d.root.insert(key, field, true))
-    }
-    pub fn required_reference(self, key: &str, target: &str) -> Self {
-        self.change(|d| {
-            d.root.insert(key, Type::Text, false)?;
-            check_collection(target)?;
-            d.references.insert(name(key)?, target.to_owned());
-            Ok(())
-        })
-    }
-    /// Declare a reference that may be `null`.
-    pub fn optional_reference(self, key: &str, target: &str) -> Self {
-        self.change(|d| {
-            d.root.insert(key, Type::Text, true)?;
-            check_collection(target)?;
-            d.references.insert(name(key)?, target.to_owned());
-            Ok(())
-        })
     }
     /// Index a top-level text, date, decimal or reference field for equality queries.
     pub fn index(self, key: &str) -> Self {
@@ -284,14 +338,11 @@ impl Builder {
                 return Err(Schema);
             };
             if model.id.is_empty()
-                || model
-                    .references
-                    .values()
-                    .any(|target| !db.models.contains_key(target))
+                || !model.root.targets_exist(&db.models)
                 || model.indexes.iter().any(|key| {
                     !matches!(
                         fields.get(key).map(|f| &f.kind),
-                        Some(Kind::Text | Kind::Date | Kind::Decimal)
+                        Some(Kind::Reference(_) | Kind::Text | Kind::Date | Kind::Decimal)
                     )
                 })
             {

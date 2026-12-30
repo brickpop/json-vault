@@ -12,7 +12,7 @@ fn finance() -> DbSchema {
         .add_model(
             Model::closed("transactions")
                 .primary_key("id", Type::Text)
-                .required_reference("account", "accounts")
+                .required("account", Type::reference("accounts"))
                 .required("date", Type::Date)
                 .required("payee", Type::Text)
                 .required("cents", Type::Integer)
@@ -207,4 +207,58 @@ fn encrypted_vault() {
     timed("compact", || Vault::compact(&path).unwrap());
     println!("allocated after compact: {}", allocated(&path));
     verify(&open(), 1001);
+}
+
+// Compare identical encrypted documents with and without nested link checks.
+#[test]
+#[ignore = "100,000 transactions with three movements each"]
+fn movement_links() {
+    for linked in [false, true] {
+        let kind = if linked {
+            Type::reference("accounts")
+        } else {
+            Type::Text
+        };
+        let schema = DbSchema::new(1)
+            .add_model(Model::closed("accounts").primary_key("id", Type::Text))
+            .add_model(
+                Model::closed("transactions")
+                    .primary_key("id", Type::Text)
+                    .required("note", Type::Text)
+                    .required(
+                        "movements",
+                        Type::array(Type::closed_object().required("account", kind)),
+                    ),
+            )
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger");
+        let opts = || Options::password("scale fixture".into());
+        let v = Vault::create(&path, schema.clone(), opts(), ObjectFormat::Sha256).unwrap();
+        let mut edits: Vec<_> = (0..100)
+            .map(|i| Edit::put("accounts", json!({"id":id(i)})))
+            .collect();
+        for i in 0..100_000 {
+            let movements: Vec<_> = (0..3).map(|j| json!({"account":id((i+j)%100)})).collect();
+            edits.push(Edit::put(
+                "transactions",
+                json!({"id":id(i),"note":"","movements":movements}),
+            ));
+        }
+        v.db().apply(v.db().view().revision(), edits).unwrap();
+        let head = v.save().unwrap();
+        drop(v);
+        let label = if linked { "references" } else { "text" };
+        let v = timed(&format!("{label} open"), || {
+            Vault::open(&path, schema, opts()).unwrap()
+        });
+        assert_eq!(v.head(), head);
+        let edit = Edit::update("transactions", &id(0), json!({"note":"edited"}));
+        timed(&format!("{label} edit"), || {
+            v.db().apply(v.db().view().revision(), vec![edit]).unwrap()
+        });
+        let next = timed(&format!("{label} save"), || v.save().unwrap());
+        assert_ne!(head, next);
+    }
 }

@@ -4,8 +4,8 @@ use serde_json::json;
 fn links() -> Database {
     let model = Model::closed("nodes")
         .primary_key("id", Type::Text)
-        .required_reference("left", "nodes")
-        .required_reference("right", "nodes");
+        .required("left", Type::reference("nodes"))
+        .required("right", Type::reference("nodes"));
     Database::memory(
         DbSchema::new(1).add_model(model).build().unwrap(),
         vec![
@@ -96,7 +96,7 @@ fn moving_link_frees_old_target_and_preserves_new_reference() {
     let targets = Model::closed("targets").primary_key("id", Type::Text);
     let links = Model::closed("links")
         .primary_key("id", Type::Text)
-        .required_reference("target", "targets");
+        .required("target", Type::reference("targets"));
     let schema = DbSchema::new(1)
         .add_model(targets)
         .add_model(links)

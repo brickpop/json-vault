@@ -18,7 +18,7 @@ pub(crate) use files::{Digests, Parent, encode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use upgrade::Load;
+pub(crate) use upgrade::Load;
 use zeroize::Zeroizing;
 
 pub(crate) const HEADER: &str = "manifest.json";

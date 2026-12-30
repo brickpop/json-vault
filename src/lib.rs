@@ -213,15 +213,20 @@ impl State {
             let table = &self.tables[&source];
             let model = table.model.clone();
             let rows = table.rows.clone();
-            for (field, target) in &model.references {
-                let dest = self.tables.get_mut(target).unwrap();
-                let incoming = Arc::make_mut(&mut dest.incoming);
-                for row in rows.values() {
-                    if let Some(id) = row.text(field) {
-                        let (key, _) = dest.rows.get_key_value(id).ok_or(Error::Reference)?;
-                        *incoming.entry(key.clone()).or_default() += 1;
-                    }
-                }
+            for row in rows.values() {
+                model
+                    .root
+                    .links(&Document::Null, &row.document, &mut |target, _, to| {
+                        let dest = self.tables.get_mut(target).unwrap();
+                        let (key, _) = dest
+                            .rows
+                            .get_key_value(to.unwrap())
+                            .ok_or(Error::Reference)?;
+                        *Arc::make_mut(&mut dest.incoming)
+                            .entry(key.clone())
+                            .or_default() += 1;
+                        Ok(())
+                    })?;
             }
         }
         Ok(())
