@@ -452,7 +452,7 @@ pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<(
 
     Ok(())
 }
-/// Issue a device key and print its ID and secret to standard output once.
+/// Issue an access key and print its ID and secret to standard output once.
 pub fn issue_key(state: &Path, name: &str, label: &str) -> Result<()> {
     valid_name(name)?;
     if label.is_empty() || label.len() > 128 {
@@ -481,7 +481,7 @@ pub fn issue_key(state: &Path, name: &str, label: &str) -> Result<()> {
     println!("{id} {key}");
     Ok(())
 }
-/// Revoke the device key with the given ID.
+/// Revoke the access key with the given ID.
 pub fn revoke_key(state: &Path, id: &str) -> Result<()> {
     let vault = open(&self::state(state)?)?;
     if vault.db().view().collection("access")?.get(id)?.is_none() {

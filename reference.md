@@ -34,16 +34,16 @@ Compaction packs Git objects together and stores differences between versions. I
 
 ## Back up to a Git host
 
-Enable the optional `remote` feature on desktop. Use an empty, private Git repository with the same object format as the vault. The host must support Git smart HTTPS and HTTP Basic authentication with a token as the password and `x-access-token` as the username. Use the final HTTPS URL. Redirects are never followed. HTTP is allowed only for literal `127.0.0.1` and `[::1]` during development. Only those two loopback addresses bypass proxy settings. A proxy that intercepts TLS using a certificate your system trusts can see the token.
+Enable the optional `remote` feature on desktop. Use an empty, private Git repository with the same object format as the vault. The host must support Git smart HTTPS and HTTP Basic authentication with the access key as the password. `Remote::new(url, key)` uses `x-access-token` as the user name. For hosts that require a specific name, use `Remote::with_user(url, Some("ana"), key)`. The name must contain 1–255 UTF-8 bytes without colons or control characters. Keep credentials out of the URL. Use the final HTTPS URL. Redirects are never followed. HTTP is allowed only for literal `127.0.0.1` and `[::1]` during development. Only those two loopback addresses bypass proxy settings. A proxy that intercepts TLS using a certificate your system trusts can see the access key.
 
 The compiled [GitHub backup](examples/github_check.rs) and [two-device sync](examples/sync.rs) examples show the calls in context.
 
-Plain vault content and device keys rely on TLS in transit; have your proxy offer the hybrid post-quantum group X25519MLKEM768 (negotiation is best effort), and prefer encrypted vaults for long-lived data.
+Plain vault content and access keys rely on TLS in transit; have your proxy offer the hybrid post-quantum group X25519MLKEM768 (negotiation is best effort), and prefer encrypted vaults for long-lived data.
 
 - Run both calls on a worker thread. Connections and idle download reads time out after 30 seconds. A push can block for up to an hour waiting for the upload and reply. It sends this handle's saved history, excluding unsaved edits. Compare the returned commit with `head()` to detect a newer local save. If the reply is lost, retry the same push. An identical remote head succeeds without another upload. A diverging or newer remote head returns `Conflict`. Fetch and review the changes before merging. For unrelated histories, download to a separate path to compare both copies.
 - Download checks the single-parent history, indexes the pack in place and verifies the latest vault before installing it. A host can still serve an old copy. Use an unused path under an existing private folder. After an I/O error, check whether the vault was installed.
 - Allow space for the pack and its index. One download permits 4 GiB received, 64 GiB of reconstructed objects in total and two million objects. The advertised ref list and other non-pack replies are limited to 1 MiB each. Indexing a hostile pack can use about 670 MiB of memory. Killing the process can leave a `.vault-*` staging directory containing up to 4 GiB of pack data plus the index. For larger trusted backups, use `(umask 077; git clone --bare --no-hardlinks --branch main URL DEST)` and then `Vault::open`.
-- Keep tokens in the system keychain. The vault never stores the token or URL. It wipes its own key buffers when dropped. The caller, transport and TLS library may hold other copies. Plain vaults rely on TLS in transit and are readable by the host. Encrypted vaults still expose metadata and history.
+- Keep access keys in the system keychain. The vault never stores the access key, user name or URL. It wipes its own key buffers when dropped. The caller, transport and TLS library may hold other copies. Plain vaults rely on TLS in transit and are readable by the host. Encrypted vaults still expose metadata and history.
 
 ### Merge after a push conflict
 
@@ -115,7 +115,7 @@ Enable `remote`, build for `wasm32-unknown-unknown` and use `wasm-bindgen --targ
 Use a trusted page and an HTTPS Git host that allows the page's origin, such as `lsond` with `add-origin`. Give each device its own access key. Keep the password, key and unlocked data in the worker. The page must still be trusted. JavaScript copies of secrets cannot be reliably wiped. Browser requests omit cookies and referrers. Redirects, blocked origins and network failures can all appear as `Io`.
 
 ```rust
-let remote = Remote::new(&url, &device_key)?;
+let remote = Remote::new(&url, &access_key)?;
 let vault = RemoteVault::open(remote, schema, Options::password(password)).await?;
 vault.db().apply(vault.db().view().revision(), edits)?;
 let confirmed = vault.save().await?;

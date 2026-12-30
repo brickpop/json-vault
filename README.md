@@ -16,7 +16,7 @@ Choose LSON DB when an app owns a bounded set of JSON records, needs exact schem
 
 Passwords seal row bodies; collection names, row IDs, manifest metadata, Git commits and file sizes remain visible. A plain vault is readable by its Git host. Encryption does not prove a remote copy is the newest. See [protection and format details](reference.md#open-file-format).
 
-Plain vault content and device keys rely on TLS in transit; have your proxy offer the hybrid post-quantum group X25519MLKEM768 (negotiation is best effort), and prefer encrypted vaults for long-lived data.
+Plain vault content and access keys rely on TLS in transit; have your proxy offer the hybrid post-quantum group X25519MLKEM768 (negotiation is best effort), and prefer encrypted vaults for long-lived data.
 
 Store money as `Type::Decimal` strings (for example, `"12.34"`): JavaScript numbers lose integer precision above 2^53.
 
@@ -52,7 +52,7 @@ Choose **SQLite** for larger datasets or ad-hoc SQL, and a server database such 
 | Offline desktop app | `Vault` on macOS, Linux or Windows | Local disk after `save` | [Desktop save and reopen](examples.md#save-a-desktop-vault). At startup, [compact the existing vault](reference.md#compact-a-local-vault) before opening it, only if no other process has it open. |
 | Backup to GitHub or sync desktop devices | `Vault` with the `remote` feature and a compatible Git host or `lsond` | Local save, then a separate push | [Back up to GitHub](examples.md#back-up-to-github) or [sync two devices](examples.md#sync-two-desktop-devices) |
 | Browser vault | `RemoteVault` with the `remote` feature and `lsond` | Memory until an online save succeeds | [Browser app](examples.md#browser-app) |
-| Host private vaults with device keys and browser origins | `lsond` on Linux or macOS | One Git repository per vault | [Operator guide](crates/lsond/README.md) |
+| Host private vaults with access keys and browser origins | `lsond` on Linux or macOS | One Git repository per vault | [Operator guide](crates/lsond/README.md) |
 
 The [scenario guide](https://github.com/brickpop/lson-db/blob/main/examples.md) covers local save, backup, sync, conflicts, schema upgrades, encryption and recovery. The [reference](reference.md) covers limits, format, permissions, Git safety, compaction and browser setup. Public Rust API details are in `cargo doc --open`; use `cargo doc --features remote --open` for the remote API.
 

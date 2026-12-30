@@ -24,7 +24,7 @@ lsond issue-key /var/lib/lsond/state family laptop
 lsond serve /var/lib/lsond/state 127.0.0.1:8080 /usr/bin/git
 ```
 
-`issue-key` prints a key ID and the 256-bit key once. Give the key to that device through a private channel. The control vault stores only its SHA-256 hash, device label and vault name. Give each device, including each browser, its own key. Git clients use `https://HOST/family.git` with a Basic user name such as `device` (1–64 bytes, without a colon) and the device key as password. Keep the key out of command arguments and shell history; use a credential manager or private prompt. Use `lsond revoke-key STATE KEY_ID` to stop that device; the next request fails. `lsond list STATE` shows vaults, allowed origins and key IDs without keys. It prints each device label on one line, escaping backslashes as `\\`, carriage returns as `\r` and line feeds as `\n`. `add-vault` accepts `sha256` (default) or `sha1`. Choose the format before the first upload: Git cannot sync the two formats.
+`issue-key` prints a key ID and the 256-bit key once. Give the key to that device through a private channel. The control vault stores only its SHA-256 hash, device label and vault name. Give each device, including each browser, its own key. Git clients use `https://HOST/family.git` with a Basic user name such as `device` (1–64 bytes, without a colon) and the access key as password. Keep the key out of command arguments and shell history; use a credential manager or private prompt. Use `lsond revoke-key STATE KEY_ID` to stop that device; the next request fails. `lsond list STATE` shows vaults, allowed origins and key IDs without keys. It prints each device label on one line, escaping backslashes as `\\`, carriage returns as `\r` and line feeds as `\n`. `add-vault` accepts `sha256` (default) or `sha1`. Choose the format before the first upload: Git cannot sync the two formats.
 
 If `init` fails, move aside only the new `STATE` folder created by that attempt and rerun `init`. Preserve any existing state.
 
@@ -40,7 +40,7 @@ Check Git with `check_git` before calling `init` and `add_vault`. To serve exist
 
 `Server::run` reserves paths whose first segment ends in `.git`. Your callback handles the rest. The callback receives only the request head. It has 30 seconds to produce a response before the server returns 503. This deadline excludes transmission time.
 
-Use `DeviceKeys::valid` for private routes. It checks the device key without checking `Origin`, so cookie login would need its own origin check. Repeated `Authorization` fields invalidate the credential for both Git requests and `DeviceKeys::valid`.
+Use `DeviceKeys::valid` for private routes. It checks the access key without checking `Origin`, so cookie login would need its own origin check. Repeated `Authorization` fields invalidate the credential for both Git requests and `DeviceKeys::valid`.
 
 Common headers apply last to all application responses, including Git and errors. `run` rejects common `Vary` and `Access-Control-*` headers before accepting connections so they cannot overwrite per-request origin rules. Hyper can reject malformed HTTP before application headers apply.
 
@@ -74,7 +74,7 @@ Remove an allowed origin when the site must no longer connect:
 lsond remove-origin /var/lib/lsond/state family https://vault.example
 ```
 
-This removes the registration. It cannot revoke the server’s own origin. Device keys remain valid. Use `lsond revoke-key STATE KEY_ID` to revoke the key independently.
+This removes the registration. It cannot revoke the server’s own origin. Access keys remain valid. Use `lsond revoke-key STATE KEY_ID` to revoke the key independently.
 
 ## State and maintenance
 

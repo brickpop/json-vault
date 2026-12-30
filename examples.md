@@ -36,7 +36,7 @@ Use [`github_check.rs`](https://github.com/brickpop/lson-db/blob/main/examples/g
 
 ## Sync two desktop devices
 
-Use [`sync.rs`](https://github.com/brickpop/lson-db/blob/main/examples/sync.rs) for two local copies with a shared Git smart HTTPS host. It pushes from the first, downloads to the second, pushes a new row there, then fetches, merges and saves on the first. Set `LSONDB_SYNC_URL` and `LSONDB_SYNC_TOKEN` for a dedicated **empty SHA-1 repository** and run `cargo run --locked --features remote --example sync`. The example uses a fixed demonstration password; supply the user's own password securely in an app. For `lsond`, the [operator setup](https://github.com/brickpop/lson-db/blob/main/crates/lsond/README.md#install-and-start) creates a SHA-256 sample vault that cannot host this example. After `lsond init`, create a separate empty vault with `lsond add-vault STATE demo sha1`, then run `lsond issue-key STATE demo desktop`. Set `LSONDB_SYNC_URL=https://HOST/demo.git` and `LSONDB_SYNC_TOKEN` to the issued device key.
+Use [`sync.rs`](https://github.com/brickpop/lson-db/blob/main/examples/sync.rs) for two local copies with a shared Git smart HTTPS host. It pushes from the first, downloads to the second, pushes a new row there, then fetches, merges and saves on the first. Set `LSONDB_SYNC_URL` and `LSONDB_SYNC_TOKEN` for a dedicated **empty SHA-1 repository** and run `cargo run --locked --features remote --example sync`. The example uses a fixed demonstration password; supply the user's own password securely in an app. For `lsond`, the [operator setup](https://github.com/brickpop/lson-db/blob/main/crates/lsond/README.md#install-and-start) creates a SHA-256 sample vault that cannot host this example. After `lsond init`, create a separate empty vault with `lsond add-vault STATE demo sha1`, then run `lsond issue-key STATE demo desktop`. Set `LSONDB_SYNC_URL=https://HOST/demo.git` and `LSONDB_SYNC_TOKEN` to the issued access key.
 
 ## Resolve a conflicting edit
 
@@ -48,7 +48,7 @@ Use [`schema_upgrade.rs`](https://github.com/brickpop/lson-db/blob/main/examples
 
 ## Choose plain or encrypted storage
 
-Use [`encryption.rs`](https://github.com/brickpop/lson-db/blob/main/examples/encryption.rs) to compare plain and password vaults with the same schema and row. Run `cargo run --locked --example encryption`. Replace the demonstration password. Password mode seals row bodies, but collection names, IDs, sizes and history remain visible. A vault password decrypts those bodies; a host device key authorizes network access and cannot decrypt them. Use random IDs when these reveal sensitive facts. Old backups remain readable with their old password after a password change.
+Use [`encryption.rs`](https://github.com/brickpop/lson-db/blob/main/examples/encryption.rs) to compare plain and password vaults with the same schema and row. Run `cargo run --locked --example encryption`. Replace the demonstration password. Password mode seals row bodies, but collection names, IDs, sizes and history remain visible. A vault password decrypts those bodies; a host access key authorizes network access and cannot decrypt them. Use random IDs when these reveal sensitive facts. Old backups remain readable with their old password after a password change.
 
 ## Start a fresh vault
 
@@ -68,7 +68,7 @@ Use [`save_unknown.rs`](https://github.com/brickpop/lson-db/blob/main/examples/s
 
 **Use your own page.** Use a dedicated demo repository. **Every successful open in the page below inserts or replaces book `b1` with “Dune” and saves it.** The vault must use the exact [version 1 books schema](https://github.com/brickpop/lson-db/blob/main/examples/browser/online.rs), with a text ID and an indexed title.
 
-1. Follow the [operator guide](https://github.com/brickpop/lson-db/blob/main/crates/lsond/README.md#install-and-start) to add an empty repository, issue a browser device key and allow your page’s origin with `add-origin`.
+1. Follow the [operator guide](https://github.com/brickpop/lson-db/blob/main/crates/lsond/README.md#install-and-start) to add an empty repository, issue a browser access key and allow your page’s origin with `add-origin`.
 2. Serve the contents of `target/web/` from the test build (`$CARGO_TARGET_DIR/web/` if set). Keep the generated JS, WASM and `snippets/` together. The module loads the [fetch adapter](https://github.com/brickpop/lson-db/blob/main/src/git/fetch.js) automatically. Copy [create.js](https://github.com/brickpop/lson-db/blob/main/examples/browser/create.js) and [the example worker.js](https://github.com/brickpop/lson-db/blob/main/examples/browser/worker.js) beside them. Serve your page there too, over HTTPS. The worker in `tests/browser/` is for testing only.
 3. Supply the HTTPS repository `url`, device `key` and vault `password` at runtime. Your page provides `showStatus` to display replies. A new repository has no vault yet. Run this once to call `RemoteVault::create` with the books schema. Wait for `created`. If the reply is lost, try opening before creating again.
 
