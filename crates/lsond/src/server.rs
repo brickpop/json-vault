@@ -186,7 +186,7 @@ struct State {
     waiters: Mutex<HashMap<String, Arc<Semaphore>>>,
     requests: Mutex<HashMap<String, Arc<Semaphore>>>,
     connections: Arc<Semaphore>,
-    serve_lock: fs::File,
+    serve_lock: control::FolderLock,
     retry: Mutex<HashMap<String, std::time::Instant>>,
 }
 #[derive(Clone, Copy)]
@@ -316,7 +316,7 @@ fn hooks_at(state: &Path) -> Result<()> {
 /// A bound loopback listener with exclusive use of the state folder.
 pub struct Server {
     listener: TcpListener,
-    state: Arc<State>,
+    state: State,
     local: SocketAddr,
     own: Arc<str>,
 }
@@ -361,7 +361,17 @@ impl Server {
         if serve_lock.metadata()?.permissions().mode() & 0o777 != 0o700 {
             return Err("state folder must be private, run chmod 700 on the folder".into());
         }
-        serve_lock.try_lock()?;
+        let lock = control::FolderLock::acquire(serve_lock)?;
+        Self::bind_locked(root, lock, address, git, external).await
+    }
+
+    async fn bind_locked(
+        root: PathBuf,
+        serve_lock: control::FolderLock,
+        address: SocketAddr,
+        git: &Path,
+        external: Option<&str>,
+    ) -> Result<Self> {
         if !root.join("control.git").try_exists()? {
             return Err("missing control data, run init in an empty folder".into());
         }
@@ -380,7 +390,7 @@ impl Server {
         control::check_git(&git)?;
         clean_interrupted(&root)?;
         hooks_at(&root)?;
-        let state = Arc::new(State {
+        let state = State {
             control,
             root,
             git,
@@ -390,7 +400,7 @@ impl Server {
             connections: Arc::new(Semaphore::new(connection_cap())),
             serve_lock,
             retry: Mutex::default(),
-        });
+        };
         let listener = TcpListener::bind(address).await?;
         let local = listener.local_addr()?;
         let origin = match external {
@@ -437,10 +447,12 @@ impl Server {
         }
         let Self {
             listener,
-            state,
+            mut state,
             own,
             ..
         } = self;
+        state.serve_lock.start_serving();
+        let state = Arc::new(state);
         let other = Arc::new(other);
         let headers = Arc::new(headers);
         loop {
@@ -1018,7 +1030,7 @@ async fn maintain(state: &State, name: &str, guard: Guard) -> Result<()> {
 
 fn supervise(state: &State, command: &mut Command) {
     command.as_std_mut().process_group(0);
-    let fd = state.serve_lock.as_raw_fd();
+    let fd = state.serve_lock.file.as_raw_fd();
     unsafe {
         command.as_std_mut().pre_exec(move || {
             if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {

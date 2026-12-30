@@ -176,6 +176,35 @@ pub(super) fn owned_folder(state: &Path) -> io::Result<File> {
     Ok(folder)
 }
 
+pub(super) struct FolderLock {
+    pub file: File,
+    serving: bool,
+}
+
+impl FolderLock {
+    pub fn acquire(file: File) -> Result<Self> {
+        file.try_lock()?;
+        Ok(Self {
+            file,
+            serving: false,
+        })
+    }
+
+    pub fn start_serving(&mut self) {
+        self.serving = true;
+    }
+}
+
+impl Drop for FolderLock {
+    fn drop(&mut self) {
+        // Before serving, an unrelated child between fork and exec can delay
+        // release. Once serving, Git children must keep the lock via fd 3.
+        if !self.serving {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 /// Prepare a new or empty folder for private server state.
 pub fn init(state: &Path) -> Result<()> {
     if let Err(error) = fs::DirBuilder::new().mode(0o700).create(state)
@@ -184,7 +213,8 @@ pub fn init(state: &Path) -> Result<()> {
         return Err(error.into());
     }
     let folder = owned_folder(state)?;
-    folder.try_lock()?;
+    let lock = FolderLock::acquire(folder)?;
+    let folder = &lock.file;
     let require_empty = || -> Result<()> {
         if fs::read_dir(state)?.next().transpose()?.is_some() {
             return Err("init needs an empty state folder".into());

@@ -11,7 +11,7 @@ fn fixture(script: &str) -> (tempfile::TempDir, State, GitRequest) {
         control: Default::default(),
         git,
         retry: Mutex::default(),
-        serve_lock: fs::File::open(&root).unwrap(),
+        serve_lock: control::FolderLock::acquire(fs::File::open(&root).unwrap()).unwrap(),
         root,
         locks: Mutex::default(),
         waiters: Mutex::default(),
@@ -214,4 +214,68 @@ async fn alert_while_child_is_still_running() {
     assert_eq!(alerts, 1);
     assert!(child.try_wait().unwrap().is_none());
     child.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_releases_the_folder_before_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::init(dir.path()).unwrap();
+    let git = test_git();
+    let bind = || Server::bind(dir.path(), "127.0.0.1:0".parse().unwrap(), &git, None);
+    let server = bind().await.unwrap();
+    // Like a child between fork and exec, this shares the open file description.
+    let inherited = server.state.serve_lock.file.try_clone().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::VARY, "*".parse().unwrap());
+    let result = server.run(headers, |_, _| async { unreachable!() }).await;
+    assert!(result.unwrap_err().to_string().contains("reserved"));
+    let next = bind().await.unwrap();
+    drop(inherited);
+    let inherited = next.state.serve_lock.file.try_clone().unwrap();
+    drop(next);
+    let unstarted = bind().await.unwrap();
+    drop(inherited);
+    let inherited = unstarted.state.serve_lock.file.try_clone().unwrap();
+    drop(unstarted.run(HeaderMap::new(), |_, _| async { unreachable!() }));
+    let root = dir.path().canonicalize().unwrap();
+    let lock = control::FolderLock::acquire(control::owned_folder(&root).unwrap()).unwrap();
+    drop(inherited);
+    let inherited = lock.file.try_clone().unwrap();
+    let error = Server::bind_locked(root, lock, "0.0.0.0:0".parse().unwrap(), &git, None)
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("loopback"));
+    bind().await.unwrap();
+    drop(inherited);
+}
+
+fn test_git() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn serving_leaves_the_folder_locked_for_git() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::init(dir.path()).unwrap();
+    let git = test_git();
+    let bind = || Server::bind(dir.path(), "127.0.0.1:0".parse().unwrap(), &git, None);
+    let server = bind().await.unwrap();
+    let inherited = server.state.serve_lock.file.try_clone().unwrap();
+    {
+        let run = server.run(HeaderMap::new(), |_, _| async { unreachable!() });
+        tokio::pin!(run);
+        assert!(futures_util::poll!(run).is_pending());
+    }
+    let error = bind().await.err().unwrap();
+    assert!(matches!(
+        error.downcast_ref::<fs::TryLockError>(),
+        Some(fs::TryLockError::WouldBlock)
+    ));
+    // Other children can still be between fork and exec. git_http.py checks
+    // eventual reacquisition after the real Git process exits.
+    drop(inherited);
 }
