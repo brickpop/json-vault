@@ -2,8 +2,22 @@
 name = "lsondb"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.101"
 license = "MPL-2.0"
-publish = false
+description = "A JSON ledger database"
+repository = "https://github.com/brickpop/lson-db"
+readme = "README.md"
+keywords = ["json", "database", "ledger", "git", "wasm"]
+categories = ["database-implementations", "wasm"]
+include = [
+    "/LICENSE", "/README.md", "/examples.md", "/reference.md",
+    "/src/**/*.rs", "/src/git/fetch.js",
+    "!**/tests.rs", "!**/*_tests.rs", "!**/tests/**",
+    "!/src/vault/faults.rs", "!/src/vault/upgrades.rs",
+]
+
+[package.metadata.docs.rs]
+features = ["remote"]
 
 [features]
 remote = ["gix/blocking-http-transport-reqwest-rust-tls", "dep:reqwest",

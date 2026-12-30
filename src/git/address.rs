@@ -11,7 +11,7 @@ pub struct Remote {
     pub(super) authorization: Zeroizing<String>,
 }
 impl Remote {
-    /// Use HTTPS, or HTTP to literal 127.0.0.1 or [::1] for local development.
+    /// Use HTTPS, or HTTP to literal `127.0.0.1` or `[::1]` for local development.
     /// Credentials, queries and fragments are not accepted in the URL.
     pub fn new(url: &str, key: &str) -> Result<Self> {
         let invalid = Io(io::ErrorKind::InvalidInput);

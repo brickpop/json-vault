@@ -89,3 +89,24 @@ test-browser:
     wasm-bindgen --target web --out-dir "$CARGO_TARGET_DIR/web" "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/browser_check.wasm"
     desktop=$(cargo build --locked --release --bin browser-check --message-format=json-render-diagnostics)
     printf '%s\n' "$server" "$desktop" | node run.mjs "$CARGO_TARGET_DIR/web" "$(command -v git)"
+
+# Publish lsondb to crates.io from clean main, or preview with just publish --dry-run
+[group('project')]
+publish mode="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mode={{quote(mode)}}
+    [[ -z "$mode" || "$mode" == --dry-run ]] || { echo "Usage: just publish [--dry-run]" >&2; exit 1; }
+    changes=$(git status --porcelain)
+    [[ -z "$changes" ]] || { echo "Commit changes before publishing." >&2; exit 1; }
+    [[ "$(git branch --show-current)" == main ]] || { echo "Publish from main." >&2; exit 1; }
+    dir=$(mktemp -d)
+    dir=$(cd "$dir" && pwd -P)
+    trap 'rm -rf "$dir"' EXIT
+    git archive HEAD | tar -xf - -C "$dir"
+    cd "$dir"
+    cargo package --locked -p lsondb --list
+    cargo publish --locked -p lsondb --registry crates-io --dry-run
+    if [[ -z "$mode" ]]; then
+        cargo publish --locked -p lsondb --registry crates-io
+    fi

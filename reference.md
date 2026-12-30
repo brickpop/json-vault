@@ -132,7 +132,7 @@ let confirmed = vault.save().await?;
 
 ### Test in Chromium
 
-On Linux or macOS, follow [Build and check](README.md#build-and-check) for Rust, rustfmt, Clippy and the WASM target. Install the C compiler listed in [Check the remote feature](#check-the-remote-feature). Make sure Git 2.39 or newer is on `PATH`. Install Node.js, npm and the wasm-bindgen CLI matching [the lockfile](Cargo.lock).
+On Linux or macOS, follow [Build this repository](README.md#build-this-repository) for Rust, rustfmt, Clippy and the WASM target. Install the C compiler listed in [Check the remote feature](#check-the-remote-feature). Make sure Git 2.39 or newer is on `PATH`. Install Node.js, npm and the wasm-bindgen CLI matching [the lockfile](Cargo.lock).
 
 Run `npm ci --ignore-scripts --prefix tests/browser`, then `tests/browser/node_modules/.bin/playwright install chromium` and `just test-browser`.
 

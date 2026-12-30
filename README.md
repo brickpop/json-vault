@@ -4,7 +4,11 @@ LSON DB is a JSON ledger database you can embed in your app. It keeps a vault’
 
 Desktop apps can edit and save offline. Optional password encryption protects document bodies. The same Rust library runs natively and in WebAssembly.
 
-Start with the [working examples](examples.md). The library is [MPL-2.0](LICENSE); the separate `lsond` server is [AGPL-3.0](crates/lsond/LICENSE).
+## Use the crate
+
+Use Rust 1.101 or newer. Add `lsondb = "0.1"` under `[dependencies]` in your `Cargo.toml`. For desktop sync or a browser vault, use `lsondb = { version = "0.1", features = ["remote"] }` instead.
+
+Start with the [working examples](https://github.com/brickpop/lson-db/blob/main/examples.md). The library is [MPL-2.0](https://github.com/brickpop/lson-db/blob/main/LICENSE); the separate `lsond` server is [AGPL-3.0](https://github.com/brickpop/lson-db/blob/main/crates/lsond/LICENSE).
 
 ## Should I use it?
 
@@ -47,11 +51,11 @@ Choose **SQLite** for larger datasets or ad-hoc SQL, and a server database such 
 | Temporary data, tests or a WASM working set | `Database` | Memory only | [In-memory books](examples.md#try-the-in-memory-database) |
 | Offline desktop app | `Vault` on macOS, Linux or Windows | Local disk after `save` | [Desktop save and reopen](examples.md#save-a-desktop-vault). At startup, [compact the existing vault](reference.md#compact-a-local-vault) before opening it, only if no other process has it open. |
 | Backup to GitHub or sync desktop devices | `Vault` with the `remote` feature and a compatible Git host or `lsond` | Local save, then a separate push | [Back up to GitHub](examples.md#back-up-to-github) or [sync two devices](examples.md#sync-two-desktop-devices) |
-| Browser vault | `RemoteVault` with `lsond` | Memory until an online save succeeds | [Browser app](examples.md#browser-app) |
+| Browser vault | `RemoteVault` with the `remote` feature and `lsond` | Memory until an online save succeeds | [Browser app](examples.md#browser-app) |
 | Host private vaults with device keys and browser origins | `lsond` on Linux or macOS | One Git repository per vault | [Operator guide](crates/lsond/README.md) |
 
-The [scenario guide](examples.md) covers local save, backup, sync, conflicts, schema upgrades, encryption and recovery. The [reference](reference.md) covers limits, format, permissions, Git safety, compaction and browser setup. Public Rust API details are in `cargo doc --open`; use `cargo doc --features remote --open` for the remote API.
+The [scenario guide](https://github.com/brickpop/lson-db/blob/main/examples.md) covers local save, backup, sync, conflicts, schema upgrades, encryption and recovery. The [reference](reference.md) covers limits, format, permissions, Git safety, compaction and browser setup. Public Rust API details are in `cargo doc --open`; use `cargo doc --features remote --open` for the remote API.
 
-## Build and check
+## Build this repository
 
 Install stable Rust, rustfmt, Clippy, a native linker, Git 2.39 or newer with SHA-256 support on `PATH`, Node.js, Python 3 and `just`. Add WASM with `rustup target add wasm32-unknown-unknown`. On Linux and macOS, also run `rustup target add aarch64-apple-darwin` for the server check. Run `just check`, `just test` and `just build`. For the desktop remote feature, follow the [remote build prerequisites](reference.md#check-the-remote-feature) and run `just features=remote check test build`. `just test-docs` also needs a C compiler; it runs the desktop and memory Rust scenarios against local fixtures, including remote examples. Follow the [Chromium setup](reference.md#test-in-chromium) and run `just test-browser`.
