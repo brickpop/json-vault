@@ -25,6 +25,7 @@ pub struct Version {
 pub struct ModelChanges {
     fields: BTreeMap<String, Field>,
     indexes: BTreeMap<String, bool>,
+    unique: BTreeMap<String, bool>,
     optional: BTreeMap<String, bool>,
     duplicate: bool,
 }
@@ -41,6 +42,16 @@ impl ModelChanges {
     }
     fn toggle(mut self, key: &str, add: bool) -> Self {
         self.duplicate |= self.indexes.insert(key.into(), add).is_some();
+        self
+    }
+    /// Require distinct non-null values, replacing any ordinary index.
+    pub fn unique(mut self, key: &str) -> Self {
+        self.duplicate |= self.unique.insert(key.into(), true).is_some();
+        self
+    }
+    /// Remove uniqueness and its index. Call index as well to keep a plain index.
+    pub fn drop_unique(mut self, key: &str) -> Self {
+        self.duplicate |= self.unique.insert(key.into(), false).is_some();
         self
     }
     /// Add an index on a top-level text, decimal, date or reference field.
@@ -96,7 +107,23 @@ impl ModelChanges {
             }
             field.optional = optional;
         }
+        for (key, add) in self.unique {
+            if m.unique.contains(&key) == add || matches!(self.fields.get(&key), Some(Field::Drop))
+            {
+                return Err(Schema);
+            }
+            if add {
+                m.indexes.insert(name(&key)?);
+                m.unique.insert(key);
+            } else {
+                m.indexes.remove(&key);
+                m.unique.remove(&key);
+            }
+        }
         for (key, add) in self.indexes {
+            if m.unique.contains(&key) {
+                return Err(Schema);
+            }
             if m.indexes.contains(&key) == add
                 || (add && matches!(self.fields.get(&key), Some(Field::Drop)))
             {
@@ -117,6 +144,7 @@ impl ModelChanges {
             match op {
                 Field::Drop => {
                     fields.remove(&key);
+                    m.unique.remove(&key);
                     m.indexes.remove(&key);
                 }
                 change => {
@@ -276,6 +304,9 @@ impl Version {
                 fields.insert(name(new)?, field);
                 if m.id == *old {
                     m.id.clone_from(new)
+                }
+                if m.unique.remove(old) {
+                    m.unique.insert(new.clone());
                 }
                 if m.indexes.remove(old) {
                     m.indexes.insert(new.clone());

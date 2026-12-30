@@ -73,7 +73,7 @@ try {
   const origin = "http://" + (await listen(pageServer));
   cli("init");
   const fixtures = {};
-  for (const name of ["plain", "secret", "race", "scale", "merge", "password", "books"]) {
+  for (const name of ["plain", "secret", "race", "scale", "merge", "unique", "password", "books"]) {
     cli("add-vault", name, name === "plain" ? "sha1" : "sha256", git);
     cli("add-origin", name, origin);
     const key = cli("issue-key", name, "browser").trim().split(/\s+/).at(-1);
@@ -148,6 +148,7 @@ try {
   assert.equal(await books("save"), "saved");
   await a("check", fixtures.books);
   await a("merge", fixtures.merge);
+  await a("unique", fixtures.unique);
   await a("password", fixtures.password);
   const b = await worker();
   await Promise.all([a("ready", fixtures.race), b("ready", second)]);

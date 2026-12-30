@@ -54,7 +54,18 @@ pub(crate) fn fingerprint(schema: &crate::DbSchema) -> String {
                     _ => None,
                 })
                 .collect();
-            json!([name, m.id, shape(&m.root, 0), refs, m.indexes])
+            let plain: Vec<_> = m.indexes.difference(&m.unique).collect();
+            let mut fields = vec![
+                json!(name),
+                json!(m.id),
+                shape(&m.root, 0),
+                json!(refs),
+                json!(plain),
+            ];
+            if !m.unique.is_empty() {
+                fields.push(json!(m.unique))
+            }
+            Value::Array(fields)
         })
         .collect();
     let (steps, parent) = match schema.previous.as_deref() {

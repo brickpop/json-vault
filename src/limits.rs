@@ -5,6 +5,8 @@ pub(crate) const MAX_ROWS: usize = 1_000_000;
 /// Trusted per-database policy. Defaults: 1,000,000 rows, 64 MiB per
 /// collected result and 1.5 GB estimated row and index memory. The encoded database
 /// is also capped at 256 MiB and each document at 1 MiB.
+/// The estimate excludes temporary memory used to check uniqueness on open
+/// and at each upgrade step. Each check holds one field’s set of borrowed values at a time.
 /// Each setter replaces the previous setting. Construction checks the final values.
 #[must_use = "Keep the returned Limits or chain the setters. Each setter returns a new policy."]
 #[derive(Clone, Copy)]

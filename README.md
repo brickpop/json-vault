@@ -19,7 +19,7 @@ Store money as `Type::Decimal` strings (for example, `"12.34"`): JavaScript numb
 ## Why LSON DB
 
 - **The ledger stays with the data.** Earlier commits keep rows even after deletion. Devices use their shared history to merge offline edits.
-- **Your schema is code.** Define typed fields, indexes and references; rows are checked in memory on every edit and open. When an older vault opens, your versioned conversions run; saving records the upgrade.
+- **Your schema is code.** Define typed fields, [unique fields](reference.md#unique-fields), indexes and references; rows are checked in memory on every edit and open. When an older vault opens, your versioned conversions run; saving records the upgrade.
 - **Queries use Rust calls.** Read by ID or exact indexed match, page through a stable view and apply atomic edits against a revision. There is no SQL to compile at runtime and no risk of SQL injection.
 - **Plain data stays readable.** Scripts and agents can read a plain vault with Git and a JSON parser. Make edits through the library so its row format, manifest digests and Git commit stay consistent. Encrypted rows need the password and a compatible reader.
 - **Embed it where the app runs.** Use the Rust library in a server or desktop app, or use its in-memory core in browser WASM. A browser vault saves online to `lsond`.

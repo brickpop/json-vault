@@ -189,3 +189,61 @@ pub async fn check_book(url: String, key: String) -> Result<(), JsValue> {
     );
     Ok(())
 }
+
+#[wasm_bindgen]
+pub async fn check_unique(url: String, key: String) -> Result<(), JsValue> {
+    use lsondb::{Broken, DbSchema, Error};
+    let remote = || Remote::new(&url, &key).map_err(error);
+    let upgraded = || {
+        DbSchema::from(&schema())
+            .version(2)
+            .change_model("notes", |m| m.unique("label"))
+            .build()
+            .unwrap()
+    };
+    let note =
+        |id: &str, label: &str| Edit::put("notes", serde_json::json!({"id":id,"label":label}));
+    let apply = |v: &RemoteVault, edits| v.db().apply(v.db().view().revision(), edits).unwrap();
+    let old = RemoteVault::create(remote()?, schema(), options(true))
+        .await
+        .map_err(error)?;
+    apply(&old, vec![note("a", "same"), note("b", "same")]);
+    old.save().await.map_err(error)?;
+    assert!(matches!(
+        RemoteVault::open(remote()?, upgraded(), options(true)).await,
+        Err(VaultError::Schema(Error::Unique))
+    ));
+    let repair = RemoteVault::open(remote()?, schema(), options(true))
+        .await
+        .map_err(error)?;
+    apply(&repair, vec![note("b", "fixed")]);
+    repair.save().await.map_err(error)?;
+    let local = RemoteVault::open(remote()?, upgraded(), options(true))
+        .await
+        .map_err(error)?;
+    apply(&local, vec![note("c", "new")]);
+    apply(&repair, vec![note("d", "new")]);
+    repair.save().await.map_err(error)?;
+    let incoming = local.fetch(&[]).await.map_err(error)?.unwrap();
+    assert!(incoming.conflicts().is_empty());
+    assert_eq!(
+        local.merge(&incoming, vec![]),
+        Err(VaultError::Schema(Error::Unique))
+    );
+    let broken = local
+        .db()
+        .view()
+        .broken(incoming.edits(vec![]).map_err(error)?)
+        .unwrap();
+    assert!(matches!(broken.as_slice(),[Broken::Unique{ids,..}] if ids==&["c","d"]));
+    local
+        .merge(&incoming, vec![note("d", "other")])
+        .map_err(error)?;
+    local.save().await.map_err(error)?;
+    let reopened = RemoteVault::open(remote()?, upgraded(), options(true))
+        .await
+        .map_err(error)?;
+    let notes = reopened.db().view().collection("notes").unwrap();
+    assert!(notes.get("d").unwrap().unwrap()["label"] == "other");
+    Ok(())
+}

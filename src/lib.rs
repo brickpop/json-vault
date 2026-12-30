@@ -1,10 +1,12 @@
 //! In-memory JSON documents, indexed reads, atomic edits and native Git vaults.
 #![doc = include_str!("../examples.md")]
+mod broken;
 #[cfg(any(not(target_arch = "wasm32"), feature = "remote"))]
 mod codec;
 #[cfg(test)]
 #[path = "../tests/corruption/mutate.rs"]
 mod corrupt_mutate;
+pub use broken::Broken;
 mod edit;
 #[cfg(test)]
 mod edit_tests;
@@ -51,6 +53,7 @@ pub enum Error {
     Document,
     Duplicate,
     Reference,
+    Unique,
     LimitExceeded,
     InvalidLimits,
     UnsupportedQuery,
@@ -67,6 +70,7 @@ impl std::fmt::Display for Error {
             Self::Collection => "Unknown collection",
             Self::Document => "Invalid document",
             Self::Duplicate => "Duplicate key",
+            Self::Unique => "Value already used",
             Self::Reference => "Missing referenced row",
             Self::LimitExceeded => "Limit exceeded",
             Self::InvalidLimits => "Invalid limits",
@@ -227,6 +231,17 @@ impl State {
                             .or_default() += 1;
                         Ok(())
                     })?;
+            }
+        }
+        // Intermediate versions have no indexes yet. Borrow one field at a time.
+        for table in self.tables.values() {
+            for field in &table.model.unique {
+                let mut seen = BTreeSet::new();
+                for value in table.rows.values().filter_map(|row| row.text(field)) {
+                    if !seen.insert(value) {
+                        return Err(Error::Unique);
+                    }
+                }
             }
         }
         Ok(())

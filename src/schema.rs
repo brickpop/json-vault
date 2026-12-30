@@ -45,7 +45,7 @@ pub struct Type(Result<Shape, Error>);
 pub(crate) struct Shape {
     pub kind: Kind,
     pub optional: bool,
-    links: bool,
+    pub(crate) links: bool,
     nodes: usize,
     depth: usize,
 }
@@ -221,6 +221,7 @@ pub(crate) struct Definition {
     pub root: Shape,
     pub id: String,
     pub indexes: BTreeSet<String>,
+    pub unique: BTreeSet<String>,
 }
 
 impl Model {
@@ -233,6 +234,7 @@ impl Model {
             root: Shape::new(Kind::Object(BTreeMap::new())),
             id: String::new(),
             indexes: BTreeSet::new(),
+            unique: BTreeSet::new(),
         }))
     }
     fn change(self, f: impl FnOnce(&mut Definition) -> Result<(), Error>) -> Self {
@@ -257,6 +259,13 @@ impl Model {
     /// Declare a field that stores a value of its type or `null`.
     pub fn optional(self, key: &str, field: Type) -> Self {
         self.change(|d| d.root.insert(key, field, true))
+    }
+    /// Index a top-level field and require distinct non-null values.
+    pub fn unique(self, key: &str) -> Self {
+        self.index(key).change(|d| {
+            d.unique.insert(key.into());
+            Ok(())
+        })
     }
     /// Index a top-level text, date, decimal or reference field for equality queries.
     pub fn index(self, key: &str) -> Self {

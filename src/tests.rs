@@ -354,3 +354,21 @@ fn stable_reference_fingerprints() {
     };
     assert_ne!(fingerprint("a"), fingerprint("b"));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unique_fingerprint() {
+    let model = || {
+        Model::closed("a")
+            .primary_key("id", Type::Text)
+            .required("v", Type::Text)
+    };
+    let fingerprint = |m| DbSchema::new(1).add_model(m).build().unwrap().binding;
+    let unique = fingerprint(model().unique("v"));
+    assert_eq!(
+        unique,
+        "a322fe82da715355784cbdd4eef45600ab786f07ce6e2c16b8bebbb20596550b"
+    );
+    assert_ne!(unique, fingerprint(model()));
+    assert_ne!(unique, fingerprint(model().index("v")));
+}

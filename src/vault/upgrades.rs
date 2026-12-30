@@ -667,6 +667,8 @@ fn nested_counts_match_reopened_vault() {
                 .primary_key("id", Type::Text)
                 .required("label", Type::Text)
                 .index("label")
+                .required("token", Type::Text)
+                .unique("token")
                 .required("links", Type::array(Type::reference("nodes"))),
         )
         .build()
@@ -687,7 +689,7 @@ fn nested_counts_match_reopened_vault() {
     let row = |i: u32, label: u32, links: Vec<String>| {
         Edit::put(
             "nodes",
-            json!({"id":i.to_string(),"label":label.to_string(),"links":links}),
+            json!({"id":i.to_string(),"label":label.to_string(),"token":format!("{i}-{label}"),"links":links}),
         )
     };
     db.apply(
@@ -695,6 +697,16 @@ fn nested_counts_match_reopened_vault() {
         (0..8).map(|i| row(i, i, vec![])).collect(),
     )
     .unwrap();
+    let before = db.view();
+    assert_eq!(
+        db.apply(
+            before.revision(),
+            vec![Edit::update("nodes", "0", json!({"token":"1-1"}))]
+        )
+        .err(),
+        Some(Error::Unique)
+    );
+    assert_eq!(before.revision(), db.view().revision());
     let check = |edits| {
         db.apply(db.view().revision(), edits).unwrap();
         vault.save().unwrap();
@@ -738,4 +750,48 @@ fn nested_counts_match_reopened_vault() {
         }
         check(edits);
     }
+}
+
+#[test]
+fn unique_each_version_requires_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let first = old();
+    let second = DbSchema::from(&first)
+        .version(2)
+        .change_model("old", |m| m.unique("v"))
+        .build()
+        .unwrap();
+    let third = DbSchema::from(&second)
+        .version(3)
+        .change_model("old", |m| m.drop_unique("v"))
+        .build()
+        .unwrap();
+    let v = Vault::create(&path, first.clone(), Options::plain(), ObjectFormat::Sha256).unwrap();
+    let put = |id: &str, value: &str| Edit::put("old", json!({"key":id,"text":"x","v":value}));
+    v.db()
+        .apply(
+            v.db().view().revision(),
+            vec![put("a", "duplicate"), put("b", "duplicate")],
+        )
+        .unwrap();
+    let head = v.save().unwrap();
+    drop(v);
+    for schema in [second, third.clone()] {
+        assert!(matches!(
+            Vault::open(&path, schema, Options::plain()),
+            Err(VaultError::Schema(Error::Unique))
+        ));
+    }
+    let repair = Vault::open(&path, first, Options::plain()).unwrap();
+    assert_eq!(repair.head(), head);
+    repair
+        .db()
+        .apply(repair.db().view().revision(), vec![put("b", "fixed")])
+        .unwrap();
+    repair.save().unwrap();
+    let v = Vault::open(&path, third, Options::plain()).unwrap();
+    v.db()
+        .apply(v.db().view().revision(), vec![put("b", "duplicate")])
+        .unwrap();
 }

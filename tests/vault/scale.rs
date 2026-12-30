@@ -251,7 +251,7 @@ fn movement_links() {
         drop(v);
         let label = if linked { "references" } else { "text" };
         let v = timed(&format!("{label} open"), || {
-            Vault::open(&path, schema, opts()).unwrap()
+            Vault::open(&path, schema.clone(), opts()).unwrap()
         });
         assert_eq!(v.head(), head);
         let edit = Edit::update("transactions", &id(0), json!({"note":"edited"}));
@@ -260,5 +260,32 @@ fn movement_links() {
         });
         let next = timed(&format!("{label} save"), || v.save().unwrap());
         assert_ne!(head, next);
+        drop(v);
+        if linked {
+            let second = DbSchema::from(&schema)
+                .version(2)
+                .change_model("accounts", |m| m.unique("id"))
+                .build()
+                .unwrap();
+            let third = DbSchema::from(&second)
+                .version(3)
+                .rename_field("transactions", "note", "memo")
+                .build()
+                .unwrap();
+            let upgraded = timed("open versions 1 to 3", || {
+                Vault::open(&path, third, opts()).unwrap()
+            });
+            assert_eq!(
+                upgraded
+                    .db()
+                    .view()
+                    .collection("transactions")
+                    .unwrap()
+                    .get(&id(0))
+                    .unwrap()
+                    .unwrap()["memo"],
+                "edited"
+            );
+        }
     }
 }

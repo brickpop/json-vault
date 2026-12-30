@@ -1,4 +1,4 @@
-import init, { Client, derive, check_book } from "./browser_check.js";
+import init, { Client, derive, check_book, check_unique } from "./browser_check.js";
 const ready = init();
 const real = globalThis.fetch;
 let reads = 0;
@@ -77,6 +77,9 @@ async function run(action, f) {
   const open = () => connect(false);
   const create = () => connect(true);
   switch (action) {
+    case "unique":
+      await check_unique(f.url, f.key);
+      break;
     case "check":
       await check_book(f.url, f.key);
       break;

@@ -54,6 +54,25 @@ Call `vault.fetch(&remote, &[])?` on a worker thread. Check the destination firs
 - With `Some(incoming)`, show `incoming.changes()` and `incoming.conflicts()`. Each conflict contains the base, local and remote row. A missing base means both devices added the same ID. A missing local or remote row means that side deleted it. If `retired_password()` is true, the local key changed since the base. Review **all** incoming changes, including those made using the old password.
 - Pass `vault.merge(&incoming, edits)?` one whole-row put or delete for every conflict, even to keep your version. Other incoming changes apply automatically unless overridden with a put or delete. You can include extra edits to repair references. A missing choice or partial update to an incoming row returns `Unresolved`. You can retry after correcting choices or invalid rows. On `Stale`, fetch again. A failed merge applies nothing.
 
+Two devices can give different rows the same unique name even when there are no row conflicts. Preview the batch on the view from the fetch revision. Call `broken` only if a reference or uniqueness check fails.
+
+```rust
+let edits = incoming.edits(choices.clone())?;
+match view.with(edits.clone()) {
+    Ok(preview) => {
+        // Show the preview before accepting the changes.
+        vault.merge(&incoming, choices)?;
+    }
+    Err(Error::Reference | Error::Unique) => {
+        let problems = view.broken(edits)?;
+        // Ask the user how to repair the listed rows.
+    }
+    Err(error) => return Err(error.into()),
+}
+```
+
+Look up the rows by ID and add repairs to your choices. If a row already has a choice, replace it so its ID appears only once. Keep row values out of logs. After each repair, check again until the list is empty, however short the last list was. Fetch again after `Stale`.
+
 Merge updates memory only. Until you save, `head()` stays unchanged and `push()` sends only the last local save. `vault.changes()` shows the net difference between live rows and that save, including merged rows. A merge can need saving even with no row differences. Discard drops the merge and restores the saved key. A second fetch compares against the merged host version.
 
 Call `save()`, then `push()`. The save advances to the host commit if rows, key and schema match. Otherwise it writes one child of that commit. Unpushed local saves leave the branch and Git may eventually remove them. Their surviving edits are in the merged result. If the host moved again, repeat the process.
@@ -120,6 +139,14 @@ Run `npm ci --ignore-scripts --prefix tests/browser`, then `tests/browser/node_m
 If Playwright cannot find Chrome, point `CHROME` to an installed browser, for example `CHROME=/usr/bin/chromium just test-browser` on Linux or `CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" just test-browser` on macOS.
 
 The recipe builds its own `lsond` and runs it on loopback with synthetic data. Keep the browser sandbox enabled and at least 1 GiB free on the temporary volume. `lsond` returns HTTP 507 for low space or disk or quota exhaustion while receiving or expanding a request body. The browser reports this as `Io`. HTTP 413 means the body exceeded a size limit.
+
+## Unique fields
+
+Use `.unique("name")` on a top-level text, date, decimal or reference field. It supplies the index for `where_eq` and counts toward the 16-index limit. Values compare byte for byte, so `Cash` and `cash` differ, as do `1.5` and `1.50`. Multiple rows may have `null`. The final batch must satisfy the rule, so two rows can swap names in one edit.
+
+`view.broken(edits)` reports missing references first, then duplicate groups by collection, field and row IDs. It can scan all rows with references and every unique index. It lists a missing target once per referring row. Each reference counts as one ID toward the limit, even though it also names the missing target. Each call reports up to 1,000 row IDs and stops before a group that would exceed the limit. Only a first group larger than 1,000 is cut short. Other validation errors match `view.with(edits)`.
+
+In a schema change, `.unique("name")` upgrades a plain index. Use `.drop_unique("name").index("name")` to keep a plain index when removing the rule. Every upgrade step checks the data, even if a later step drops the rule. If duplicates prevent opening, open with the latest working schema. It lacks the new rule, so `broken` cannot find those duplicates. Read the rows and group them by the field in your app. Likewise, check targets yourself if a text field becomes a reference. Repair the rows, save and retry the upgrade. For a remote copy, download it into a separate folder and push the repair, or open and save it directly with `RemoteVault` in the browser.
 
 ## References inside records
 

@@ -40,6 +40,11 @@ impl Incoming {
         self.retired_password
     }
 
+    /// Complete merge batch for these choices at fetch time. Use [View::broken] and [View::with]
+    /// on the same revision. Fetch again after Stale. Never log the returned rows.
+    pub fn edits(&self, choices: Vec<Edit>) -> Result<Vec<Edit>, VaultError> {
+        self.rows.batch(&self.view.0, choices).ok_or(Unresolved)
+    }
     /// Independent host edits, excluding conflicts.
     pub fn changes(&self) -> Vec<Edit> {
         self.rows.changes(&self.view.0)
@@ -144,10 +149,7 @@ impl Session {
         if self.head() != incoming.saved || local.revision != self.db.view().revision() {
             return Err(Stale);
         }
-        let edits = incoming
-            .rows
-            .batch(&incoming.view.0, edits)
-            .ok_or(Unresolved)?;
+        let edits = incoming.edits(edits)?;
         let (changes, budget) = local.prepare(edits.into_iter().map(Ok))?;
         let mut saved = self.saved.write().unwrap();
         self.db.publish(local, changes, budget)?;

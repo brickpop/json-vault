@@ -26,7 +26,7 @@ pub struct Outcome {
 
 /// A replayable row edit. Put replaces a whole row; Update sets top-level
 /// fields; Delete removes a row. Matching the variants exposes conflict edits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Edit {
     Put {
         collection: String,
@@ -42,6 +42,29 @@ pub enum Edit {
         id: String,
     },
 }
+
+impl std::fmt::Debug for Edit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // Only the schema can identify the primary key in a document.
+            Self::Put { collection, .. } => f
+                .debug_struct("Put")
+                .field("collection", collection)
+                .finish(),
+            Self::Update { collection, id, .. } => f
+                .debug_struct("Update")
+                .field("collection", collection)
+                .field("id", id)
+                .finish(),
+            Self::Delete { collection, id } => f
+                .debug_struct("Delete")
+                .field("collection", collection)
+                .field("id", id)
+                .finish(),
+        }
+    }
+}
+
 impl Edit {
     pub(crate) fn key(&self, state: &State) -> Result<Key, Error> {
         let name = match self {
@@ -192,6 +215,30 @@ impl State {
     }
 
     fn stage(&self, changes: &Changes, budget: Budget) -> Result<State, Error> {
+        let mut next = self.candidate(changes, budget)?;
+        next.check_links(self, changes)?;
+        for ((collection, id), new) in changes {
+            let Some(row) = new else { continue };
+            let table = &next.tables[collection];
+            for field in &table.model.unique {
+                let Some(value) = row.text(field) else {
+                    continue;
+                };
+                if self.tables[collection]
+                    .rows
+                    .get(id.as_str())
+                    .and_then(|r| r.text(field))
+                    != Some(value)
+                    && table.indexes[field][&Some(Arc::from(value))].len() > 1
+                {
+                    return Err(Error::Unique);
+                }
+            }
+        }
+        next.revision = Revision::fresh();
+        Ok(next)
+    }
+    pub(super) fn candidate(&self, changes: &Changes, budget: Budget) -> Result<State, Error> {
         let mut next = self.clone();
         next.budget = budget;
         for ((collection, id), new) in changes {
@@ -212,8 +259,7 @@ impl State {
             }
         }
         next.budget.check_memory(next.limits.memory_bytes)?;
-        next.check_links(self, changes)?;
-        next.revision = Revision::fresh();
+
         Ok(next)
     }
 

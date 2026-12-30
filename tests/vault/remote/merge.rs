@@ -916,3 +916,144 @@ fn comparison_base_checks_types_but_not_links() {
             .is_some()
     );
 }
+
+fn unique_catalog() -> DbSchema {
+    DbSchema::from(&catalog())
+        .version(2)
+        .change_model("books", |m| m.unique("v"))
+        .build()
+        .unwrap()
+}
+fn book_edit(id: &str, value: &str) -> Edit {
+    Edit::put("books", json!({"id":id,"v":value}))
+}
+
+#[test]
+fn unique_merge_choices_and_repair() {
+    let f = pair();
+    let local = Vault::open(&f.path, unique_catalog(), Options::plain()).unwrap();
+    edit(
+        &local,
+        vec![book_edit("1", "local"), book_edit("2", "same")],
+    );
+    edit(
+        &f.b,
+        vec![
+            book_edit("1", "host"),
+            book_edit("3", "same"),
+            book_edit("4", "automatic"),
+        ],
+    );
+    f.b.save().unwrap();
+    f.b.push(&f.remote).unwrap();
+    let view = local.db().view();
+    let inc = local.fetch(&f.remote, &[]).unwrap().unwrap();
+    let choices = || vec![book_edit("1", "chosen"), book_edit("4", "override")];
+    assert_eq!(inc.edits(vec![]).err(), Some(VaultError::Unresolved));
+    assert_eq!(
+        inc.edits(vec![
+            book_edit("1", "chosen"),
+            Edit::update("books", "4", json!({}))
+        ])
+        .err(),
+        Some(VaultError::Unresolved)
+    );
+    let mut both = choices();
+    both.push(Edit::put("notes", json!({"key":"n","book":"missing"})));
+    assert_eq!(
+        local.merge(&inc, both),
+        Err(VaultError::Schema(Error::Reference))
+    );
+    assert_eq!(
+        local.merge(&inc, choices()),
+        Err(VaultError::Schema(Error::Unique))
+    );
+    assert_eq!(local.db().view().revision(), view.revision());
+    assert_eq!(
+        view.broken(inc.edits(choices()).unwrap()).unwrap(),
+        vec![lsondb::Broken::Unique {
+            collection: "books".into(),
+            field: "v".into(),
+            ids: vec!["2".into(), "3".into()]
+        }]
+    );
+    let mut fixed = choices();
+    fixed.push(Edit::update("books", "2", json!({"v":"fixed"})));
+    let preview = view.with(inc.edits(fixed.clone()).unwrap()).unwrap();
+    local.merge(&inc, fixed).unwrap();
+    local.save().unwrap();
+    let reopened = Vault::open(&f.path, unique_catalog(), Options::plain()).unwrap();
+    for (id, value) in [
+        ("1", "chosen"),
+        ("2", "fixed"),
+        ("3", "same"),
+        ("4", "override"),
+    ] {
+        for v in [
+            preview.collection("books").unwrap(),
+            reopened.db().view().collection("books").unwrap(),
+        ] {
+            assert!(v.get(id).unwrap().unwrap()["v"] == value);
+        }
+    }
+}
+
+#[test]
+fn unique_host_repair_and_duplicate_base() {
+    let f = pair();
+    edit(&f.b, vec![book_edit("2", "base")]);
+    f.b.save().unwrap();
+    f.b.push(&f.remote).unwrap();
+    let open = Vault::open(&f.path, unique_catalog(), Options::plain()).unwrap();
+    assert!(matches!(
+        open.fetch(&f.remote, &[]),
+        Err(VaultError::Schema(Error::Unique))
+    ));
+    let path = f.dir.path().join("repair");
+    assert!(matches!(
+        Vault::download(&f.remote, &path, unique_catalog(), Options::plain()),
+        Err(VaultError::Schema(Error::Unique))
+    ));
+    let repair = Vault::download(&f.remote, &path, catalog(), Options::plain()).unwrap();
+    edit(&repair, vec![book_edit("2", "repaired")]);
+    repair.save().unwrap();
+    repair.push(&f.remote).unwrap();
+    let inc = open.fetch(&f.remote, &[]).unwrap().unwrap();
+    open.merge(&inc, vec![]).unwrap();
+    open.save().unwrap();
+    // The other device branched from the version with duplicates.
+    edit(&f.b, vec![book_edit("2", "local repair")]);
+    f.b.save().unwrap();
+    let other = Vault::open(&f.dir.path().join("b"), unique_catalog(), Options::plain()).unwrap();
+    let inc = other.fetch(&f.remote, &[]).unwrap().unwrap();
+    assert_eq!(inc.conflicts().len(), 1);
+    other.merge(&inc, vec![book_edit("2", "chosen")]).unwrap();
+    other.save().unwrap();
+}
+
+#[test]
+fn host_deletion_breaks_local_link() {
+    let f = pair();
+    edit(&f.a, vec![note("local")]);
+    edit(&f.b, vec![Edit::delete("books", "1")]);
+    f.b.save().unwrap();
+    f.b.push(&f.remote).unwrap();
+    let inc = f.a.fetch(&f.remote, &[]).unwrap().unwrap();
+    assert!(inc.conflicts().is_empty());
+    assert_eq!(
+        f.a.merge(&inc, vec![]),
+        Err(VaultError::Schema(Error::Reference))
+    );
+    assert_eq!(
+        f.a.db().view().broken(inc.edits(vec![]).unwrap()).unwrap(),
+        vec![lsondb::Broken::Reference {
+            collection: "notes".into(),
+            id: "local".into(),
+            target: "books".into(),
+            missing: "1".into()
+        }]
+    );
+    f.a.merge(&inc, vec![Edit::delete("notes", "local")])
+        .unwrap();
+    f.a.save().unwrap();
+}
