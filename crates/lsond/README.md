@@ -1,12 +1,12 @@
 # lsond
 
-`lsond` serves repositories over Git smart HTTP for [LSON DB](../../README.md), a JSON ledger database. Git commits record each vault’s history.
+`lsond` serves repositories over Git smart HTTP for [LSON DB](https://crates.io/crates/lsondb), a JSON ledger database. Git commits record each vault’s history.
 
-`lsond` is a separate AGPL-3.0 binary; the `lsondb` library remains MPL-2.0. Linux and macOS are supported.
+The `lsond` program and library use AGPL-3.0-only. The `lsondb` library uses MPL-2.0. Linux and macOS are supported.
 
 ## Install and start
 
-Install Git 2.39 or newer for file flushing and branch checks. Ubuntu 22.04 needs a newer Git than its default package. Build from the repository root:
+Install Git 2.39 or newer for file flushing and branch checks. Ubuntu 22.04 needs a newer Git than its default package. Install with `cargo install lsond --locked` or build from the repository root as follows.
 
 ```sh
 cargo build --locked --release -p lsond
@@ -15,7 +15,7 @@ install -m 0755 target/release/lsond /usr/local/bin/lsond
 
 Run `rustup target add aarch64-apple-darwin` for the macOS compilation check in `just check`. Install Python 3 to run `just test-lsond` for the real Git client and HTTP checks. On Linux and macOS, `just check`, `just test` and `just build` include `lsond`.
 
-Run the server as a dedicated system user. Give that user an existing private parent directory; `init` creates the `STATE` child once:
+Run the server as a dedicated system user. Give that user a private parent directory. `init` accepts a new or empty `STATE` folder and sets mode 0700. `serve` requires the same owner and mode.
 
 ```sh
 lsond init /var/lib/lsond/state
@@ -32,6 +32,18 @@ If `add-vault` fails or loses its reply, retry the same name and format. The ser
 
 If Git is elsewhere, pass its absolute path as the final argument to both `add-vault` and `serve`. Use a Git version that supports the chosen object format. Vault names start with a lowercase ASCII letter and contain only lowercase ASCII letters, digits and hyphens, at most 63 bytes. Device labels are 1 to 128 bytes.
 
+## Embed the server
+
+Add `lsond = "0.1"` to your dependencies. The [library example](https://docs.rs/lsond) uses Tokio, Hyper 1 and Bytes 1. Call `hook` before parsing your own commands. Git starts the same executable for uploads.
+
+Check Git with `check_git` before calling `init` and `add_vault`. To serve existing data, call `Server::bind`. The last argument is the public origin behind a proxy, or `None` for the bound HTTP origin. The server also honors registered origins for each vault. Only one server can hold the folder at a time.
+
+`Server::run` reserves paths whose first segment ends in `.git`. Your callback handles the rest. The callback receives only the request head. It has 30 seconds to produce a response before the server returns 503. This deadline excludes transmission time.
+
+Use `DeviceKeys::valid` for private routes. It checks the device key without checking `Origin`, so cookie login would need its own origin check. Repeated `Authorization` fields invalidate the credential for both Git requests and `DeviceKeys::valid`.
+
+Common headers apply last to all application responses, including Git and errors. `run` rejects common `Vary` and `Access-Control-*` headers before accepting connections so they cannot overwrite per-request origin rules. Hyper can reject malformed HTTP before application headers apply.
+
 ## Proxy setup
 
 `serve` accepts only loopback addresses. A proxy in a separate container has its own loopback and cannot reach this listener. Run both in the same network namespace, for example in one pod.
@@ -46,7 +58,7 @@ Keep at least 1 GiB free on the `STATE` filesystem for request spooling and gzip
 
 ## Browser access
 
-For a browser origin, add its exact address before the first request:
+The server always allows its own origin. For the CLI this is the bound HTTP listener. An embedded server can supply a public origin instead. Neither uses the request’s `Host` header. For another browser origin, add its exact address before the first request.
 
 ```sh
 lsond add-origin /var/lib/lsond/state family https://vault.example
@@ -62,7 +74,7 @@ Remove an allowed origin when the site must no longer connect:
 lsond remove-origin /var/lib/lsond/state family https://vault.example
 ```
 
-This revokes that browser origin, not its device key. Use `lsond revoke-key STATE KEY_ID` to revoke the key independently.
+This removes the registration. It cannot revoke the server’s own origin. Device keys remain valid. Use `lsond revoke-key STATE KEY_ID` to revoke the key independently.
 
 ## State and maintenance
 

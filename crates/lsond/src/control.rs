@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
@@ -162,13 +162,39 @@ pub fn id_matches(vault: &Vault, name: &str, id: &str) -> Result<bool> {
         .is_some_and(|row| row["vault"] == name))
 }
 
-pub fn init(state: &Path) -> Result<()> {
-    fs::create_dir(state)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(state, fs::Permissions::from_mode(0o700))?;
+pub(super) fn owned_folder(state: &Path) -> io::Result<File> {
+    let folder = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(state)?;
+    // SAFETY: geteuid has no arguments or preconditions.
+    if folder.metadata()?.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other(
+            "state folder must belong to the current user",
+        ));
     }
+    Ok(folder)
+}
+
+/// Prepare a new or empty folder for private server state.
+pub fn init(state: &Path) -> Result<()> {
+    if let Err(error) = fs::DirBuilder::new().mode(0o700).create(state)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error.into());
+    }
+    let folder = owned_folder(state)?;
+    folder.try_lock()?;
+    let require_empty = || -> Result<()> {
+        if fs::read_dir(state)?.next().transpose()?.is_some() {
+            return Err("init needs an empty state folder".into());
+        }
+        Ok(())
+    };
+    require_empty()?;
+    folder.set_permissions(fs::Permissions::from_mode(0o700))?;
+    // Another user could have written before the permission change.
+    require_empty()?;
     fs::create_dir(state.join("repos"))?;
     fs::create_dir(state.join("hooks"))?;
     Vault::create(
@@ -178,7 +204,7 @@ pub fn init(state: &Path) -> Result<()> {
         ObjectFormat::Sha256,
     )?;
     let root = state.canonicalize()?;
-    File::open(&root)?.sync_all()?;
+    folder.sync_all()?;
     #[cfg(debug_assertions)]
     if std::env::var_os("LSOND_TEST_FAIL_INIT_SYNC").is_some() {
         return Err("state parent sync failed".into());
@@ -214,6 +240,7 @@ fn git(path: &Path) -> Command {
     cmd
 }
 
+/// Check that the Git executable reports version 2.39 or newer.
 pub fn check_git(path: &Path) -> Result<()> {
     let output = git(path).arg("version").output()?;
     let found = std::str::from_utf8(&output.stdout)?.trim();
@@ -344,6 +371,7 @@ fn confirm(vault: &Vault) -> Result<()> {
     Ok(())
 }
 
+/// Create a named vault using the sha1 or sha256 Git object format.
 pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<()> {
     valid_name(name)?;
     let state = self::state(state)?;
@@ -394,6 +422,7 @@ pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<(
 
     Ok(())
 }
+/// Issue a device key and print its ID and secret to standard output once.
 pub fn issue_key(state: &Path, name: &str, label: &str) -> Result<()> {
     valid_name(name)?;
     if label.is_empty() || label.len() > 128 {
@@ -422,6 +451,7 @@ pub fn issue_key(state: &Path, name: &str, label: &str) -> Result<()> {
     println!("{id} {key}");
     Ok(())
 }
+/// Revoke the device key with the given ID.
 pub fn revoke_key(state: &Path, id: &str) -> Result<()> {
     let vault = open(&self::state(state)?)?;
     if vault.db().view().collection("access")?.get(id)?.is_none() {
@@ -429,8 +459,7 @@ pub fn revoke_key(state: &Path, id: &str) -> Result<()> {
     }
     apply(&vault, Edit::delete("access", id))
 }
-pub fn set_origin(state: &Path, name: &str, origin: &str, add: bool) -> Result<()> {
-    valid_name(name)?;
+pub(super) fn validate_origin(origin: &str) -> Result<()> {
     let url = url::Url::parse(origin)?;
     let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
     if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
@@ -438,6 +467,12 @@ pub fn set_origin(state: &Path, name: &str, origin: &str, add: bool) -> Result<(
     {
         return Err("invalid origin".into());
     }
+    Ok(())
+}
+/// Register a canonical browser origin when add is true, or remove its registration.
+pub fn set_origin(state: &Path, name: &str, origin: &str, add: bool) -> Result<()> {
+    valid_name(name)?;
+    validate_origin(origin)?;
     let vault = open(&self::state(state)?)?;
     if !known(&vault.db().view(), name)? {
         return Err("unknown vault".into());
@@ -457,6 +492,7 @@ pub fn set_origin(state: &Path, name: &str, origin: &str, add: bool) -> Result<(
         Err("unknown origin".into())
     }
 }
+/// Print vaults, registered origins and key IDs to standard output without secrets.
 pub fn list(state: &Path) -> Result<()> {
     let vault = open(&self::state(state)?)?;
     for row in vault.db().view().collection("config")?.find().collect()? {

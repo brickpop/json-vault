@@ -6,7 +6,7 @@ use bytes::Bytes;
 use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::{
-    Method, Request, Response, StatusCode,
+    HeaderMap, Method, Request, Response, StatusCode,
     body::{Frame, Incoming},
     header,
 };
@@ -242,9 +242,13 @@ fn route(method: &Method, path: &str, query: Option<&str>) -> Option<(String, Ac
     };
     Some((name.to_owned(), action.0, action.1.to_owned()))
 }
-fn credential(req: &Request<Incoming>) -> Option<String> {
+fn credential(headers: &HeaderMap) -> Option<String> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let header = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let header = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
     let encoded = header.strip_prefix("Basic ")?;
     if encoded.len() > 256 {
         return None;
@@ -309,102 +313,233 @@ fn hooks_at(state: &Path) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-pub async fn serve(state: &Path, address: &str, git: &Path) -> Result<()> {
-    let root = control::state(state)?;
-    let control = control::Cache::default();
-    control.load(&root)?;
-    let git = git.canonicalize()?;
-    if !git.is_file() || !git.is_absolute() {
-        return Err("Git executable required".into());
-    }
-    control::check_git(&git)?;
-    let serve_lock = fs::File::open(&root)?;
-    serve_lock.try_lock()?;
-    clean_interrupted(&root)?;
-    hooks_at(&root)?;
-    let address: SocketAddr = address.parse()?;
-    if !address.ip().is_loopback() {
-        return Err("bind only to loopback".into());
-    }
-    let state = Arc::new(State {
-        control,
-        root,
-        git,
-        locks: Mutex::new(HashMap::new()),
-        waiters: Mutex::new(HashMap::new()),
-        requests: Mutex::new(HashMap::new()),
-        connections: Arc::new(Semaphore::new(connection_cap())),
-        serve_lock,
-        retry: Mutex::default(),
-    });
-    let listener = TcpListener::bind(address).await?;
-    eprintln!("lsond listening on {}", listener.local_addr()?);
-    loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(connection) => connection,
-            Err(error) => {
-                eprintln!("lsond accept: {error}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
+/// A bound loopback listener with exclusive use of the state folder.
+pub struct Server {
+    listener: TcpListener,
+    state: Arc<State>,
+    local: SocketAddr,
+    own: Arc<str>,
+}
+
+/// Checks Basic credentials against the current control vault.
+pub struct DeviceKeys {
+    state: Arc<State>,
+}
+
+impl DeviceKeys {
+    /// Returns false for a missing, invalid, revoked or out-of-scope credential.
+    pub async fn valid(&self, vault: &str, headers: &HeaderMap) -> Result<bool> {
+        let Some(key) = credential(headers) else {
+            return Ok(false);
         };
-        #[cfg(debug_assertions)]
-        if let Some(bytes) = std::env::var("LSOND_TEST_SEND_BUFFER_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<libc::c_int>().ok())
-            && unsafe {
-                libc::setsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    (&bytes as *const libc::c_int).cast(),
-                    std::mem::size_of_val(&bytes) as libc::socklen_t,
-                )
-            } != 0
-        {
-            return Err(io::Error::last_os_error().into());
+        let state = self.state.clone();
+        let name = vault.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let view = state.control.load(&state.root)?;
+            Ok(control::known(&view, &name)? && control::key_id(&view, &name, &key)?.is_some())
+        })
+        .await?
+    }
+}
+
+impl Server {
+    /// Check existing data, take the lock and install Git hooks for this executable.
+    /// An external address replaces the default listener origin. Registered origins still apply.
+    pub async fn bind(
+        state: &Path,
+        address: SocketAddr,
+        git: &Path,
+        external: Option<&str>,
+    ) -> Result<Self> {
+        let root = match state.canonicalize() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err("missing state folder, run init first".into());
+            }
+            other => other?,
+        };
+        let serve_lock = control::owned_folder(&root)?;
+        if serve_lock.metadata()?.permissions().mode() & 0o777 != 0o700 {
+            return Err("state folder must be private, run chmod 700 on the folder".into());
         }
-        let Ok(permit) = state.connections.clone().try_acquire_owned() else {
-            continue;
-        };
-        let state = state.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let reply_permit = Arc::new(Mutex::new(None));
-            let completion_permit = reply_permit.clone();
-            let service = hyper::service::service_fn(move |request| {
-                let state = state.clone();
-                let reply_permit = reply_permit.clone();
-                async move { Ok::<_, Infallible>(handle(request, state, reply_permit).await) }
-            });
-            let mut http = hyper::server::conn::http1::Builder::new();
-            http.timer(hyper_util::rt::TokioTimer::new())
-                .keep_alive(false)
-                .header_read_timeout(HEADER_TIMEOUT);
-            let _ = http
-                .serve_connection(TokioIo::new(TimedWrite::new(stream)), service)
-                .await;
-            #[cfg(debug_assertions)]
-            if let Some(ms) = std::env::var("LSOND_TEST_COMPLETION_PAUSE_MS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-            {
-                if let Some(path) = std::env::var_os("LSOND_TEST_COMPLETION_MARKER") {
-                    use std::io::Write;
-                    if let Err(error) = fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                        .and_then(|mut file| file.write_all(b"C"))
-                    {
-                        eprintln!("lsond completion marker: {error}");
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-            }
-            drop(completion_permit);
+        serve_lock.try_lock()?;
+        if !root.join("control.git").try_exists()? {
+            return Err("missing control data, run init in an empty folder".into());
+        }
+        let control = control::Cache::default();
+        control.load(&root)?;
+        if let Some(origin) = external {
+            control::validate_origin(origin)?;
+        }
+        if !address.ip().is_loopback() {
+            return Err("bind only to loopback".into());
+        }
+        let git = git.canonicalize()?;
+        if !git.is_file() || !git.is_absolute() {
+            return Err("Git executable required".into());
+        }
+        control::check_git(&git)?;
+        clean_interrupted(&root)?;
+        hooks_at(&root)?;
+        let state = Arc::new(State {
+            control,
+            root,
+            git,
+            locks: Mutex::new(HashMap::new()),
+            waiters: Mutex::new(HashMap::new()),
+            requests: Mutex::new(HashMap::new()),
+            connections: Arc::new(Semaphore::new(connection_cap())),
+            serve_lock,
+            retry: Mutex::default(),
         });
+        let listener = TcpListener::bind(address).await?;
+        let local = listener.local_addr()?;
+        let origin = match external {
+            Some(origin) => origin.to_owned(),
+            None => url::Url::parse(&format!("http://{local}"))?
+                .origin()
+                .ascii_serialization(),
+        };
+        eprintln!("lsond listening on {local}");
+        Ok(Self {
+            listener,
+            state,
+            local,
+            own: origin.into(),
+        })
+    }
+
+    /// The canonical browser origin, independent of request headers.
+    pub fn origin(&self) -> &str {
+        &self.own
+    }
+
+    /// The bound loopback socket, including the port selected for a port-zero bind.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// Apply common response headers to Git, fallback and error responses.
+    /// Hyper itself can reject malformed HTTP before these headers apply.
+    /// The callback handles paths whose first segment does not end in `.git`.
+    /// It receives only the request head and must check access for private routes.
+    /// After 30 seconds the callback is dropped and the server returns 503.
+    /// Common headers cannot include Vary or Access-Control-* fields.
+    pub async fn run<F, Fut>(self, headers: HeaderMap, other: F) -> Result<()>
+    where
+        F: Fn(hyper::http::request::Parts, DeviceKeys) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<Bytes>> + Send,
+    {
+        if headers
+            .keys()
+            .any(|name| name == header::VARY || name.as_str().starts_with("access-control-"))
+        {
+            return Err("Vary and Access-Control-* are reserved for per-request responses".into());
+        }
+        let Self {
+            listener,
+            state,
+            own,
+            ..
+        } = self;
+        let other = Arc::new(other);
+        let headers = Arc::new(headers);
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    eprintln!("lsond accept: {error}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            #[cfg(debug_assertions)]
+            if let Some(bytes) = std::env::var("LSOND_TEST_SEND_BUFFER_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<libc::c_int>().ok())
+                && unsafe {
+                    libc::setsockopt(
+                        stream.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        (&bytes as *const libc::c_int).cast(),
+                        std::mem::size_of_val(&bytes) as libc::socklen_t,
+                    )
+                } != 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+            let Ok(permit) = state.connections.clone().try_acquire_owned() else {
+                continue;
+            };
+            let state = state.clone();
+            let own = own.clone();
+            let headers = headers.clone();
+            let other = other.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let reply_permit = Arc::new(Mutex::new(None));
+                let completion_permit = reply_permit.clone();
+                let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                    let state = state.clone();
+                    let reply_permit = reply_permit.clone();
+                    let own = own.clone();
+                    let headers = headers.clone();
+                    let other = other.clone();
+                    async move {
+                        let mut reply = if request
+                            .uri()
+                            .path()
+                            .split('/')
+                            .nth(1)
+                            .is_some_and(|segment| segment.ends_with(".git"))
+                        {
+                            handle(request, state, reply_permit, own).await
+                        } else {
+                            let (head, _) = request.into_parts();
+                            match timeout(
+                                Duration::from_secs(30),
+                                other(head, DeviceKeys { state }),
+                            )
+                            .await
+                            {
+                                Ok(reply) => reply.map(full),
+                                Err(_) => {
+                                    response(StatusCode::SERVICE_UNAVAILABLE, "Unavailable\n", None)
+                                }
+                            }
+                        };
+                        reply.headers_mut().extend((*headers).clone());
+                        Ok::<_, Infallible>(reply)
+                    }
+                });
+                let mut http = hyper::server::conn::http1::Builder::new();
+                http.timer(hyper_util::rt::TokioTimer::new())
+                    .keep_alive(false)
+                    .header_read_timeout(HEADER_TIMEOUT);
+                let _ = http
+                    .serve_connection(TokioIo::new(TimedWrite::new(stream)), service)
+                    .await;
+                #[cfg(debug_assertions)]
+                if let Some(ms) = std::env::var("LSOND_TEST_COMPLETION_PAUSE_MS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    if let Some(path) = std::env::var_os("LSOND_TEST_COMPLETION_MARKER") {
+                        use std::io::Write;
+                        if let Err(error) = fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                            .and_then(|mut file| file.write_all(b"C"))
+                        {
+                            eprintln!("lsond completion marker: {error}");
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                drop(completion_permit);
+            });
+        }
     }
 }
 
@@ -412,8 +547,9 @@ async fn handle(
     req: Request<Incoming>,
     state: Arc<State>,
     reply_permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    own: Arc<str>,
 ) -> Reply {
-    match checked(req, state, &reply_permit).await {
+    match checked(req, state, &reply_permit, own).await {
         Ok(reply) => reply,
         Err(error) => {
             eprintln!("lsond request: {error}");
@@ -425,25 +561,31 @@ async fn checked(
     req: Request<Incoming>,
     state: Arc<State>,
     reply_permit: &Mutex<Option<OwnedSemaphorePermit>>,
+    own: Arc<str>,
 ) -> Result<Reply> {
     let (name, action, query) = match route(req.method(), req.uri().path(), req.uri().query()) {
         Some(route) => route,
         None => return Ok(response(StatusCode::NOT_FOUND, "Not found\n", None)),
     };
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    let origin = match (origins.next().map(|value| value.to_str()), origins.next()) {
+        (None, None) => None,
+        (Some(Ok(value)), None) => Some(value.to_owned()),
+        _ => return Ok(response(StatusCode::FORBIDDEN, "Forbidden\n", None)),
+    };
     let name_for_lookup = name.clone();
     let origin_for_lookup = origin.clone();
-    let credential = credential(&req);
+    let credential = credential(req.headers());
     let lookup_state = state.clone();
     let lookup = tokio::task::spawn_blocking(move || -> Result<_> {
         let control = lookup_state.control.load(&lookup_state.root)?;
         let known = control::known(&control, &name_for_lookup)?;
         let allowed = match &origin_for_lookup {
-            Some(origin) => known && control::allowed_origin(&control, &name_for_lookup, origin)?,
+            Some(origin) => {
+                known
+                    && (origin == own.as_ref()
+                        || control::allowed_origin(&control, &name_for_lookup, origin)?)
+            }
             None => true,
         };
         let key_id = credential.and_then(|key| {

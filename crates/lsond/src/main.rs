@@ -1,9 +1,5 @@
-mod control;
-mod hooks;
-mod server;
-
-use std::{error::Error, path::Path};
-type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+use lsond::Result;
+use std::path::Path;
 
 fn usage() -> ! {
     eprintln!(
@@ -21,52 +17,63 @@ fn main() {
 
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(result) = lsond::hook(&args) {
+        return result;
+    }
     let command = args.first().map(String::as_str).unwrap_or_default();
     match (command, args.as_slice()) {
         ("version", [_]) => {
             println!(
                 "lsond {} (control schema {})",
                 env!("CARGO_PKG_VERSION"),
-                control::SCHEMA_VERSION
+                lsond::SCHEMA_VERSION
             );
             Ok(())
         }
-        ("init", [_, state]) => control::init(Path::new(state)),
+        ("init", [_, state]) => lsond::init(Path::new(state)),
         ("add-vault", [_, state, name]) => {
-            control::add_vault(Path::new(state), name, "sha256", Path::new("/usr/bin/git"))
+            lsond::add_vault(Path::new(state), name, "sha256", Path::new("/usr/bin/git"))
         }
         ("add-vault", [_, state, name, format]) => {
-            control::add_vault(Path::new(state), name, format, Path::new("/usr/bin/git"))
+            lsond::add_vault(Path::new(state), name, format, Path::new("/usr/bin/git"))
         }
         ("add-vault", [_, state, name, format, git]) => {
-            control::add_vault(Path::new(state), name, format, Path::new(git))
+            lsond::add_vault(Path::new(state), name, format, Path::new(git))
         }
-        ("issue-key", [_, state, name, label]) => control::issue_key(Path::new(state), name, label),
-        ("revoke-key", [_, state, id]) => control::revoke_key(Path::new(state), id),
+        ("issue-key", [_, state, name, label]) => lsond::issue_key(Path::new(state), name, label),
+        ("revoke-key", [_, state, id]) => lsond::revoke_key(Path::new(state), id),
         ("add-origin", [_, state, name, origin]) => {
-            control::set_origin(Path::new(state), name, origin, true)
+            lsond::set_origin(Path::new(state), name, origin, true)
         }
         ("remove-origin", [_, state, name, origin]) => {
-            control::set_origin(Path::new(state), name, origin, false)
+            lsond::set_origin(Path::new(state), name, origin, false)
         }
-        ("list", [_, state]) => control::list(Path::new(state)),
-        ("serve", [_, state]) => server::serve(
+        ("list", [_, state]) => lsond::list(Path::new(state)),
+        ("serve", [_, state]) => serve(
             Path::new(state),
             "127.0.0.1:8080",
             Path::new("/usr/bin/git"),
         ),
         ("serve", [_, state, address]) => {
-            server::serve(Path::new(state), address, Path::new("/usr/bin/git"))
+            serve(Path::new(state), address, Path::new("/usr/bin/git"))
         }
-        ("serve", [_, state, address, git]) => {
-            server::serve(Path::new(state), address, Path::new(git))
-        }
-        ("hook-pre", [_, state, name, git, key_id]) => {
-            hooks::pre_receive(Path::new(state), name, Path::new(git), key_id)
-        }
-        ("hook-update", [_, state, name, reference, old, new]) => {
-            hooks::update(Path::new(state), name, reference, old, new)
-        }
+        ("serve", [_, state, address, git]) => serve(Path::new(state), address, Path::new(git)),
         _ => usage(),
     }
+}
+
+#[tokio::main]
+async fn serve(root: &Path, address: &str, git: &Path) -> Result<()> {
+    let server = lsond::Server::bind(root, address.parse()?, git, None).await?;
+    server
+        .run(hyper::HeaderMap::new(), |_, _| async {
+            hyper::Response::builder()
+                .status(404)
+                .header("content-type", "text/plain; charset=utf-8")
+                .header("cache-control", "no-store")
+                .header("vary", "Origin")
+                .body(bytes::Bytes::from_static(b"Not found\n"))
+                .unwrap()
+        })
+        .await
 }
