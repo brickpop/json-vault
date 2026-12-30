@@ -6,7 +6,7 @@ Desktop apps can edit and save offline. Optional password encryption protects do
 
 ## Use the crate
 
-Use Rust 1.101 or newer. Add `lsondb = "0.1"` under `[dependencies]` in your `Cargo.toml`. For desktop sync or a browser vault, use `lsondb = { version = "0.1", features = ["remote"] }` instead.
+Use Rust 1.95 or newer. Add `lsondb = "0.1"` under `[dependencies]` in your `Cargo.toml`. For desktop sync or a browser vault, use `lsondb = { version = "0.1", features = ["remote"] }` instead.
 
 Start with the [working examples](https://github.com/brickpop/lson-db/blob/main/examples.md). The library is [MPL-2.0](https://github.com/brickpop/lson-db/blob/main/LICENSE); the separate `lsond` server is [AGPL-3.0](https://github.com/brickpop/lson-db/blob/main/crates/lsond/LICENSE).
 

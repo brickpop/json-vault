@@ -2,7 +2,7 @@
 name = "lsondb"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.101"
+rust-version = "1.95"
 license = "MPL-2.0"
 description = "A JSON ledger database"
 repository = "https://github.com/brickpop/lson-db"
