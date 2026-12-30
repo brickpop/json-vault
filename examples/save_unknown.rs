@@ -7,7 +7,7 @@ mod common;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
-use json_vault::{CommitId, Edit, ObjectFormat, Options, Vault, VaultError};
+use lsondb::{CommitId, Edit, ObjectFormat, Options, Vault, VaultError};
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 use serde_json::{Value, json};

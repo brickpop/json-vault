@@ -23,12 +23,12 @@ function binary(name) {
 }
 
 const desktop = binary("browser-check");
-const jvd = binary("jvd");
+const lsond = binary("lsond");
 const git = process.argv[3];
 const root = mkdtempSync(join(tmpdir(), "browser-"));
 const state = join(root, "state");
 const cli = (command, ...args) =>
-  execFileSync(jvd, [command, state, ...args], { encoding: "utf8" });
+  execFileSync(lsond, [command, state, ...args], { encoding: "utf8" });
 const host = "127.0.0.1";
 async function listen(server) {
   server.listen(0, host);
@@ -85,20 +85,20 @@ try {
   const issue = (name, label) => cli("issue-key", name, label).trim().split(/\s+/).at(-1);
   const raceKey = issue("race", "second");
   const devices = [issue("plain", "desktop"), issue("secret", "desktop")];
-  server = spawn(jvd, ["serve", state, host + ":0", git], { stdio: ["ignore", "ignore", "pipe"] });
+  server = spawn(lsond, ["serve", state, host + ":0", git], { stdio: ["ignore", "ignore", "pipe"] });
   const logs = createInterface({ input: server.stderr });
   logs.on("line", (line) => {
-    if (/^jvd request body [a-z][a-z0-9-]*: Full$/.test(line))
-      console.error("jvd refused the upload: insufficient storage (HTTP 507)");
+    if (/^lsond request body [a-z][a-z0-9-]*: Full$/.test(line))
+      console.error("lsond refused the upload: insufficient storage (HTTP 507)");
   });
   const [first] = await Promise.race([
     once(logs, "line", { signal: AbortSignal.timeout(10000) }),
     once(server, "exit").then(() => {
-      throw Error("jvd exited before startup");
+      throw Error("lsond exited before startup");
     }),
   ]);
-  const match = /^jvd listening on (127\.0\.0\.1:\d+)$/.exec(first);
-  assert.ok(match, "expected jvd loopback address");
+  const match = /^lsond listening on (127\.0\.0\.1:\d+)$/.exec(first);
+  assert.ok(match, "expected lsond loopback address");
   for (const [name, f] of Object.entries(fixtures)) {
     f.url = "http://" + match[1] + "/" + name + ".git";
   }

@@ -1,6 +1,6 @@
-# JSON Vault reference
+# LSON DB reference
 
-Detailed storage, sync and recovery rules. Start with the [README](README.md) and [scenarios](examples.md). See the [jvd operator guide](crates/jvd/README.md) for hosting.
+Detailed storage, sync and recovery rules. Start with the [README](README.md) and [scenarios](examples.md). See the [lsond operator guide](crates/lsond/README.md) for hosting.
 
 ## How it fits into an app
 
@@ -92,7 +92,7 @@ After `Io`, keep the original handle open and pause further edits.
 
 Enable `remote`, build for `wasm32-unknown-unknown` and use `wasm-bindgen --target web`. Run the app in a Web Worker so password hashing and decoding leave the page responsive. Serve the generated snippets alongside the module. For debug builds, set `opt-level = 3` under `[profile.dev.package.zlib-rs]` in the workspace manifest to remove unused C allocator references.
 
-Use a trusted page and an HTTPS Git host that allows the page's origin, such as `jvd` with `add-origin`. Give each device its own access key. Keep the password, key and unlocked data in the worker. The page must still be trusted. JavaScript copies of secrets cannot be reliably wiped. Browser requests omit cookies and referrers. Redirects, blocked origins and network failures can all appear as `Io`.
+Use a trusted page and an HTTPS Git host that allows the page's origin, such as `lsond` with `add-origin`. Give each device its own access key. Keep the password, key and unlocked data in the worker. The page must still be trusted. JavaScript copies of secrets cannot be reliably wiped. Browser requests omit cookies and referrers. Redirects, blocked origins and network failures can all appear as `Io`.
 
 ```rust
 let remote = Remote::new(&url, &device_key)?;
@@ -119,7 +119,7 @@ Run `npm ci --ignore-scripts --prefix tests/browser`, then `tests/browser/node_m
 
 If Playwright cannot find Chrome, point `CHROME` to an installed browser, for example `CHROME=/usr/bin/chromium just test-browser` on Linux or `CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" just test-browser` on macOS.
 
-The recipe builds its own `jvd` and runs it on loopback with synthetic data. Keep the browser sandbox enabled and at least 1 GiB free on the temporary volume. `jvd` returns HTTP 507 for low space or disk or quota exhaustion while receiving or expanding a request body. The browser reports this as `Io`. HTTP 413 means the body exceeded a size limit.
+The recipe builds its own `lsond` and runs it on loopback with synthetic data. Keep the browser sandbox enabled and at least 1 GiB free on the temporary volume. `lsond` returns HTTP 507 for low space or disk or quota exhaustion while receiving or expanding a request body. The browser reports this as `Io`. HTTP 413 means the body exceeded a size limit.
 
 ## Keep your data safe
 

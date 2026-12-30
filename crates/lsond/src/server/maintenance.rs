@@ -5,14 +5,14 @@ use gix_hash::Kind;
 use gix_pack::{data, index};
 use std::sync::atomic::AtomicBool;
 
-const STAGE: &str = "jvd-stage";
-const MARKER: &str = "jvd-retire";
+const STAGE: &str = "lsond-stage";
+const MARKER: &str = "lsond-retire";
 const PACK_LIMIT: usize = 50;
 const SAMPLE_LIMIT: usize = 6700 / 256;
 
 fn step(_name: &str) {
     #[cfg(debug_assertions)]
-    if std::env::var("JVD_TEST_REPACK").as_deref() == Ok(_name) {
+    if std::env::var("LSOND_TEST_REPACK").as_deref() == Ok(_name) {
         std::process::exit(73);
     }
 }
@@ -173,7 +173,7 @@ fn prepare(objects: &Path) -> Result<Option<Plan>> {
     }
     let due = old.len() >= PACK_LIMIT || sampled(objects)?;
     #[cfg(debug_assertions)]
-    let due = due || std::env::var_os("JVD_TEST_REPACK").is_some();
+    let due = due || std::env::var_os("LSOND_TEST_REPACK").is_some();
     if !due {
         return Ok(None);
     }
@@ -234,12 +234,12 @@ impl Plan {
                     (0..idx.num_objects()).all(|i| verified.lookup(idx.oid_at_index(i)).is_some())
                 }
                 Err(error) => {
-                    eprintln!("jvd old pack: {error}");
+                    eprintln!("lsond old pack: {error}");
                     false
                 }
             };
             if !covered {
-                eprintln!("jvd retaining {}", old.display());
+                eprintln!("lsond retaining {}", old.display());
                 incomplete = true;
                 continue;
             }
@@ -310,7 +310,7 @@ pub(super) async fn run(state: &State, name: &str, guard: &Arc<Guard>) -> Result
             "--keep-unreachable",
             "--pack-loose-unreachable",
             "--quiet",
-            "objects/jvd-stage/pack",
+            "objects/lsond-stage/pack",
         ],
     )
     .await?;
@@ -318,7 +318,7 @@ pub(super) async fn run(state: &State, name: &str, guard: &Arc<Guard>) -> Result
     command(state, name, guard, &["prune-packed", "-q"]).await?;
     step("pruned");
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("JVD_TEST_REPACK_DONE") {
+    if let Some(path) = std::env::var_os("LSOND_TEST_REPACK_DONE") {
         fs::write(path, b"done")?;
     }
     Ok(())
@@ -403,7 +403,7 @@ mod tests {
         assert!(!marker.exists() && good.exists() && good.with_extension("pack").exists());
         let bad = pack.join(format!("pack-{}.idx", "0".repeat(40)));
         let extra = pack.join(format!("pack-{}.idx", "1".repeat(40)));
-        let stage = dir.path().join("objects/jvd-stage");
+        let stage = dir.path().join("objects/lsond-stage");
         fs::create_dir(&stage).unwrap();
         for ext in ["idx", "pack"] {
             let src = good.with_extension(ext);

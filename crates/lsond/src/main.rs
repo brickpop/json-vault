@@ -7,14 +7,14 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn usage() -> ! {
     eprintln!(
-        "jvd version | init STATE | add-vault STATE NAME [sha256|sha1] [GIT] | issue-key STATE NAME LABEL | revoke-key STATE KEY_ID | add-origin STATE NAME ORIGIN | remove-origin STATE NAME ORIGIN | list STATE | serve STATE [ADDRESS] [GIT]"
+        "lsond version | init STATE | add-vault STATE NAME [sha256|sha1] [GIT] | issue-key STATE NAME LABEL | revoke-key STATE KEY_ID | add-origin STATE NAME ORIGIN | remove-origin STATE NAME ORIGIN | list STATE | serve STATE [ADDRESS] [GIT]"
     );
     std::process::exit(2)
 }
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("jvd: {error}");
+        eprintln!("lsond: {error}");
         std::process::exit(1);
     }
 }
@@ -25,7 +25,7 @@ fn run() -> Result<()> {
     match (command, args.as_slice()) {
         ("version", [_]) => {
             println!(
-                "jvd {} (control schema {})",
+                "lsond {} (control schema {})",
                 env!("CARGO_PKG_VERSION"),
                 control::SCHEMA_VERSION
             );

@@ -1,5 +1,5 @@
 use super::*;
-use json_vault::{Error, RowConflict};
+use lsondb::{Error, RowConflict};
 use std::path::PathBuf;
 
 struct Pair {

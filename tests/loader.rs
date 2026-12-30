@@ -1,7 +1,7 @@
 mod common;
 
 use common::{catalog, rows};
-use json_vault::{Database, DbSchema, Error, Model, Type};
+use lsondb::{Database, DbSchema, Error, Model, Type};
 use serde_json::{Value, json};
 
 // Keep SDK errors and documents out of failure messages.

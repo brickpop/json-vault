@@ -2,7 +2,7 @@
 //! error, never a panic, a hang or unbounded memory. `just test` runs a short pass;
 //! `just corrupt` runs more seeds and cases.
 #![cfg(not(target_arch = "wasm32"))]
-use json_vault::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault};
+use lsondb::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault};
 use serde_json::{Value, json};
 use std::{
     alloc::{GlobalAlloc, Layout, System},

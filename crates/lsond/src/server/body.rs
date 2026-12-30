@@ -17,7 +17,7 @@ impl From<io::Error> for Failure {
         match error.raw_os_error() {
             Some(libc::ENOSPC | libc::EDQUOT) => Self::Full,
             _ => {
-                eprintln!("jvd spool: {error}");
+                eprintln!("lsond spool: {error}");
                 Self::Storage
             }
         }
@@ -150,7 +150,7 @@ fn decode_gzip_file(compressed: fs::File, root: &Path, max: u64) -> BodyResult<(
             return Err(Failure::Full);
         }
         #[cfg(debug_assertions)]
-        if std::env::var_os("JVD_TEST_INFLATE_FULL").is_some() {
+        if std::env::var_os("LSOND_TEST_INFLATE_FULL").is_some() {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
         }
         output.write_all(&chunk[..read])?;

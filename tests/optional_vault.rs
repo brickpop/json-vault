@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use json_vault::{DbSchema, Edit, Error, Model, ObjectFormat, Options, Type, Vault, VaultError};
+use lsondb::{DbSchema, Edit, Error, Model, ObjectFormat, Options, Type, Vault, VaultError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 

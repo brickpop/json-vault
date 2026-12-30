@@ -1,4 +1,4 @@
-use json_vault::{Database, DbSchema, Edit, Model, Options, Type};
+use lsondb::{Database, DbSchema, Edit, Model, Options, Type};
 pub fn schema() -> DbSchema {
     DbSchema::new(1)
         .add_model(

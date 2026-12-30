@@ -1,7 +1,7 @@
 #![cfg(target_arch = "wasm32")]
 mod catalog;
 use catalog::*;
-use json_vault::{Edit, Remote, RemoteVault, VaultError};
+use lsondb::{Edit, Remote, RemoteVault, VaultError};
 use wasm_bindgen::prelude::*;
 fn error(e: VaultError) -> JsValue {
     format!("{e:?}").into()
@@ -102,7 +102,7 @@ pub fn derive() {
 }
 
 #[wasm_bindgen]
-pub struct Review(json_vault::Incoming);
+pub struct Review(lsondb::Incoming);
 #[wasm_bindgen]
 impl Review {
     pub fn conflicts(&self) -> usize {
@@ -125,7 +125,7 @@ fn item(value: &str) -> Edit {
 impl Client {
     pub async fn unlock(url: String, key: String, password: String) -> Result<Client, JsValue> {
         let remote = Remote::new(&url, &key).map_err(error)?;
-        RemoteVault::open(remote, schema(), json_vault::Options::password(password))
+        RemoteVault::open(remote, schema(), lsondb::Options::password(password))
             .await
             .map(Client)
             .map_err(error)

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{catalog, rows};
-use json_vault::{Collection, Database, DbSchema, Document, Edit, Error, Model, Type, View};
+use lsondb::{Collection, Database, DbSchema, Document, Edit, Error, Model, Type, View};
 use serde_json::json;
 
 fn by_author(books: &Collection, id: &str) -> Result<Vec<Document>, Error> {
@@ -89,7 +89,7 @@ fn resizing_only_a_title_crosses_the_selection_limit_both_ways() -> Result<(), E
     let db = Database::memory_with_limits(
         catalog()?,
         input,
-        json_vault::Limits::default().max_selection_bytes(8 * (1 << 20)),
+        lsondb::Limits::default().max_selection_bytes(8 * (1 << 20)),
     )?;
     let books = db.view().collection("books")?;
     let select = || {
@@ -469,7 +469,7 @@ fn unknown_collection_names_match_across_load_read_and_edit() -> Result<(), Erro
 
 #[test]
 fn preview_checks_the_batch_without_publishing() -> Result<(), Error> {
-    let limits = json_vault::Limits::default().max_rows(4);
+    let limits = lsondb::Limits::default().max_rows(4);
     let db = Database::memory_with_limits(catalog()?, rows().into(), limits)?;
     let view = db.view();
     let base = view.revision();

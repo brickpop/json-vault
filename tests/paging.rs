@@ -1,4 +1,4 @@
-use json_vault::{Database, DbSchema, Document, Edit, Error, Limits, Model, Type};
+use lsondb::{Database, DbSchema, Document, Edit, Error, Limits, Model, Type};
 use serde::Deserialize;
 use serde_json::json;
 

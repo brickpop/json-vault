@@ -1882,7 +1882,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "json-vault"
+name = "lsondb"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -1912,7 +1912,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "jvd"
+name = "lsond"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
@@ -1926,7 +1926,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "json-vault",
+ "lsondb",
  "libc",
  "serde_json",
  "sha2 0.10.9",

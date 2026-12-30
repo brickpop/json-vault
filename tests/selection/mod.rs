@@ -1,4 +1,4 @@
-use json_vault::{Database, DbSchema, Document, Error, Model, Type};
+use lsondb::{Database, DbSchema, Document, Error, Model, Type};
 use serde_json::json;
 
 pub fn selection_db(documents: Vec<Document>) -> Result<Database, Error> {

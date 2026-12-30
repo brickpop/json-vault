@@ -1,4 +1,4 @@
-use json_vault::{DbSchema, Model, Type};
+use lsondb::{DbSchema, Model, Type};
 
 pub fn books() -> DbSchema {
     DbSchema::new(1)

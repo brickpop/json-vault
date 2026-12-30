@@ -1,8 +1,8 @@
 #!/bin/sh
-# Record access settings and every listed repository in a stopped jvd state.
+# Record access settings and every listed repository in a stopped lsond state.
 set -eu
 state=$1
-server=${2:-jvd}
+server=${2:-lsond}
 git --git-dir="$state/control.git" fsck --full >&2
 entries=$("$server" list "$state")
 printf '%s\n' "$entries"

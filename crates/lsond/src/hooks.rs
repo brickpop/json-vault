@@ -20,8 +20,8 @@ pub fn pre_receive(state: &Path, name: &str, git_path: &Path, key_id: &str) -> R
     control::valid_name(name)?;
     let state = control::state(state)?;
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("JVD_TEST_PRE_READY").filter(|_| {
-        std::env::var("JVD_TEST_PRE_VAULT")
+    if let Some(path) = std::env::var_os("LSOND_TEST_PRE_READY").filter(|_| {
+        std::env::var("LSOND_TEST_PRE_VAULT")
             .ok()
             .is_none_or(|vault| vault == name)
     }) {
@@ -112,7 +112,7 @@ pub fn pre_receive(state: &Path, name: &str, git_path: &Path, key_id: &str) -> R
     }
     object_budget(git_path, old, new)?;
     #[cfg(debug_assertions)]
-    if std::env::var_os("JVD_TEST_FAIL_PRE").is_some() {
+    if std::env::var_os("LSOND_TEST_FAIL_PRE").is_some() {
         return Err("injected pre-receive failure".into());
     }
     Ok(())
@@ -175,7 +175,7 @@ pub fn update(state: &Path, name: &str, reference: &str, _old: &str, _new: &str)
         .join("repos")
         .join(format!("{name}.git"));
     #[cfg(debug_assertions)]
-    if std::env::var_os("JVD_TEST_FAIL_UPDATE").is_some() {
+    if std::env::var_os("LSOND_TEST_FAIL_UPDATE").is_some() {
         return Err("injected update flush failure".into());
     }
     sync_dirs(&repo.join("objects"))?;
@@ -185,7 +185,7 @@ pub fn update(state: &Path, name: &str, reference: &str, _old: &str, _new: &str)
 pub fn flush_refs(state: &Path, name: &str) -> Result<()> {
     control::valid_name(name)?;
     #[cfg(debug_assertions)]
-    if std::env::var_os("JVD_TEST_FAIL_LAST_FLUSH").is_some() {
+    if std::env::var_os("LSOND_TEST_FAIL_LAST_FLUSH").is_some() {
         return Err("injected final flush failure".into());
     }
     let repo = control::state(state)?

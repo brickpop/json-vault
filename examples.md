@@ -1,6 +1,6 @@
-# JSON Vault scenarios
+# LSON DB scenarios
 
-The desktop Rust examples in [`examples/`](examples/) are standalone. Run `just test-docs` to compile and exercise the local cases. Remote examples also run against disposable loopback Git hosts. Live hosts are opt-in and need a dedicated empty private repository. The browser worker and Rust module run in Chromium against a disposable `jvd` host with `just test-browser`.
+The desktop Rust examples in [`examples/`](examples/) are standalone. Run `just test-docs` to compile and exercise the local cases. Remote examples also run against disposable loopback Git hosts. Live hosts are opt-in and need a dedicated empty private repository. The browser worker and Rust module run in Chromium against a disposable `lsond` host with `just test-browser`.
 
 ## Try the in-memory database
 
@@ -16,7 +16,7 @@ Use [`github_check.rs`](examples/github_check.rs) to push a saved local vault an
 
 ## Sync two desktop devices
 
-Use [`sync.rs`](examples/sync.rs) for two local copies with a shared Git smart HTTPS host. It pushes from the first, downloads to the second, pushes a new row there, then fetches, merges and saves on the first. Set `JV_SYNC_URL` and `JV_SYNC_TOKEN` for a dedicated **empty SHA-1 repository** and run `cargo run --locked --features remote --example sync`. The example uses a fixed demonstration password; supply the user's own password securely in an app. For `jvd`, the [operator setup](crates/jvd/README.md#install-and-start) creates a SHA-256 sample vault that cannot host this example. After `jvd init`, create a separate empty vault with `jvd add-vault STATE demo sha1`, then run `jvd issue-key STATE demo desktop`. Set `JV_SYNC_URL=https://HOST/demo.git` and `JV_SYNC_TOKEN` to the issued device key.
+Use [`sync.rs`](examples/sync.rs) for two local copies with a shared Git smart HTTPS host. It pushes from the first, downloads to the second, pushes a new row there, then fetches, merges and saves on the first. Set `JV_SYNC_URL` and `JV_SYNC_TOKEN` for a dedicated **empty SHA-1 repository** and run `cargo run --locked --features remote --example sync`. The example uses a fixed demonstration password; supply the user's own password securely in an app. For `lsond`, the [operator setup](crates/lsond/README.md#install-and-start) creates a SHA-256 sample vault that cannot host this example. After `lsond init`, create a separate empty vault with `lsond add-vault STATE demo sha1`, then run `lsond issue-key STATE demo desktop`. Set `JV_SYNC_URL=https://HOST/demo.git` and `JV_SYNC_TOKEN` to the issued device key.
 
 ## Resolve a conflicting edit
 
@@ -44,11 +44,11 @@ Use [`save_unknown.rs`](examples/save_unknown.rs) as a tested single-writer reco
 
 ## Browser app
 
-**Run the test.** Follow the [Chromium setup](reference.md#test-in-chromium) and run `just test-browser`. It starts a temporary `jvd`, creates an encrypted vault, tests recovery after interrupted requests and reopens the saved book. The temporary vault disappears when the test ends.
+**Run the test.** Follow the [Chromium setup](reference.md#test-in-chromium) and run `just test-browser`. It starts a temporary `lsond`, creates an encrypted vault, tests recovery after interrupted requests and reopens the saved book. The temporary vault disappears when the test ends.
 
 **Use your own page.** Use a dedicated demo repository. **Every successful open in the page below inserts or replaces book `b1` with “Dune” and saves it.** The vault must use the exact [version 1 books schema](examples/browser/online.rs), with a text ID and an indexed title.
 
-1. Follow the [operator guide](crates/jvd/README.md#install-and-start) to add an empty repository, issue a browser device key and allow your page’s origin with `add-origin`.
+1. Follow the [operator guide](crates/lsond/README.md#install-and-start) to add an empty repository, issue a browser device key and allow your page’s origin with `add-origin`.
 2. Serve the contents of `target/web/` from the test build (`$CARGO_TARGET_DIR/web/` if set). Keep the generated JS, WASM and `snippets/` together. The module loads the [fetch adapter](src/git/fetch.js) automatically. Copy [create.js](examples/browser/create.js) and [the example worker.js](examples/browser/worker.js) beside them. Serve your page there too, over HTTPS. The worker in `tests/browser/` is for testing only.
 3. Supply the HTTPS repository `url`, device `key` and vault `password` at runtime. Your page provides `showStatus` to display replies. A new repository has no vault yet. Run this once to call `RemoteVault::create` with the books schema. Wait for `created`. If the reply is lost, try opening before creating again.
 

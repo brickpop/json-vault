@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-use json_vault::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault, VaultError};
+use lsondb::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault, VaultError};
 use serde_json::json;
 use std::{path::Path, process::Command};
 fn schema() -> DbSchema {
@@ -310,7 +310,7 @@ fn encrypted_tree_matches_manifest_and_parent() {
         let second = v.save().unwrap();
         drop(v);
         let repo = gix::open_opts(&p, gix::open::Options::isolated()).unwrap();
-        let lookup = |id: json_vault::CommitId| {
+        let lookup = |id: lsondb::CommitId| {
             repo.find_commit(gix::ObjectId::from_hex(id.to_string().as_bytes()).unwrap())
                 .unwrap()
         };
@@ -464,13 +464,13 @@ fn fixed_identity_for_genesis_and_save() {
     put(&v, "A");
     v.save().unwrap();
     let log = git(&p, &["log", "--format=%an <%ae>%n%cn <%ce>"]);
-    assert_eq!(log, b"JSON Vault <vault@json-vault.invalid>\n".repeat(4));
+    assert_eq!(log, b"LSON DB <vault@lsondb.invalid>\n".repeat(4));
 }
 
 #[test]
 fn error_source_preserves_app_label() {
     use std::error::Error;
-    let e = VaultError::Schema(json_vault::Error::Callback("unknown currency"));
+    let e = VaultError::Schema(lsondb::Error::Callback("unknown currency"));
     assert_eq!(e.source().unwrap().to_string(), "unknown currency");
     assert!(VaultError::Damaged.source().is_none());
     assert!(

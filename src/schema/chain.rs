@@ -234,7 +234,7 @@ impl Predecessor {
     /// Declare only changes. Use new names after renaming.
     ///
     /// ```
-    /// use json_vault::{DbSchema, Model, Type};
+    /// use lsondb::{DbSchema, Model, Type};
     /// let v1=DbSchema::new(1).add_model(Model::closed("books")
     ///     .primary_key("id",Type::Text)).build().unwrap();
     /// let v2=DbSchema::from(&v1).version(2)

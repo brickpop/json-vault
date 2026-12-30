@@ -1,6 +1,6 @@
 mod common;
 
-use json_vault::{Database, Edit};
+use lsondb::{Database, Edit};
 use serde_json::json;
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {

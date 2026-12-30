@@ -51,7 +51,7 @@ type Reply = Response<BoxBody<Bytes, io::Error>>;
 
 fn body_idle() -> Duration {
     #[cfg(debug_assertions)]
-    if let Some(milliseconds) = std::env::var("JVD_TEST_BODY_IDLE_MS")
+    if let Some(milliseconds) = std::env::var("LSOND_TEST_BODY_IDLE_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
     {
@@ -61,7 +61,7 @@ fn body_idle() -> Duration {
 }
 fn body_total() -> Duration {
     #[cfg(debug_assertions)]
-    if let Some(milliseconds) = std::env::var("JVD_TEST_BODY_TOTAL_MS")
+    if let Some(milliseconds) = std::env::var("LSOND_TEST_BODY_TOTAL_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
     {
@@ -71,7 +71,7 @@ fn body_total() -> Duration {
 }
 fn min_free() -> u64 {
     #[cfg(debug_assertions)]
-    if let Some(bytes) = std::env::var("JVD_TEST_MIN_FREE_BYTES")
+    if let Some(bytes) = std::env::var("LSOND_TEST_MIN_FREE_BYTES")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
     {
@@ -81,7 +81,7 @@ fn min_free() -> u64 {
 }
 fn connection_cap() -> usize {
     #[cfg(debug_assertions)]
-    if let Some(cap) = std::env::var("JVD_TEST_CONNECTION_CAP")
+    if let Some(cap) = std::env::var("LSOND_TEST_CONNECTION_CAP")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|cap| *cap > 0)
@@ -92,7 +92,7 @@ fn connection_cap() -> usize {
 }
 fn write_idle() -> Duration {
     #[cfg(debug_assertions)]
-    if let Some(milliseconds) = std::env::var("JVD_TEST_WRITE_IDLE_MS")
+    if let Some(milliseconds) = std::env::var("LSOND_TEST_WRITE_IDLE_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
     {
@@ -154,7 +154,7 @@ impl AsyncWrite for TimedWrite {
 }
 #[cfg(debug_assertions)]
 async fn pause_clone(pid: u32, sent: usize) {
-    if let Some(path) = std::env::var_os("JVD_TEST_CLONE_PAUSE") {
+    if let Some(path) = std::env::var_os("LSOND_TEST_CLONE_PAUSE") {
         let path = PathBuf::from(path);
         let tmp = path.with_extension("starting");
         fs::write(&tmp, format!("{sent} {pid}")).unwrap();
@@ -170,7 +170,7 @@ async fn pause_clone(pid: u32, sent: usize) {
 }
 async fn stream_test_pause() {
     #[cfg(debug_assertions)]
-    if let Some(milliseconds) = std::env::var("JVD_TEST_STREAM_PAUSE_MS")
+    if let Some(milliseconds) = std::env::var("LSOND_TEST_STREAM_PAUSE_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
     {
@@ -221,7 +221,7 @@ fn response(status: StatusCode, body: &'static str, origin: Option<&str>) -> Rep
         reply = reply.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     }
     if status == StatusCode::UNAUTHORIZED {
-        reply = reply.header(header::WWW_AUTHENTICATE, "Basic realm=\"jvd\"");
+        reply = reply.header(header::WWW_AUTHENTICATE, "Basic realm=\"lsond\"");
     }
     reply.body(full(body)).expect("fixed response")
 }
@@ -291,9 +291,12 @@ fn hooks_at(state: &Path) -> Result<()> {
     for (name, args) in [
         (
             "pre-receive",
-            "hook-pre \"$JVD_STATE\" \"$JVD_VAULT\" \"$JVD_GIT\" \"$REMOTE_USER\"",
+            "hook-pre \"$LSOND_STATE\" \"$LSOND_VAULT\" \"$LSOND_GIT\" \"$REMOTE_USER\"",
         ),
-        ("update", "hook-update \"$JVD_STATE\" \"$JVD_VAULT\" \"$@\""),
+        (
+            "update",
+            "hook-update \"$LSOND_STATE\" \"$LSOND_VAULT\" \"$@\"",
+        ),
     ] {
         let path = directory.join(name);
         fs::write(
@@ -336,18 +339,18 @@ pub async fn serve(state: &Path, address: &str, git: &Path) -> Result<()> {
         retry: Mutex::default(),
     });
     let listener = TcpListener::bind(address).await?;
-    eprintln!("jvd listening on {}", listener.local_addr()?);
+    eprintln!("lsond listening on {}", listener.local_addr()?);
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(connection) => connection,
             Err(error) => {
-                eprintln!("jvd accept: {error}");
+                eprintln!("lsond accept: {error}");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
         };
         #[cfg(debug_assertions)]
-        if let Some(bytes) = std::env::var("JVD_TEST_SEND_BUFFER_BYTES")
+        if let Some(bytes) = std::env::var("LSOND_TEST_SEND_BUFFER_BYTES")
             .ok()
             .and_then(|v| v.parse::<libc::c_int>().ok())
             && unsafe {
@@ -383,11 +386,11 @@ pub async fn serve(state: &Path, address: &str, git: &Path) -> Result<()> {
                 .serve_connection(TokioIo::new(TimedWrite::new(stream)), service)
                 .await;
             #[cfg(debug_assertions)]
-            if let Some(ms) = std::env::var("JVD_TEST_COMPLETION_PAUSE_MS")
+            if let Some(ms) = std::env::var("LSOND_TEST_COMPLETION_PAUSE_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
             {
-                if let Some(path) = std::env::var_os("JVD_TEST_COMPLETION_MARKER") {
+                if let Some(path) = std::env::var_os("LSOND_TEST_COMPLETION_MARKER") {
                     use std::io::Write;
                     if let Err(error) = fs::OpenOptions::new()
                         .create(true)
@@ -395,7 +398,7 @@ pub async fn serve(state: &Path, address: &str, git: &Path) -> Result<()> {
                         .open(path)
                         .and_then(|mut file| file.write_all(b"C"))
                     {
-                        eprintln!("jvd completion marker: {error}");
+                        eprintln!("lsond completion marker: {error}");
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -413,7 +416,7 @@ async fn handle(
     match checked(req, state, &reply_permit).await {
         Ok(reply) => reply,
         Err(error) => {
-            eprintln!("jvd request: {error}");
+            eprintln!("lsond request: {error}");
             response(StatusCode::INTERNAL_SERVER_ERROR, "Server error\n", None)
         }
     }
@@ -454,7 +457,7 @@ async fn checked(
     let (known, allowed, key_id) = match lookup {
         Ok(result) => result,
         Err(error) => {
-            eprintln!("jvd control {name}: {error}");
+            eprintln!("lsond control {name}: {error}");
             return Ok(response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Unavailable\n",
@@ -484,7 +487,7 @@ async fn checked(
     let key_id = match key_id {
         Some(id) if known => id,
         _ => {
-            eprintln!("jvd {name} anonymous 401");
+            eprintln!("lsond {name} anonymous 401");
             return Ok(response(StatusCode::UNAUTHORIZED, "Unauthorized\n", cors));
         }
     };
@@ -566,7 +569,7 @@ async fn checked(
     let input = match body::admit(req.into_body(), &state.root, encoding == "gzip").await {
         Ok(input) => input,
         Err(error) => {
-            eprintln!("jvd request body {name}: {error:?}");
+            eprintln!("lsond request body {name}: {error:?}");
             return Ok(error.reply(cors));
         }
     };
@@ -624,14 +627,14 @@ async fn checked(
             let success = result.is_ok();
             let _ = sender.send(result);
             if success && let Err(error) = maintain(&state, &request.name, guard).await {
-                eprintln!("jvd maintenance {}: {error}", request.name);
+                eprintln!("lsond maintenance {}: {error}", request.name);
             }
         });
         let reply = match receiver.await {
             Ok(Ok(file)) => match cgi::reply(file, cors).await {
                 Ok(reply) => reply,
                 Err(error) => {
-                    eprintln!("jvd response {log_name}: {error}");
+                    eprintln!("lsond response {log_name}: {error}");
                     response(StatusCode::BAD_GATEWAY, "Git backend failed\n", cors)
                 }
             },
@@ -647,17 +650,17 @@ async fn checked(
             }
             _ => response(StatusCode::BAD_GATEWAY, "Git backend failed\n", cors),
         };
-        eprintln!("jvd {log_name} {log_id} {}", reply.status());
+        eprintln!("lsond {log_name} {log_id} {}", reply.status());
         Ok(reply)
     } else {
         let reply = match git_backend_stream(&state, &request, input, cors, body_idle()).await {
             Ok(reply) => reply,
             Err(error) => {
-                eprintln!("jvd download {log_name}: {error}");
+                eprintln!("lsond download {log_name}: {error}");
                 response(StatusCode::BAD_GATEWAY, "Git backend failed\n", cors)
             }
         };
-        eprintln!("jvd {log_name} {log_id} {}", reply.status());
+        eprintln!("lsond {log_name} {log_id} {}", reply.status());
         Ok(reply)
     }
 }
@@ -671,7 +674,7 @@ type Guard = tokio::sync::OwnedMutexGuard<()>;
 
 fn probe_group(pid: u32) -> io::Result<()> {
     #[cfg(debug_assertions)]
-    if let Some(delay) = std::env::var_os("JVD_TEST_DRAIN")
+    if let Some(delay) = std::env::var_os("LSOND_TEST_DRAIN")
         && Path::new(&delay).try_exists()?
     {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
@@ -701,7 +704,7 @@ async fn wait_for_group(
             break;
         }
         if !warned && start.elapsed() >= Duration::from_secs(5) {
-            eprintln!("jvd {name}: waiting for Git process group {pid} to exit");
+            eprintln!("lsond {name}: waiting for Git process group {pid} to exit");
             warned = true;
         }
         if !alerted && start.elapsed() >= alert {
@@ -734,19 +737,19 @@ fn retire(
     tokio::spawn(async move {
         let alert = Duration::from_secs(60);
         #[cfg(debug_assertions)]
-        let alert = if std::env::var_os("JVD_TEST_SHORT_ALERT").is_some() {
+        let alert = if std::env::var_os("LSOND_TEST_SHORT_ALERT").is_some() {
             Duration::from_secs(6)
         } else {
             alert
         };
         wait_for_group(&mut child, pid, &name, alert, || {
-            eprintln!("jvd {name}: still blocked by Git process group {pid}, check the host");
+            eprintln!("lsond {name}: still blocked by Git process group {pid}, check the host");
         })
         .await;
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             if let Err(error) = clean_vault(&root, &name) {
-                eprintln!("jvd cleanup {name}: {error}");
+                eprintln!("lsond cleanup {name}: {error}");
             }
         })
         .await
@@ -756,7 +759,7 @@ fn retire(
 
 fn git_started() -> Result<()> {
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("JVD_TEST_GIT_STARTED") {
+    if let Some(path) = std::env::var_os("LSOND_TEST_GIT_STARTED") {
         fs::write(path, b"started")?;
     }
     Ok(())
@@ -825,7 +828,7 @@ fn clean_vault(root: &Path, name: &str) -> Result<()> {
 
 async fn maintain(state: &State, name: &str, guard: Guard) -> Result<()> {
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("JVD_TEST_GC_READY") {
+    if let Some(path) = std::env::var_os("LSOND_TEST_GC_READY") {
         let path = PathBuf::from(path);
         fs::write(&path, b"ready")?;
         let release = path.with_extension("continue");
@@ -859,7 +862,7 @@ async fn maintain(state: &State, name: &str, guard: Guard) -> Result<()> {
             if let Ok(Err(error)) =
                 tokio::task::spawn_blocking(move || maintenance::clean(&objects)).await
             {
-                eprintln!("jvd maintenance cleanup {name}: {error}");
+                eprintln!("lsond maintenance cleanup {name}: {error}");
             }
         }
         state
@@ -971,10 +974,10 @@ async fn git_backend_stream(
                 let _ = child.wait().await;
                 kill.1 = false;
             }
-            eprintln!("jvd {audit_name} {audit_id} download failed: {error}");
+            eprintln!("lsond {audit_name} {audit_id} download failed: {error}");
         } else {
             finish.send(None);
-            eprintln!("jvd {audit_name} {audit_id} download complete");
+            eprintln!("lsond {audit_name} {audit_id} download complete");
         }
     });
     let stream = futures_util::stream::unfold(Some(receiver), |next| async move {
@@ -1017,9 +1020,9 @@ fn git_command(state: &State, request: &GitRequest, length: u64) -> Result<Comma
         .env("CONTENT_LENGTH", length.to_string())
         .env("REMOTE_USER", &request.key_id)
         .env("HTTP_GIT_PROTOCOL", &request.protocol)
-        .env("JVD_STATE", &state.root)
-        .env("JVD_VAULT", &request.name)
-        .env("JVD_GIT", &state.git)
+        .env("LSOND_STATE", &state.root)
+        .env("LSOND_VAULT", &request.name)
+        .env("LSOND_GIT", &state.git)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -1037,18 +1040,18 @@ fn git_command(state: &State, request: &GitRequest, length: u64) -> Result<Comma
     ];
     command.env("GIT_CONFIG_COUNT", settings.len().to_string());
     #[cfg(debug_assertions)]
-    for key in ["JVD_TEST_FAIL_PRE", "JVD_TEST_FAIL_UPDATE"] {
+    for key in ["LSOND_TEST_FAIL_PRE", "LSOND_TEST_FAIL_UPDATE"] {
         if std::env::var_os(key).is_some() {
             command.env(key, "1");
         }
     }
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("JVD_TEST_PRE_READY") {
-        command.env("JVD_TEST_PRE_READY", path);
+    if let Some(path) = std::env::var_os("LSOND_TEST_PRE_READY") {
+        command.env("LSOND_TEST_PRE_READY", path);
     }
     #[cfg(debug_assertions)]
-    if let Some(vault) = std::env::var_os("JVD_TEST_PRE_VAULT") {
-        command.env("JVD_TEST_PRE_VAULT", vault);
+    if let Some(vault) = std::env::var_os("LSOND_TEST_PRE_VAULT") {
+        command.env("LSOND_TEST_PRE_VAULT", vault);
     }
     for (index, (key, value)) in settings.iter().enumerate() {
         command

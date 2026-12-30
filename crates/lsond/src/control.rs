@@ -1,6 +1,6 @@
 use crate::Result;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use json_vault::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault, View};
+use lsondb::{DbSchema, Edit, Model, ObjectFormat, Options, Type, Vault, View};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -94,12 +94,12 @@ impl Cache {
 fn apply(vault: &Vault, edit: Edit) -> Result<()> {
     vault.db().apply(vault.db().view().revision(), vec![edit])?;
     #[cfg(debug_assertions)]
-    if std::env::var_os("JVD_TEST_FAIL_CONTROL").is_some() {
+    if std::env::var_os("LSOND_TEST_FAIL_CONTROL").is_some() {
         return Err("injected control save failure".into());
     }
     vault.save()?;
     #[cfg(debug_assertions)]
-    if std::env::var_os("JVD_TEST_FAIL_CONTROL_FINAL").is_some() {
+    if std::env::var_os("LSOND_TEST_FAIL_CONTROL_FINAL").is_some() {
         return Err("injected control final reply loss".into());
     }
     Ok(())
@@ -180,14 +180,14 @@ pub fn init(state: &Path) -> Result<()> {
     let root = state.canonicalize()?;
     File::open(&root)?.sync_all()?;
     #[cfg(debug_assertions)]
-    if std::env::var_os("JVD_TEST_FAIL_INIT_SYNC").is_some() {
+    if std::env::var_os("LSOND_TEST_FAIL_INIT_SYNC").is_some() {
         return Err("state parent sync failed".into());
     }
     File::open(root.parent().ok_or("state needs a parent")?)?.sync_all()?;
     Ok(())
 }
 
-const STAGE: &str = ".jvd-stage-";
+const STAGE: &str = ".lsond-stage-";
 const RANDOM: usize = 16;
 
 fn clean_stages(repos: &Path) -> Result<()> {
@@ -323,7 +323,7 @@ fn provision(repos: &Path, path: &Path, format: &str, executable: &Path) -> Resu
         return Err("repository has refs".into());
     }
     #[cfg(debug_assertions)]
-    if std::env::var_os("JVD_TEST_FAIL_STAGE_SYNC").is_some() {
+    if std::env::var_os("LSOND_TEST_FAIL_STAGE_SYNC").is_some() {
         return Err("repository sync failed".into());
     }
     sync_empty_repo(repo)?;
@@ -337,7 +337,7 @@ fn provision(repos: &Path, path: &Path, format: &str, executable: &Path) -> Resu
 
 fn confirm(vault: &Vault) -> Result<()> {
     #[cfg(debug_assertions)]
-    if std::env::var_os("JVD_TEST_FAIL_BARRIER").is_some() {
+    if std::env::var_os("LSOND_TEST_FAIL_BARRIER").is_some() {
         return Err("control barrier failed".into());
     }
     vault.save()?;
@@ -364,7 +364,7 @@ pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<(
     let path = repos.join(format!("{name}.git"));
     provision(&repos, &path, format, &git)?;
     #[cfg(debug_assertions)]
-    if std::env::var_os("JVD_TEST_FAIL_REPO_SYNC").is_some() {
+    if std::env::var_os("LSOND_TEST_FAIL_REPO_SYNC").is_some() {
         return Err("injected repository directory sync failure".into());
     }
     directory.sync_all()?;

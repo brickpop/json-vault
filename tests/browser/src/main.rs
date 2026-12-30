@@ -1,6 +1,6 @@
 mod catalog;
 use catalog::*;
-use json_vault::{Remote, Vault};
+use lsondb::{Remote, Vault};
 fn main() {
     let mut args = std::env::args().skip(1);
     let remote = Remote::new(

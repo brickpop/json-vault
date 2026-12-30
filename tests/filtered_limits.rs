@@ -1,6 +1,6 @@
 mod selection;
 
-use json_vault::{Database, DbSchema, Document, Error, Limits, Model, Type, View};
+use lsondb::{Database, DbSchema, Document, Error, Limits, Model, Type, View};
 use selection::{item, selection_db};
 use serde_json::json;
 

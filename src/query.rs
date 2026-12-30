@@ -161,15 +161,15 @@ impl Query {
     /// An empty reference or a value longer than any stored value matches nothing.
     ///
     /// ```
-    /// use json_vault::Collection;
+    /// use lsondb::Collection;
     /// fn select(c: &Collection) { let _ = c.find().where_eq("genre", "Thriller"); }
     /// ```
     /// ```compile_fail,E0308
-    /// use json_vault::Collection;
+    /// use lsondb::Collection;
     /// fn select(c: &Collection) { let _ = c.find().where_eq(0, "Thriller"); }
     /// ```
     /// ```compile_fail,E0308
-    /// use json_vault::Collection;
+    /// use lsondb::Collection;
     /// fn select(c: &Collection) { let _ = c.find().where_eq("genre", 0); }
     /// ```
     pub fn where_eq(mut self, field: &str, value: &str) -> Self {

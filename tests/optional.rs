@@ -1,4 +1,4 @@
-use json_vault::{Database, DbSchema, Edit, Error, Model, Type};
+use lsondb::{Database, DbSchema, Edit, Error, Model, Type};
 use serde_json::{Value, json};
 
 fn schema() -> DbSchema {
@@ -232,7 +232,7 @@ fn null_index_is_distinct_from_empty_and_supports_filtered_update() {
         vec![("items", row("a")), ("items", empty), ("items", named)],
     )
     .unwrap();
-    let ids = |q: json_vault::Query| {
+    let ids = |q: lsondb::Query| {
         q.collect()
             .unwrap()
             .into_iter()
@@ -318,8 +318,8 @@ fn schema_toggles_require_callbacks_only_when_values_need_conversion() {
         .build()
         .unwrap();
     for edit in [
-        Box::new(|m: json_vault::ModelChanges| m.make_optional("id"))
-            as Box<dyn FnOnce(json_vault::ModelChanges) -> json_vault::ModelChanges>,
+        Box::new(|m: lsondb::ModelChanges| m.make_optional("id"))
+            as Box<dyn FnOnce(lsondb::ModelChanges) -> lsondb::ModelChanges>,
         Box::new(|m| m.make_optional("absent")),
         Box::new(|m| m.make_optional("note")),
         Box::new(|m| m.make_required("price")),
@@ -536,7 +536,7 @@ fn nested_optionality_change_needs_a_callback() {
         )
         .build()
         .unwrap();
-    let change = |m: json_vault::ModelChanges| {
+    let change = |m: lsondb::ModelChanges| {
         m.change_type(
             "details",
             Type::closed_object().optional("note", Type::Text),

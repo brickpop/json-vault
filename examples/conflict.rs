@@ -9,7 +9,7 @@ mod common;
 mod host;
 
 #[cfg(not(target_arch = "wasm32"))]
-use json_vault::{Edit, ObjectFormat, Options, Remote, Vault, VaultError};
+use lsondb::{Edit, ObjectFormat, Options, Remote, Vault, VaultError};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::json;
 

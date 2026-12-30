@@ -5,7 +5,7 @@ fn main() {}
 mod common;
 
 #[cfg(not(target_arch = "wasm32"))]
-use json_vault::{DbSchema, Edit, ObjectFormat, Options, Type, Vault};
+use lsondb::{DbSchema, Edit, ObjectFormat, Options, Type, Vault};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
 

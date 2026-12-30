@@ -9,9 +9,9 @@ mod common;
 mod host;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-use json_vault::VaultError;
+use lsondb::VaultError;
 #[cfg(not(target_arch = "wasm32"))]
-use json_vault::{Edit, ObjectFormat, Options, Remote, Vault};
+use lsondb::{Edit, ObjectFormat, Options, Remote, Vault};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 

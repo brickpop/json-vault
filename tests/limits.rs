@@ -1,7 +1,7 @@
 mod common;
 
 use common::{catalog, rows};
-use json_vault::{Database, Document, Edit, Error, Limits};
+use lsondb::{Database, Document, Edit, Error, Limits};
 use serde_json::json;
 
 const MIB: usize = 1 << 20;
@@ -151,8 +151,8 @@ fn custom_bytes_follow_the_pinned_view_after_a_title_resize() -> Result<(), Erro
     Ok(())
 }
 
-fn large_items_schema() -> Result<json_vault::DbSchema, Error> {
-    use json_vault::{DbSchema, Model, Type};
+fn large_items_schema() -> Result<lsondb::DbSchema, Error> {
+    use lsondb::{DbSchema, Model, Type};
     DbSchema::new(1)
         .add_model(
             Model::closed("items")
@@ -282,7 +282,7 @@ fn update_stops_when_changed_outputs_reach_database_cap() -> Result<(), Error> {
 
 #[test]
 fn one_oversized_row_is_refused_under_custom_limits() -> Result<(), Error> {
-    use json_vault::{DbSchema, Model, Type};
+    use lsondb::{DbSchema, Model, Type};
     let schema = DbSchema::new(1)
         .add_model(
             Model::closed("items")

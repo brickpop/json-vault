@@ -1,4 +1,4 @@
-use json_vault::{DbSchema, Error, Model, Type};
+use lsondb::{DbSchema, Error, Model, Type};
 use serde_json::{Value, json};
 
 pub fn catalog() -> Result<DbSchema, Error> {

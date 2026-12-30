@@ -69,7 +69,7 @@ async fn failed_input_is_not_a_complete_download() {
 async fn disconnect_stops_idle_backend() {
     let (_dir, state, request) = fixture(
         r#"
-        echo $$ > "$JVD_STATE/pid"
+        echo $$ > "$LSOND_STATE/pid"
         printf 'Content-Type: text/plain\r\n\r\nok'
         exec /bin/sleep 10
     "#,

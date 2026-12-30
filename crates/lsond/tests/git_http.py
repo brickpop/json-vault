@@ -57,16 +57,16 @@ def request(url, key=None, origin=None, method="GET"):
         return error.code, dict(error.headers), error.read()
 
 
-with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
+with tempfile.TemporaryDirectory(prefix="lsond-http-") as temporary:
     root = pathlib.Path(temporary)
     version = run(BINARY, "version").stdout
     crate = pathlib.Path(__file__).resolve().parents[1]
     package = next(line for line in (crate / "Cargo.toml").read_text().splitlines()
                    if line.startswith("version = ")).split('"')[1]
-    assert version == f"jvd {package} (control schema 1)\n"
+    assert version == f"lsond {package} (control schema 1)\n"
     state = root / "state"
     assert run(BINARY, "init", root / "failed-init", ok=False,
-               env={**ENV, "JVD_TEST_FAIL_INIT_SYNC": "1"}).returncode
+               env={**ENV, "LSOND_TEST_FAIL_INIT_SYNC": "1"}).returncode
     run(BINARY, "init", state)
     # Synchronous administration and hooks don't initialize a Tokio worker pool.
     sync_env = {**ENV, "TOKIO_WORKER_THREADS": "invalid"}
@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     run(BINARY, "add-vault", state, "empty", "sha1", GIT)
     assert empty.stat().st_ino == pin
     assert "barrier failed" in run(BINARY, "add-vault", state, "empty", "sha1", GIT,
-        env={**ENV, "JVD_TEST_FAIL_BARRIER": "1"}, ok=False).stderr
+        env={**ENV, "LSOND_TEST_FAIL_BARRIER": "1"}, ok=False).stderr
     assert "vault already exists" in run(BINARY, "add-vault", state, "empty", "sha1", GIT,
                                           ok=False).stderr
     orphan = bare("orphan")
@@ -130,12 +130,12 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     assert (tagged / "refs/tags/first").read_text().strip() == blob
     (tagged / "refs/tags/first").unlink()
     assert run(BINARY, "add-vault", state, "staged", "sha256", GIT, ok=False,
-               env={**ENV, "JVD_TEST_FAIL_STAGE_SYNC": "1"}).returncode
+               env={**ENV, "LSOND_TEST_FAIL_STAGE_SYNC": "1"}).returncode
     assert not (repos / "staged.git").exists()
     assert "vault staged sha256\n" not in run(BINARY, "list", state).stdout
     run(BINARY, "add-vault", state, "staged", "sha256", GIT)
     assert run(BINARY, "add-vault", state, "barrier", "sha1", GIT, ok=False,
-               env={**ENV, "JVD_TEST_FAIL_REPO_SYNC": "1"}).returncode
+               env={**ENV, "LSOND_TEST_FAIL_REPO_SYNC": "1"}).returncode
     assert "vault barrier sha1\n" not in run(BINARY, "list", state).stdout
     barrier = repos / "barrier.git"
     assert barrier.is_dir()
@@ -151,19 +151,19 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     run(BINARY, "add-vault", state, "retry", "sha256", GIT)
     assert "vault retry sha256\n" in run(BINARY, "list", state).stdout
     assert run(BINARY, "add-vault", state, "failed", "sha256", GIT,
-               env={**ENV, "JVD_TEST_FAIL_CONTROL": "1"}, ok=False).returncode
+               env={**ENV, "LSOND_TEST_FAIL_CONTROL": "1"}, ok=False).returncode
     assert (state / "repos" / "failed.git").is_dir()
     assert "vault failed sha256\n" not in run(BINARY, "list", state).stdout
     run(BINARY, "add-vault", state, "failed", "sha256", GIT)
     assert "vault failed sha256\n" in run(BINARY, "list", state).stdout
     failure = run(BINARY, "add-vault", state, "visible", "sha256", GIT, ok=False,
-                  env={**ENV, "JVD_TEST_FAIL_CONTROL_FINAL": "1", "JVD_TEST_FAIL_BARRIER": "1"})
+                  env={**ENV, "LSOND_TEST_FAIL_CONTROL_FINAL": "1", "LSOND_TEST_FAIL_BARRIER": "1"})
     assert failure.returncode and "barrier failed" in failure.stderr
     assert "vault visible sha256\n" in run(BINARY, "list", state).stdout
     retry = run(BINARY, "add-vault", state, "visible", "sha256", GIT, ok=False)
     assert retry.returncode and "vault already exists" in retry.stderr
     run(BINARY, "add-vault", state, "uncertain", "sha256", GIT,
-        env={**ENV, "JVD_TEST_FAIL_CONTROL_FINAL": "1"})
+        env={**ENV, "LSOND_TEST_FAIL_CONTROL_FINAL": "1"})
     assert "vault uncertain sha256\n" in run(BINARY, "list", state).stdout
     run(BINARY, "add-vault", state, "alpha", "sha256", GIT)
     run(BINARY, "add-vault", state, "beta", "sha1", GIT)
@@ -220,7 +220,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
             reason = f"exited before listening (status {process.returncode})"
         end = os.fstat(log.fileno()).st_size
         output = os.pread(log.fileno(), 2000, max(offset, end - 2000)).decode(errors="replace")
-        raise AssertionError(f"jvd {reason} using {executable}: {output or 'no server output'}")
+        raise AssertionError(f"lsond {reason} using {executable}: {output or 'no server output'}")
 
     def wait_marker(path, process):
         for _ in range(500):
@@ -236,9 +236,9 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
                                 env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True)
 
-    leftover = repos / (".jvd-stage-" + "a" * 16)
+    leftover = repos / (".lsond-stage-" + "a" * 16)
     leftover.mkdir()
-    unrelated = repos / ".jvd-stage-other"
+    unrelated = repos / ".lsond-stage-other"
     unrelated.mkdir()
     # A cold version probe can take longer than two seconds on macOS.
     slow = root / "slow git"
@@ -250,7 +250,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
     try:
         start(executable=old)
     except AssertionError as error:
-        assert "Git 2.39 or newer required" in str(error) and "jvd listening" not in str(error)
+        assert "Git 2.39 or newer required" in str(error) and "lsond listening" not in str(error)
     else:
         raise AssertionError("old Git accepted")
 
@@ -345,18 +345,18 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
 
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_INFLATE_FULL": "1"})
+        server = start({"LSOND_TEST_INFLATE_FULL": "1"})
         assert send_pack(packed.stdout, gzip_url, gzip_key, "gzip")[0] == 507
         # A pack download sends its first bytes before its simulated slow tail completes.
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_STREAM_PAUSE_MS": "500"})
+        server = start({"LSOND_TEST_STREAM_PAUSE_MS": "500"})
         want = f"want {commit_id} side-band-64k ofs-delta object-format=sha256\n".encode()
         done = b"done\n"
         upload_request = (f"{len(want) + 4:04x}".encode() + want + b"0000" +
                           f"{len(done) + 4:04x}".encode() + done)
         read_auth = "Basic " + base64.b64encode(f"device:{pack_key}".encode()).decode()
-        # jvd's own size refusal preserves CORS only for an allowed origin.
+        # lsond's own size refusal preserves CORS only for an allowed origin.
         run(BINARY, "add-origin", state, "pack-test", "https://app.example")
         def oversize(origin):
             call = urllib.request.Request(
@@ -390,7 +390,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         # A streamed reply keeps its vault permit until the last byte is sent.
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_STREAM_PAUSE_MS": "4000"})
+        server = start({"LSOND_TEST_STREAM_PAUSE_MS": "4000"})
         held = []
         try:
             for _ in range(4):
@@ -428,8 +428,8 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         git(large_source, "push", f"http://device:{pack_key}@{address}/pack-test.git", "main")
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_CONNECTION_CAP": "1", "JVD_TEST_BODY_IDLE_MS": "1000",
-                        "JVD_TEST_WRITE_IDLE_MS": "500"})
+        server = start({"LSOND_TEST_CONNECTION_CAP": "1", "LSOND_TEST_BODY_IDLE_MS": "1000",
+                        "LSOND_TEST_WRITE_IDLE_MS": "500"})
         time.sleep(.2)
         large_want = f"want {large_id} side-band-64k ofs-delta object-format=sha256\n".encode()
         body = (f"{len(large_want) + 4:04x}".encode() + large_want + b"0000" +
@@ -473,8 +473,8 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         git(tail_source, "push", f"http://device:{gzip_key}@{address}/pack-gzip.git", "main")
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_CONNECTION_CAP": "1", "JVD_TEST_SEND_BUFFER_BYTES": "4096",
-                        "JVD_TEST_WRITE_IDLE_MS": "500"})
+        server = start({"LSOND_TEST_CONNECTION_CAP": "1", "LSOND_TEST_SEND_BUFFER_BYTES": "4096",
+                        "LSOND_TEST_WRITE_IDLE_MS": "500"})
         time.sleep(.2)
         tail_want = f"want {tail_id} side-band-64k ofs-delta object-format=sha256\n".encode()
         tail_body = (f"{len(tail_want) + 4:04x}".encode() + tail_want + b"0000" +
@@ -521,7 +521,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         # A failed pre-switch flush cannot move main.
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_FAIL_UPDATE": "1"})
+        server = start({"LSOND_TEST_FAIL_UPDATE": "1"})
         rejected = git(source, "push", remote, "main", ok=False)
         assert rejected.returncode
         assert git(state / "repos" / "alpha.git", "rev-parse", "main").stdout.strip() == git(clone, "rev-parse", "HEAD").stdout.strip()
@@ -553,7 +553,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         commit(source, "D")
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_FAIL_LAST_FLUSH": "1"})
+        server = start({"LSOND_TEST_FAIL_LAST_FLUSH": "1"})
         assert git(source, "push", remote, "main", ok=False).returncode
         assert git(state / "repos" / "alpha.git", "rev-parse", "main").stdout.strip() == git(source, "rev-parse", "HEAD").stdout.strip()
         server.terminate()
@@ -582,7 +582,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         # A partial body does not hold alpha's vault lock, then times out without restart.
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_BODY_IDLE_MS": "2000"})
+        server = start({"LSOND_TEST_BODY_IDLE_MS": "2000"})
         incomplete = socket.create_connection(("127.0.0.1", int(address.split(":")[1])))
         incomplete.settimeout(3)
         auth = base64.b64encode(f"device:{new_key}".encode()).decode()
@@ -599,7 +599,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         # One vault cannot occupy every request-body slot.
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_BODY_IDLE_MS": "4000"})
+        server = start({"LSOND_TEST_BODY_IDLE_MS": "4000"})
         held = []
         for _ in range(4):
             conn = socket.create_connection(("127.0.0.1", int(address.split(":")[1])))
@@ -635,7 +635,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         # A trickling body reaches the total deadline before its idle deadline.
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_BODY_IDLE_MS": "1000", "JVD_TEST_BODY_TOTAL_MS": "300"})
+        server = start({"LSOND_TEST_BODY_IDLE_MS": "1000", "LSOND_TEST_BODY_TOTAL_MS": "300"})
         trickle = socket.create_connection(("127.0.0.1", int(address.split(":")[1])))
         trickle.settimeout(3)
         trickle.sendall(("POST /alpha.git/git-receive-pack HTTP/1.1\r\n"
@@ -652,8 +652,8 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         server.wait(timeout=10)
         started = root / "git-started"
         before_low_disk = git(state / "repos" / "alpha.git", "rev-parse", "main").stdout.strip()
-        server = start({"JVD_TEST_MIN_FREE_BYTES": str(2 ** 64 - 1),
-                        "JVD_TEST_GIT_STARTED": str(started)})
+        server = start({"LSOND_TEST_MIN_FREE_BYTES": str(2 ** 64 - 1),
+                        "LSOND_TEST_GIT_STARTED": str(started)})
         low_disk = urllib.request.Request(
             f"http://{address}/alpha.git/git-receive-pack", b"x", method="POST",
             headers={"Authorization": "Basic " + auth,
@@ -677,7 +677,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         server.terminate()
         server.wait(timeout=10)
         restart_pause = root / "restart-pre"
-        server = start({"JVD_TEST_PRE_READY": str(restart_pause), "JVD_TEST_PRE_VAULT": "alpha"})
+        server = start({"LSOND_TEST_PRE_READY": str(restart_pause), "LSOND_TEST_PRE_VAULT": "alpha"})
         interrupted = push_async(source, new_remote)
         wait_marker(restart_pause, interrupted)
         commit(other, "beta-while-alpha-held")
@@ -713,8 +713,8 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         paused = root / "kill-pre"
         drain = root / "delay-exit"
         drain.touch()
-        server = start({"JVD_TEST_PRE_READY": str(paused), "JVD_TEST_PRE_VAULT": "alpha",
-                        "JVD_TEST_DRAIN": str(drain), "JVD_TEST_SHORT_ALERT": "1"})
+        server = start({"LSOND_TEST_PRE_READY": str(paused), "LSOND_TEST_PRE_VAULT": "alpha",
+                        "LSOND_TEST_DRAIN": str(drain), "LSOND_TEST_SHORT_ALERT": "1"})
         alpha = repos / "alpha.git"
         git(alpha, "pack-refs", "--all")
         assert not (alpha / "refs/heads/main").exists()
@@ -742,7 +742,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
             if "still blocked by Git process group" in (root / "server.log").read_text():
                 break
             time.sleep(.1)
-        alert = f"jvd alpha: still blocked by Git process group {group}, check the host"
+        alert = f"lsond alpha: still blocked by Git process group {group}, check the host"
         assert (root / "server.log").read_text().splitlines().count(alert) == 1
         time.sleep(5.2)
         assert (root / "server.log").read_text().count("still blocked by Git process group") == 1
@@ -757,7 +757,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         server.terminate()
         server.wait(timeout=10)
         disconnect_pause = root / "disconnect-pre"
-        server = start({"JVD_TEST_PRE_READY": str(disconnect_pause), "JVD_TEST_PRE_VAULT": "alpha"})
+        server = start({"LSOND_TEST_PRE_READY": str(disconnect_pause), "LSOND_TEST_PRE_VAULT": "alpha"})
         disconnected = push_async(source, new_remote)
         wait_marker(disconnect_pause, disconnected)
         os.killpg(disconnected.pid, signal.SIGKILL)
@@ -773,7 +773,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         server.terminate()
         server.wait(timeout=10)
         maintenance = root / "maintenance"
-        server = start({"JVD_TEST_GC_READY": str(maintenance)})
+        server = start({"LSOND_TEST_GC_READY": str(maintenance)})
         commit(source, "G")
         maintaining = push_async(source, new_remote)
         wait_marker(maintenance, maintaining)
@@ -802,7 +802,7 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         server.terminate()
         server.wait(timeout=10)
         pause = root / "pre"
-        server = start({"JVD_TEST_PRE_READY": str(pause)})
+        server = start({"LSOND_TEST_PRE_READY": str(pause)})
         pending = subprocess.Popen([GIT, "-C", str(source), "push", new_remote, "main"],
                                    env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         for _ in range(500):
@@ -828,8 +828,8 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         server.terminate()
         server.wait(timeout=10)
         completion_marker = root / "completion-marker"
-        server = start({"JVD_TEST_COMPLETION_PAUSE_MS": "3000",
-                        "JVD_TEST_COMPLETION_MARKER": str(completion_marker)})
+        server = start({"LSOND_TEST_COMPLETION_PAUSE_MS": "3000",
+                        "LSOND_TEST_COMPLETION_MARKER": str(completion_marker)})
         def open_advertisement(name, key):
             reader = socket.create_connection(("127.0.0.1", int(address.split(":")[1])))
             auth = base64.b64encode(f"device:{key}".encode()).decode()
@@ -878,8 +878,8 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         # Four slow readers on one vault cannot fill another vault's slots.
         server.terminate()
         server.wait(timeout=10)
-        server = start({"JVD_TEST_SEND_BUFFER_BYTES": "4096",
-                        "JVD_TEST_WRITE_IDLE_MS": "5000"})
+        server = start({"LSOND_TEST_SEND_BUFFER_BYTES": "4096",
+                        "LSOND_TEST_WRITE_IDLE_MS": "5000"})
         slow_want = f"want {large_id} side-band-64k ofs-delta object-format=sha256\n".encode()
         slow_body = (f"{len(slow_want) + 4:04x}".encode() + slow_want + b"0000" +
                      f"{len(done) + 4:04x}".encode() + done)
@@ -957,4 +957,4 @@ with tempfile.TemporaryDirectory(prefix="jvd-http-") as temporary:
         output = (root / "server.log").read_text()
         assert all(key not in output for key in keys)
 
-print("jvd_git_http")
+print("lsond_git_http")

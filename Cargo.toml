@@ -1,5 +1,5 @@
 [package]
-name = "json-vault"
+name = "lsondb"
 version = "0.1.0"
 edition = "2024"
 license = "MPL-2.0"
@@ -79,5 +79,5 @@ sha2 = { version = "0.10", optional = true }
 opt-level = 3
 
 [workspace]
-members = ["crates/jvd"]
+members = ["crates/lsond"]
 default-members = ["."]

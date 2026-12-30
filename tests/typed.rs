@@ -1,5 +1,5 @@
 use chrono::NaiveDate;
-use json_vault::{Database, DbSchema, Edit, Error, Model, Type};
+use lsondb::{Database, DbSchema, Edit, Error, Model, Type};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;

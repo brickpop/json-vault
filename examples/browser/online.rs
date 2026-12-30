@@ -1,4 +1,4 @@
-use json_vault::{DbSchema, Edit, Model, Options, Remote, RemoteVault, Type, VaultError};
+use lsondb::{DbSchema, Edit, Model, Options, Remote, RemoteVault, Type, VaultError};
 use serde_json::json;
 use wasm_bindgen::prelude::*;
 

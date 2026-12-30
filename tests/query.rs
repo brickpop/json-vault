@@ -1,7 +1,7 @@
 mod common;
 
 use common::{catalog, rows};
-use json_vault::{Collection, Database, DbSchema, Document, Error, Model, Type};
+use lsondb::{Collection, Database, DbSchema, Document, Error, Model, Type};
 use serde_json::json;
 
 fn select(books: &Collection, field: &str, value: &str) -> Result<Vec<Document>, Error> {

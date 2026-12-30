@@ -3,7 +3,7 @@
 fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
-use json_vault::{DbSchema, Edit, Model, ObjectFormat, Options, Remote, Type, Vault};
+use lsondb::{DbSchema, Edit, Model, ObjectFormat, Options, Remote, Type, Vault};
 #[cfg(not(target_arch = "wasm32"))]
 fn run(remote: &Remote) -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;

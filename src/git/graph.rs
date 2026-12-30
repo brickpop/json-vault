@@ -171,8 +171,8 @@ impl Batch<'_> {
         crate::vault::faults::hit("objects")?;
         let tree = self.object(Tree { entries })?;
         let signature = actor::Signature {
-            name: "JSON Vault".into(),
-            email: "vault@json-vault.invalid".into(),
+            name: "LSON DB".into(),
+            email: "vault@lsondb.invalid".into(),
             #[cfg(all(not(test), target_arch = "wasm32"))]
             time: objs::date::Time {
                 seconds: (js_sys::Date::now() / 1000.) as i64,

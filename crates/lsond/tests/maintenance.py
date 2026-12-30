@@ -33,9 +33,9 @@ def exercise(root, repos, start, git, commit, env, executable, source, address, 
         done = root / ("done-" + step)
         pause = root / "clone-started"
         release = pause.with_suffix(".continue")
-        options = {"JVD_TEST_REPACK": "run", "JVD_TEST_REPACK_DONE": str(done)}
+        options = {"LSOND_TEST_REPACK": "run", "LSOND_TEST_REPACK_DONE": str(done)}
         if clone:
-            options["JVD_TEST_CLONE_PAUSE"] = str(pause)
+            options["LSOND_TEST_CLONE_PAUSE"] = str(pause)
         server = start(options)
         reader = None
         try:
@@ -65,8 +65,8 @@ def exercise(root, repos, start, git, commit, env, executable, source, address, 
                 assert git(root / "overlap", "rev-parse", "HEAD").stdout == original
                 git(root / "overlap", "fsck", "--full")
             check()
-            assert not (repo / "objects/jvd-stage").exists()
-            assert not list(packs.glob("*.jvd-retire"))
+            assert not (repo / "objects/lsond-stage").exists()
+            assert not list(packs.glob("*.lsond-retire"))
             assert not any(packs.glob("*.bitmap")) and not any(packs.glob("*.mtimes"))
             assert not any(packs.glob("*.rev"))
             assert len(list(packs.glob("*.idx"))) == len(list(packs.glob("*.pack"))) == 1
@@ -107,12 +107,12 @@ if status and any(p.stat().st_size for p in folder.glob("tmp_pack_*")):
 sys.exit(1)
 """)
         wrapper.chmod(0o700)
-        server = start({"JVD_TEST_REPACK": "run"}, wrapper)
+        server = start({"LSOND_TEST_REPACK": "run"}, wrapper)
         try:
             commit(source, fault)
             git(source, "push", remote_url, "main")
             for _ in range(500):
-                if stopped.exists() and not list(packs.glob("tmp_*")) and not (repo / "objects/jvd-stage").exists():
+                if stopped.exists() and not list(packs.glob("tmp_*")) and not (repo / "objects/lsond-stage").exists():
                     break
                 time.sleep(.02)
             else:
@@ -140,7 +140,7 @@ sys.exit(1)
                 git(repo, "-c", "pack.writeReverseIndex=true", "repack", "-adbk")
             sides = list(packs.glob("*." + step))
             assert sides, step
-        server = start({"JVD_TEST_REPACK": step})
+        server = start({"LSOND_TEST_REPACK": step})
         try:
             commit(source, step)
             git(source, "push", remote_url, "main", ok=False)
@@ -150,7 +150,7 @@ sys.exit(1)
                 server.terminate()
                 server.wait(timeout=10)
         if step in ("rev", "bitmap", "mtimes"):
-            assert any(not side.exists() and side.with_suffix(".jvd-retire").exists()
+            assert any(not side.exists() and side.with_suffix(".lsond-retire").exists()
                        for side in sides)
         check()
         retry(step)

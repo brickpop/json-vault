@@ -1,5 +1,5 @@
 use super::*;
-use json_vault::Remote;
+use lsondb::Remote;
 use std::io::ErrorKind;
 
 #[test]

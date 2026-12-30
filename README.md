@@ -1,12 +1,14 @@
-# JSON Vault
+# LSON DB
 
-JSON Vault is an embeddable JSON database for apps that need typed records, offline edits and a history the user controls. A desktop app can save a local Git repository without running a server. Optional password encryption protects document bodies. The same in-memory database works in Rust and WASM.
+LSON DB is a JSON ledger database you can embed in your app. It keeps a vault’s history as Git commits in a repository the user controls. Queries run in memory over typed records.
 
-Start with the [working examples](examples.md). The library is [MPL-2.0](LICENSE); the separate `jvd` server is [AGPL-3.0](crates/jvd/LICENSE).
+Desktop apps can edit and save offline. Optional password encryption protects document bodies. The same Rust library runs natively and in WebAssembly.
+
+Start with the [working examples](examples.md). The library is [MPL-2.0](LICENSE); the separate `lsond` server is [AGPL-3.0](crates/lsond/LICENSE).
 
 ## Should I use it?
 
-Choose JSON Vault when an app owns a bounded set of JSON records, needs exact schema checks, indexed lookup, atomic edits and local history. It is designed for desktop and web apps; mobile remains untested. The database allows up to one million rows, 256 MiB of encoded JSON and 1.5 GB estimated memory; all rows are held in memory. A large open or whole-database migration may need substantially more RAM. Choose lower `Limits` for smaller devices and test representative data.
+Choose LSON DB when an app owns a bounded set of JSON records, needs exact schema checks, indexed lookup, atomic edits and local history. It is designed for desktop and web apps; mobile remains untested. The database allows up to one million rows, 256 MiB of encoded JSON and 1.5 GB estimated memory; all rows are held in memory. A large open or whole-database migration may need substantially more RAM. Choose lower `Limits` for smaller devices and test representative data.
 
 Passwords seal row bodies; collection names, row IDs, manifest metadata, Git commits and file sizes remain visible. A plain vault is readable by its Git host. Encryption does not prove a remote copy is the newest. See [protection and format details](reference.md#open-file-format).
 
@@ -14,17 +16,17 @@ Plain vault content and device keys rely on TLS in transit; have your proxy offe
 
 Store money as `Type::Decimal` strings (for example, `"12.34"`): JavaScript numbers lose integer precision above 2^53.
 
-## Why JSON Vault
+## Why LSON DB
 
-- **Save offline on desktop and sync later.** Git keeps history with the data, including deleted rows.
+- **The ledger stays with the data.** Earlier commits keep rows even after deletion. Devices use their shared history to merge offline edits.
 - **Your schema is code.** Define typed fields, indexes and references; rows are checked in memory on every edit and open. When an older vault opens, your versioned conversions run; saving records the upgrade.
 - **Queries use Rust calls.** Read by ID or exact indexed match, page through a stable view and apply atomic edits against a revision. There is no SQL to compile at runtime and no risk of SQL injection.
 - **Plain data stays readable.** Scripts and agents can read a plain vault with Git and a JSON parser. Make edits through the library so its row format, manifest digests and Git commit stay consistent. Encrypted rows need the password and a compatible reader.
-- **Embed it where the app runs.** Use the Rust library in a server or desktop app, or use its in-memory core in browser WASM. A browser vault saves online to `jvd`.
+- **Embed it where the app runs.** Use the Rust library in a server or desktop app, or use its in-memory core in browser WASM. A browser vault saves online to `lsond`.
 
 Choose **SQLite** for larger datasets or ad-hoc SQL, and a server database such as PostgreSQL for many concurrent writers. Choose **Redis** for a shared network cache or queue.
 
-| | JSON Vault | SQLite | Redis |
+| | LSON DB | SQLite | Redis |
 | --- | --- | --- | --- |
 | Schema and validation | Defined in code, checked on every edit and open | Tables and constraints; flexible types unless `STRICT` | None built in; the app checks |
 | Migrations | Versioned conversions on open | App-managed SQL | App-managed |
@@ -44,9 +46,9 @@ Choose **SQLite** for larger datasets or ad-hoc SQL, and a server database such 
 | --- | --- | --- | --- |
 | Temporary data, tests or a WASM working set | `Database` | Memory only | [In-memory books](examples.md#try-the-in-memory-database) |
 | Offline desktop app | `Vault` on macOS, Linux or Windows | Local disk after `save` | [Desktop save and reopen](examples.md#save-a-desktop-vault). At startup, [compact the existing vault](reference.md#compact-a-local-vault) before opening it, only if no other process has it open. |
-| Backup to GitHub or sync desktop devices | `Vault` with the `remote` feature and a compatible Git host or `jvd` | Local save, then a separate push | [Back up to GitHub](examples.md#back-up-to-github) or [sync two devices](examples.md#sync-two-desktop-devices) |
-| Browser vault | `RemoteVault` with `jvd` | Memory until an online save succeeds | [Browser app](examples.md#browser-app) |
-| Host private vaults with device keys and browser origins | `jvd` on Linux or macOS | One Git repository per vault | [Operator guide](crates/jvd/README.md) |
+| Backup to GitHub or sync desktop devices | `Vault` with the `remote` feature and a compatible Git host or `lsond` | Local save, then a separate push | [Back up to GitHub](examples.md#back-up-to-github) or [sync two devices](examples.md#sync-two-desktop-devices) |
+| Browser vault | `RemoteVault` with `lsond` | Memory until an online save succeeds | [Browser app](examples.md#browser-app) |
+| Host private vaults with device keys and browser origins | `lsond` on Linux or macOS | One Git repository per vault | [Operator guide](crates/lsond/README.md) |
 
 The [scenario guide](examples.md) covers local save, backup, sync, conflicts, schema upgrades, encryption and recovery. The [reference](reference.md) covers limits, format, permissions, Git safety, compaction and browser setup. Public Rust API details are in `cargo doc --open`; use `cargo doc --features remote --open` for the remote API.
 

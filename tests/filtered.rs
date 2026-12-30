@@ -1,7 +1,7 @@
 mod common;
 
 use common::{catalog, rows};
-use json_vault::{Database, Edit, Error, Query, View};
+use lsondb::{Database, Edit, Error, Query, View};
 use serde_json::json;
 
 #[track_caller]

@@ -1,12 +1,12 @@
 [package]
-name = "jvd"
+name = "lsond"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
-json-vault = { path = "../.." }
+lsondb = { path = "../.." }
 serde_json = "1"
 base64 = "0.22"
 sha2 = "0.10"

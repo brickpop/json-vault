@@ -1,5 +1,5 @@
 // Exercise the published worker. The first save and its one retry cannot
-// reach jvd. The next save lands but loses its reply.
+// reach lsond. The next save lands but loses its reply.
 import "./online.js";
 const real = globalThis.fetch;
 let firstOpen = true;
