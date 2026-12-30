@@ -1057,3 +1057,51 @@ fn host_deletion_breaks_local_link() {
         .unwrap();
     f.a.save().unwrap();
 }
+
+#[test]
+fn incoming_view_restores_unchanged_target_of_new_reference() {
+    let f = pair();
+    edit(&f.a, vec![Edit::delete("books", "1")]);
+    f.a.save().unwrap();
+    edit(&f.b, vec![note("incoming")]);
+    f.b.save().unwrap();
+    f.b.push(&f.remote).unwrap();
+
+    let inc = f.a.fetch(&f.remote, &[]).unwrap().unwrap();
+    assert!(inc.conflicts().is_empty());
+    assert_eq!(inc.changes(), vec![note("incoming")]);
+    assert_eq!(
+        f.a.merge(&inc, vec![]),
+        Err(VaultError::Schema(Error::Reference))
+    );
+    let host: &lsondb::View = inc.view();
+    assert!(matches!(
+        f.a.db()
+            .apply(host.revision(), vec![book_edit("1", "unexpected")]),
+        Err(Error::Stale)
+    ));
+    let book = host.collection("books").unwrap().get("1").unwrap().unwrap();
+    assert_eq!(book, json!({"id":"1","v":"base"}));
+    assert_eq!(
+        f.a.db()
+            .view()
+            .collection("books")
+            .unwrap()
+            .get("1")
+            .unwrap(),
+        None
+    );
+
+    f.a.merge(&inc, vec![Edit::put("books", book)]).unwrap();
+    f.a.save().unwrap();
+    let reopened = Vault::open(&f.path, catalog(), Options::plain()).unwrap();
+    let view = reopened.db().view();
+    assert_eq!(
+        view.collection("books").unwrap().get("1").unwrap(),
+        Some(json!({"id":"1","v":"base"}))
+    );
+    assert_eq!(
+        view.collection("notes").unwrap().get("incoming").unwrap(),
+        Some(json!({"key":"incoming","book":"1"}))
+    );
+}

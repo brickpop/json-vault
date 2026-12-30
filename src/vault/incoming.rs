@@ -31,6 +31,13 @@ pub struct Incoming {
     retired_password: bool,
 }
 impl Incoming {
+    /// Borrow the verified host snapshot at fetch time, including unchanged rows.
+    /// This read-only view precedes the merge. Passing its revision to the
+    /// local [crate::Database::apply] returns [crate::Error::Stale].
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
     /// Whether saving would change the last saved key envelope, even for equal password text.
     pub fn changes_password(&self) -> bool {
         self.changes_password
