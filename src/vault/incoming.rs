@@ -80,7 +80,7 @@ impl Vault {
                 let saved = self.session.saved.read().unwrap();
                 (saved.head, saved.pending.as_ref().map(|p| p.head))
             },
-            || stage(self.path.parent().ok_or(NotFound)?),
+            &self.path,
             MAX_OBJECT,
         )?
         else {

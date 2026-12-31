@@ -286,6 +286,11 @@ impl Connection {
             return Err(self.budget.error());
         }
         reply.set_progress_handler(Some(Box::new(|_, _| std::ops::ControlFlow::Continue(()))));
+        #[cfg(test)]
+        if crate::vault::faults::receiving() {
+            io::copy(&mut io::Read::take(&mut reply, 4), file)?;
+            crate::vault::faults::hit("receive")?;
+        }
         io::copy(&mut reply, file).map_err(|e| {
             if self.budget.error() == Limits {
                 Limits

@@ -48,6 +48,7 @@ fn compact(path: &Path, budget: Budget) -> Result<()> {
         directory(&path.join("objects"))?;
     }
     let len = hash.len_in_bytes() * 2;
+    staging::cleanup(path);
     recover(&dir, len)?;
     let old = Inventory::list(&dir, len)?;
     if old.loose.is_empty() && old.packs.iter().filter(|p| p.retire).count() <= 1 {
@@ -133,6 +134,14 @@ fn recover(dir: &Path, len: usize) -> Result<()> {
     for entry in dir.read_dir()? {
         let entry = entry?;
         let file = entry.file_name();
+        if file
+            .to_str()
+            .is_some_and(|s| staging::matches(s, staging::COPY))
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+            continue;
+        }
         let Some(name) = file
             .to_str()
             .and_then(|s| s.strip_prefix(MARKER))

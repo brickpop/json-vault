@@ -26,6 +26,10 @@ fn at(point: &'static str, action: impl FnOnce() -> Result<(), VaultError> + 'st
     POINT.set(point);
     HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(action)));
 }
+#[cfg(feature = "remote")]
+pub(crate) fn receiving() -> bool {
+    POINT.get() == "receive"
+}
 pub(crate) fn hit(point: &str) -> Result<(), VaultError> {
     if POINT.get() == point
         && let Some(f) = HOOK.take()
@@ -213,6 +217,11 @@ fn worker() {
         "object-sync" => "object-sync",
         "published" => "published",
         "rename" => "rename",
+        "receive" => "receive",
+        "verify" => "verify",
+        "copy" => "copy",
+        "merged" => "merged",
+        "installed" => "installed",
         "objects" => "objects",
         "prepared" => "prepared",
         "flush" => "flush",
@@ -227,6 +236,21 @@ fn worker() {
         panic!("lost supervisor")
     });
     let path = Path::new("v");
+    #[cfg(feature = "remote")]
+    if let Some((action, port)) = mode.split_once(':') {
+        let port: u16 = port.parse().unwrap();
+        let remote = Remote::new(&format!("http://127.0.0.1:{port}/v.git"), "fixture").unwrap();
+        if action == "download" {
+            Vault::download(&remote, path, schema(), Options::plain()).unwrap();
+        } else {
+            let v = open(path);
+            let incoming = v.fetch(&remote, &[]).unwrap().unwrap();
+            v.merge(&incoming, vec![]).unwrap();
+            hit("merged").unwrap();
+            v.save().unwrap();
+        }
+        panic!("missed stop");
+    }
     if mode == "rotate" {
         let v = Vault::open(path, schema(), Options::password("old".into())).unwrap();
         edit(&v, "B");
@@ -254,17 +278,9 @@ fn interrupted_rotation() {
     }
 }
 
-fn interrupt(mode: &str, point: &str) {
-    let rotate = mode == "rotate";
-    let scratch = tempfile::tempdir().unwrap();
-    let p = scratch.path().join("v");
-    if point != "rename" {
-        let v = if rotate { encrypted(&p) } else { create(&p) };
-        edit(&v, "A");
-        v.save().unwrap();
-    }
+fn stop<T>(scratch: &Path, mode: &str, point: &str, inspect: impl FnOnce() -> T) -> T {
     let token = crate::serialization::hex(getrandom::u64().unwrap().to_be_bytes());
-    std::fs::write(scratch.path().join("launch"), &token).unwrap();
+    std::fs::write(scratch.join("launch"), &token).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -272,7 +288,7 @@ fn interrupt(mode: &str, point: &str) {
             "--ignored",
             "--nocapture",
         ])
-        .current_dir(scratch.path())
+        .current_dir(scratch)
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "core.bare")
         .env("GIT_CONFIG_VALUE_0", "false")
@@ -294,19 +310,36 @@ fn interrupt(mode: &str, point: &str) {
     });
     writeln!(pipe, "{token} {mode} {point}").unwrap();
     let paused = rx.recv_timeout(Duration::from_secs(15));
-    let concurrent = if !rotate && point != "rename" && paused.is_ok() {
-        let v = open(&p);
-        edit(&v, "local");
-        Some((v.save(), v.discard(), v.changes().is_empty()))
-    } else {
-        None
-    };
+    let result = paused
+        .as_ref()
+        .ok()
+        .map(|_| std::panic::catch_unwind(std::panic::AssertUnwindSafe(inspect)));
     let killed = child.kill();
     let status = child.wait().unwrap();
     reader.join().unwrap();
     assert!(!status.success());
     paused.unwrap();
     killed.unwrap();
+    result.unwrap().unwrap()
+}
+
+fn interrupt(mode: &str, point: &str) {
+    let rotate = mode == "rotate";
+    let scratch = tempfile::tempdir().unwrap();
+    let p = scratch.path().join("v");
+    if point != "rename" {
+        let v = if rotate { encrypted(&p) } else { create(&p) };
+        edit(&v, "A");
+        v.save().unwrap();
+    }
+    let concurrent = stop(scratch.path(), mode, point, || {
+        if rotate || point == "rename" {
+            return None;
+        }
+        let v = open(&p);
+        edit(&v, "local");
+        Some((v.save(), v.discard(), v.changes().is_empty()))
+    });
     if rotate {
         let switched = matches!(point, "published" | "flush");
         check(&reopen(&p, switched), if switched { "B" } else { "A" });
@@ -731,6 +764,26 @@ fn rotation_keeps_later_edits() {
 }
 
 #[test]
+fn compact_recovers_only_fetch_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v");
+    drop(create(&path));
+    Vault::compact(&path).unwrap();
+    let pack = path.join("objects/pack");
+    let copy = pack.join("tmp_pack_fetch_0123456789abcdef");
+    let unrelated = pack.join("tmp_pack_fetch_short");
+    std::fs::write(&copy, "partial").unwrap();
+    std::fs::write(&unrelated, "keep").unwrap();
+    let guard = git::lock(&path).unwrap();
+    assert_eq!(Vault::compact(&path), Err(Busy));
+    assert!(copy.exists());
+    drop(guard);
+    Vault::compact(&path).unwrap();
+    assert!(!copy.exists());
+    assert!(unrelated.exists());
+}
+
+#[test]
 fn compact_exclusion_and_failed_staging() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("v");
@@ -766,4 +819,100 @@ fn compact_exclusion_and_failed_staging() {
     Vault::compact(&p).unwrap();
     v.save().unwrap();
     check(&open(&p), "new");
+}
+
+#[cfg(feature = "remote")]
+use crate::Remote;
+#[cfg(feature = "remote")]
+#[allow(dead_code)]
+#[path = "../../tests/vault/remote/server.rs"]
+mod server;
+
+#[cfg(feature = "remote")]
+fn git(path: &Path, args: &[&str]) -> Vec<u8> {
+    let out = Command::new("git")
+        .current_dir(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{:?}: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn interrupted_transfers() {
+    for (action, points) in [
+        ("download", ["receive", "verify", "rename", "installed"]),
+        ("fetch", ["receive", "verify", "merged", "copy"]),
+    ] {
+        for point in points {
+            let scratch = tempfile::tempdir().unwrap();
+            let dir = scratch.path();
+            let path = dir.join("v");
+            let host = server::Host::new("sha256");
+            let remote = host.remote();
+            let source = create(&dir.join("source"));
+            edit(&source, "A");
+            source.save().unwrap();
+            source.push(&remote).unwrap();
+            if action == "fetch" {
+                Vault::download(&remote, &path, schema(), Options::plain()).unwrap();
+            }
+            edit(&source, "B");
+            source.save().unwrap();
+            source.push(&remote).unwrap();
+            let mode = format!("{action}:{}", host.port());
+            let wrapper = stop(dir, &mode, point, || {
+                let wrapper = dir
+                    .read_dir()
+                    .unwrap()
+                    .flatten()
+                    .find(|e| e.file_name().to_string_lossy().starts_with(".vault-"))
+                    .unwrap()
+                    .path();
+                git::staging::cleanup(&path);
+                let pack = wrapper.join("repo/objects/pack");
+                if point == "receive" {
+                    assert_eq!(std::fs::read(pack.join("incoming")).unwrap(), b"PACK");
+                }
+                if point == "verify" {
+                    assert!(pack.join("incoming.idx").is_file());
+                }
+                assert!(wrapper.join("lock").is_file());
+                assert_eq!(wrapper.join("repo").is_dir(), point != "installed");
+                wrapper
+            });
+            if action == "fetch" {
+                let pack = path.join("objects/pack");
+                let copied = || {
+                    pack.read_dir().unwrap().flatten().any(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with("tmp_pack_fetch_")
+                    })
+                };
+                assert_eq!(copied(), point == "copy");
+                check(&open(&path), "A");
+                assert!(wrapper.exists());
+                Vault::compact(&path).unwrap();
+                assert!(!copied());
+                check(&open(&path), "A");
+            } else {
+                let retry = Vault::download(&remote, &path, schema(), Options::plain());
+                if point == "installed" {
+                    assert!(matches!(retry, Err(Exists)));
+                } else {
+                    retry.unwrap();
+                }
+                check(&open(&path), "B");
+            }
+            assert!(!wrapper.exists());
+        }
+    }
 }

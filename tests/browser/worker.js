@@ -110,6 +110,7 @@ async function run(action, f) {
       if (!f.encrypted) await expect("NotFound", open);
       const v = await (f.encrypted ? open() : create());
       await expect("Exists", create);
+      check(v.has_password("test only") === f.encrypted, "access mode");
       check(v.changes() === 0, "clean vault");
       v.put("browser");
       check(v.changes() === 1, "unsaved edit");
@@ -463,6 +464,10 @@ async function passwords(f, create) {
   const a = await create();
   let old = "test only";
   const before = reads;
+  for (const invalid of ["", "wrong", "x".repeat(1025)]) {
+    check(!a.has_password(invalid), "invalid password");
+  }
+  check(a.has_password(old), "initial password");
   await expect("Password", () => a.rotate(old));
   await expect("Password", () => a.rotate(""));
   check(reads === before, "invalid password contacted host");
@@ -472,8 +477,10 @@ async function passwords(f, create) {
     else next = mode === "ng" ? refusal : lose;
     await expect("Io", () => a.rotate(password));
     check(!failRefs && !next && a.changes() === 0, "rotation without edits");
+    check(a.has_password(old) && !a.has_password(password), "unconfirmed password");
     if (mode === "lost") await expect("Password", () => a.rotate(password));
     else await a.rotate(password);
+    check(a.has_password(password) && !a.has_password(old), "rotated password");
     check((await unlock(password)).head() === a.head(), "confirmed password");
     await expect("Password", () => unlock(old));
     old = password;
@@ -517,11 +524,14 @@ async function passwords(f, create) {
   await expect("Password", () => a.fetch());
   const review = await a.fetch("B");
   check(review.rotates() && !review.retired(), "key review");
+  check(a.has_password("A"), "fetch keeps the current password");
   a.merge(review);
+  check(a.has_password("B") && !a.has_password("A"), "merged password");
   await expect("Password", () => a.rotate("B"));
   next = deny;
   await expect("Denied", () => a.rotate("C"));
   a.discard();
+  check(a.has_password("A") && !a.has_password("B"), "discarded password");
   check(!a.has("edit"), "discard merge");
   await expect("Password", () => a.fetch());
   other.merge(await other.fetch("B"));
@@ -532,6 +542,7 @@ async function passwords(f, create) {
   release();
   await expect("Denied", () => attempt);
   await other.save();
+  check(other.has_password("B"), "saved merge password");
   check((await unlock("B")).has("kept"), "refusal retains merged key");
   await expect("Password", () => unlock("C"));
   a.put("edit");

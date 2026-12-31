@@ -103,6 +103,14 @@ impl RemoteVault {
     pub fn head(&self) -> CommitId {
         self.session.head()
     }
+    /// Check the exact password bytes against this handle's key, including a
+    /// pending merge. Plain vaults and invalid passwords return false.
+    /// Call on a worker. Argon2id uses 64 MiB and needs no disk or network access.
+    /// An unconfirmed password change does not count.
+    pub fn has_password(&self, password: &str) -> bool {
+        self.session.has_password(password)
+    }
+
     /// Whether [Self::changes] would return any edits, without copying rows.
     /// This includes edits in an unconfirmed upload, even after an undo.
     /// If rows are unchanged, still call [Self::save] for a pending merge or

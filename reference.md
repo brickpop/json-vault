@@ -45,6 +45,12 @@ Plain vault content and access keys rely on TLS in transit; have your proxy offe
 - Allow space for the pack and its index. One download permits 4 GiB received, 64 GiB of reconstructed objects in total and two million objects. The advertised ref list and other non-pack replies are limited to 1 MiB each. Indexing a hostile pack can use about 670 MiB of memory. Killing the process can leave a `.vault-*` staging directory containing up to 4 GiB of pack data plus the index. For larger trusted backups, use `(umask 077; git clone --bare --no-hardlinks --branch main URL DEST)` and then `Vault::open`.
 - Keep access keys in the system keychain. The vault never stores the access key, user name or URL. It wipes its own key buffers when dropped. The caller, transport and TLS library may hold other copies. Plain vaults rely on TLS in transit and are readable by the host. Encrypted vaults still expose metadata and history.
 
+### Interrupted transfers
+
+Keep the parent directory private. Download and fetch reserve sibling folders named `.vault-<SHA-256 of the destination name>-<random>` for temporary data. Before a download or during `Vault::compact`, the library tries to remove abandoned transfers for that exact name. It skips active transfers, including pending merges. Opening a vault does no cleanup. Compaction also removes interrupted fetch copies from the vault under its save lock.
+
+A leftover can remain if you rename the vault or never retry a download to the same name. Older temporary folders have no destination identifier. Only remove a folder manually if you know it is temporary and all apps using that parent directory are closed.
+
 ### Merge after a push conflict
 
 Call `vault.fetch(&remote, &[])?` on a worker thread. Check the destination first. When requesting a pack, fetch sends a sample of saved commit IDs, including unpushed ones, so the host can skip shared history. Even a wrong host can learn which commits you hold and roughly how long your history is. Each incoming version can keep up to 4 GiB plus its index in a private `.vault-*` folder beside the vault. Drop unused comparisons. A merged version stays staged until save or discard. Allow space for another copy during save. A killed process may leave staging folders behind. Fetch verifies the new history and opens the common base and host tip with your schema. It does not check older objects for damage. With more than 4,096 unpushed saves, the host may need to send its full history, subject to the same download limits. Intermediate commits need no password. Fetch changes no rows. Use deterministic `change_rows` callbacks that produce the same result on every device.
@@ -78,7 +84,7 @@ Merge updates memory only. Until you save, `head()` stays unchanged and `push()`
 
 Call `save()`, then `push()`. The save advances to the host commit if rows, key and schema match. Otherwise it writes one child of that commit. Unpushed local saves leave the branch and Git may eventually remove them. Their surviving edits are in the merged result. If the host moved again, repeat the process.
 
-A published password change wins. If only this device changed the password, saving keeps it and encrypts every incoming row again. `changes_password()` compares the next key envelope with the last local save, even when two devices chose identical password text. After saving, check which password opens the vault before updating the keychain. To change passwords, fetch and merge first, then change and push promptly. With a pending merge, `change_password` rejects both the saved and proposed passwords and writes the chosen new key on top of the host commit.
+A published password change wins. If only this device changed the password, saving keeps it and encrypts every incoming row again. `changes_password()` compares the next key envelope with the last local save, even when two devices chose identical password text. After merging, use `vault.has_password(candidate)` to identify the password the next save will use. Discarding the merge restores the saved password. Update the keychain only after the save succeeds. To change passwords, fetch and merge first, then change and push promptly. With a pending merge, `change_password` rejects both the saved and proposed passwords and writes the chosen new key on top of the host commit.
 
 ### Check the remote feature
 
@@ -88,7 +94,9 @@ For the optional live GitHub check, follow the [backup setup and run instruction
 
 ## Change a password
 
-Ask for the current password and check it by opening the vault separately. An unlocked handle alone can call `vault.change_password(new_password)?`, so the app must authorize the change. It accepts 1 to 1,024 bytes and rejects the current password. It cannot detect reuse of an earlier password. A plain vault returns `AccessMismatch`. To encrypt plain data, copy its rows to a new encrypted vault.
+When no merge is pending, ask for the current password and check it with `vault.has_password(candidate)`. It checks the exact password bytes against the key on this handle. It returns false for a plain vault or an invalid password. It runs Argon2id in memory (64 MiB), so call it on a worker. It uses no disk or network and cannot confirm a browser upload after a lost reply.
+
+An unlocked handle alone can call `vault.change_password(new_password)?`, so the app must authorize the change. It accepts 1 to 1,024 bytes and rejects the current password. It cannot detect reuse of an earlier password. A plain vault returns `AccessMismatch`. To encrypt plain data, copy its rows to a new encrypted vault.
 
 The call saves all pending edits and schema upgrades in one commit, even for an empty vault. It generates a new data key and encrypts every row again. Allow time and space for a full save. Edits made after the snapshot stay unsaved. On success, the same handle uses the new key.
 

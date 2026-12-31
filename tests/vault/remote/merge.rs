@@ -425,6 +425,14 @@ fn password_choices() {
                 (published, local)
             );
             a.merge(&inc, vec![]).unwrap();
+            let expected = if published {
+                "host"
+            } else if local {
+                "local"
+            } else {
+                "old"
+            };
+            assert!(a.has_password(expected));
             put(b, "next");
             b.save().unwrap();
             b.push(remote).unwrap();
@@ -435,14 +443,8 @@ fn password_choices() {
             );
             a.merge(&second, vec![]).unwrap();
             a.save().unwrap();
-            let expected = if published {
-                "host"
-            } else if local {
-                "local"
-            } else {
-                "old"
-            };
             for p in ["old", "local", "host"] {
+                assert_eq!(a.has_password(p), p == expected);
                 let opened = Vault::open(path, catalog(), password(p));
                 if p != expected {
                     assert!(matches!(opened, Err(VaultError::Password)));
@@ -476,11 +478,16 @@ fn password_only_merge() {
     b.push(remote).unwrap();
     let inc = a.fetch(remote, &["host"]).unwrap().unwrap();
     assert!(inc.changes().is_empty() && inc.changes_password());
+    assert!(a.has_password("old"));
     a.merge(&inc, vec![]).unwrap();
+    assert!(a.has_password("host"));
+    assert!(!a.has_password("old"));
     for p in ["old", "host"] {
         assert_eq!(a.change_password(p.into()), Err(VaultError::Password));
     }
     a.discard().unwrap();
+    assert!(a.has_password("old"));
+    assert!(!a.has_password("host"));
     put(a, "edited");
     a.save().unwrap();
     assert_eq!(
@@ -711,7 +718,7 @@ fn repair_incomplete_pack_install() {
             .find(|e| e.file_name().to_string_lossy().starts_with(".vault-"))
             .unwrap()
             .path();
-        let source = fs::read_dir(stage.join("objects/pack"))
+        let source = fs::read_dir(stage.join("repo/objects/pack"))
             .unwrap()
             .flatten()
             .map(|e| e.path())

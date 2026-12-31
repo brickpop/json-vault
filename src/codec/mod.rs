@@ -89,10 +89,14 @@ impl Keys {
         Self::generate(self.vault.clone(), password)
     }
 
-    pub(crate) fn check_new(&self, password: &str) -> Result<()> {
+    pub(crate) fn opens(&self, password: &str) -> Result<bool> {
         credential(password)?;
         let derived = crypto::derive(password, &self.salt)?;
-        if decrypt(&derived, &unpack(&self.sealed_key)?, &key_aad(&self.vault)).is_ok() {
+        Ok(decrypt(&derived, &unpack(&self.sealed_key)?, &key_aad(&self.vault)).is_ok())
+    }
+
+    pub(crate) fn check_new(&self, password: &str) -> Result<()> {
+        if self.opens(password)? {
             return Err(Password);
         }
         Ok(())

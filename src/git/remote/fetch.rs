@@ -4,7 +4,7 @@ use std::path::PathBuf;
 /// A standalone pack plus a private view of the objects already on this device.
 pub(crate) struct Fetched {
     pub head: CommitId,
-    staging: tempfile::TempDir,
+    staging: staging::Stage,
     pack: PathBuf,
 }
 
@@ -74,7 +74,7 @@ impl Remote {
         &self,
         local: &Repository,
         current: impl FnOnce() -> (CommitId, Option<CommitId>),
-        stage: impl FnOnce() -> Result<tempfile::TempDir>,
+        path: &Path,
         max: usize,
     ) -> Result<Option<Fetched>> {
         let connection = self.connect(Service::UploadPack)?;
@@ -89,7 +89,7 @@ impl Remote {
         let Some(have) = offers(local, head, pending.is_none().then_some(id))? else {
             return Ok(None);
         };
-        let staging = stage()?;
+        let staging = staging::Stage::new(path)?;
         let pack = receive_pack(connection, id, staging.path(), max, &have)?;
         let objects = local.git_dir().join("objects");
         let bytes = objects.as_os_str().as_encoded_bytes();
@@ -172,13 +172,16 @@ impl Fetched {
             // Only a complete, flushed file may take the final name. Leave
             // staging intact for retry even if installing the index fails.
             let mut tmp = tempfile::Builder::new()
-                .prefix("tmp_pack_")
+                .prefix(staging::COPY)
+                .rand_bytes(staging::RANDOM)
                 .tempfile_in(&target)?;
             let mut source = File::open(from)?;
             let length = source.metadata()?.len();
             if io::copy(&mut source, &mut tmp)? != length {
                 return Err(Damaged);
             }
+            #[cfg(test)]
+            crate::vault::faults::hit("copy")?;
             tmp.as_file().sync_all()?;
             tmp.persist(dest).map_err(|e| e.error)?;
         }

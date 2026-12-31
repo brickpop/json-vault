@@ -159,6 +159,9 @@ impl Client {
         let edits = value.as_deref().into_iter().map(item).collect();
         self.0.merge(&review.0, edits).map_err(error)
     }
+    pub fn has_password(&self, password: &str) -> bool {
+        self.0.has_password(password)
+    }
     pub async fn rotate(&self, password: String) -> Result<String, JsValue> {
         self.0
             .change_password(password)

@@ -1,6 +1,7 @@
 //! Bare repositories only. All references and objects are handled by gix.
 pub(crate) mod compact;
 mod pack;
+pub(crate) mod staging;
 use crate::{
     ObjectFormat, VaultError,
     files::{Content, Files},

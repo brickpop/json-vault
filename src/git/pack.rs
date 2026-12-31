@@ -146,6 +146,8 @@ pub(super) fn index(path: &Path, idx: &Path, hash: hash::Kind, max: usize) -> Re
     .map_err(read_error)?;
     let version = entries.version();
     let mut output = io::BufWriter::new(File::create_new(idx)?);
+    #[cfg(test)]
+    crate::vault::faults::hit("verify")?;
     let result = gix_pack::index::write_data_iter_to_stream(
         Default::default(),
         || {

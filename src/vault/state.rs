@@ -59,6 +59,12 @@ impl Session {
         self.saved.read().unwrap().head
     }
 
+    pub fn has_password(&self, password: &str) -> bool {
+        // Release the read lock before deriving the password key.
+        let keys = self.saved.read().unwrap().active_keys();
+        keys.is_some_and(|keys| keys.opens(password).unwrap_or(false))
+    }
+
     pub fn discard(&self) -> Result<(), VaultError> {
         let _writer = crate::edit::reserve(&self.db.0.writer)?;
         #[cfg(feature = "remote")]
@@ -108,6 +114,14 @@ pub(super) struct Plan<'a> {
 }
 
 impl Saved {
+    fn active_keys(&self) -> Option<Arc<Keys>> {
+        #[cfg(feature = "remote")]
+        if let Some(pending) = &self.pending {
+            return pending.next.clone();
+        }
+        self.keys.clone()
+    }
+
     pub fn rotate(&self, new: Zeroizing<String>) -> Result<Keys, VaultError> {
         let current = self.keys.as_deref().ok_or(AccessMismatch)?;
         #[cfg(feature = "remote")]
@@ -120,22 +134,24 @@ impl Saved {
     }
 
     pub fn plan<'a>(&'a self, base: &'a View, replacement: Option<Keys>) -> Plan<'a> {
+        let rotating = replacement.is_some();
+        let keys = replacement.map(Arc::new).or_else(|| self.active_keys());
         #[cfg(feature = "remote")]
         if let Some(p) = self.pending.as_deref() {
             return Plan {
                 parent: p.head,
                 base: &p.view,
                 digests: &p.digests,
-                rewrite: p.upgrade || p.rekey || replacement.is_some(),
-                keys: replacement.map(Arc::new).or_else(|| p.next.clone()),
+                rewrite: p.upgrade || p.rekey || rotating,
+                keys,
             };
         }
         Plan {
             parent: self.head,
             base,
             digests: &self.digests,
-            rewrite: self.upgrade || replacement.is_some(),
-            keys: replacement.map(Arc::new).or_else(|| self.keys.clone()),
+            rewrite: self.upgrade || rotating,
+            keys,
         }
     }
 }

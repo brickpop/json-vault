@@ -562,6 +562,7 @@ fn change_password() {
         ObjectFormat::Sha256,
     )
     .unwrap();
+    assert!(!plain.has_password("old"));
     let head = plain.head();
     assert_eq!(
         plain.change_password("new".into()),
@@ -579,8 +580,15 @@ fn change_password() {
     )
     .unwrap();
     let stale = open("old").unwrap();
+    assert!(v.has_password("old"));
+    for invalid in ["", "wrong", &"x".repeat(1025)] {
+        assert!(!v.has_password(invalid));
+    }
     let old = v.head();
     let first = v.change_password("x".into()).unwrap();
+    assert!(v.has_password("x"));
+    assert!(!v.has_password("old"));
+    assert!(stale.has_password("old"));
     assert_ne!(old, first);
     assert_eq!(open("x").unwrap().head(), first);
     assert!(matches!(open("old"), Err(VaultError::Password)));

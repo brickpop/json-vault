@@ -251,15 +251,11 @@ fn stage(parent: &Path) -> Result<tempfile::TempDir, VaultError> {
     Ok(tmp)
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn install(tmp: tempfile::TempDir, path: &Path) -> Result<(), VaultError> {
-    let parent = path.parent().ok_or(Exists)?;
-    git::flush_tree(tmp.path())?;
+fn install(tmp: &Path, path: &Path) -> Result<(), VaultError> {
+    git::flush_tree(tmp)?;
     #[cfg(all(test, not(target_arch = "wasm32")))]
     faults::hit("rename")?;
-    git::install(tmp.path(), path)?;
-    let _ = tmp.keep();
-    git::directory(parent)?;
-    Ok(())
+    git::install(tmp, path)
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Vault {
@@ -303,13 +299,17 @@ impl Vault {
         let pass = password(options.access);
         options.limits.validate()?;
         let path = destination(path)?;
+        git::staging::cleanup(&path);
         if path.symlink_metadata().is_ok() {
             return Err(Exists);
         }
-        let tmp = stage(path.parent().ok_or(Exists)?)?;
+        let tmp = git::staging::Stage::new(&path)?;
         remote.download(tmp.path(), MAX_OBJECT)?;
         let mut vault = Self::load(tmp.path().to_owned(), schema, options.limits, pass)?;
-        install(tmp, &path)?;
+        install(tmp.path(), &path)?;
+        git::directory(path.parent().ok_or(Exists)?)?;
+        #[cfg(test)]
+        faults::hit("installed")?;
         vault.path = path;
         Ok(vault)
     }
@@ -338,7 +338,9 @@ impl Vault {
         let repo = git::init(tmp.path(), format, MAX_OBJECT)?;
         let head = git::publish(&repo, None, &files)?;
         drop(repo);
-        install(tmp, &path)?;
+        install(tmp.path(), &path)?;
+        let _ = tmp.keep();
+        git::directory(parent)?;
         Ok(Self {
             path,
             session: Session::new(schema, db, head, keys, digests, false),
@@ -382,6 +384,13 @@ impl Vault {
     pub fn db(&self) -> &Database {
         &self.session.db
     }
+    /// Check the exact password bytes against this handle's key, including a
+    /// pending merge. Plain vaults and invalid passwords return false.
+    /// Call on a worker. Argon2id uses 64 MiB and needs no disk or network access.
+    pub fn has_password(&self, password: &str) -> bool {
+        self.session.has_password(password)
+    }
+
     /// Whether [Self::changes] would return any edits, without copying rows.
     /// Returns `false` when a pending merge or schema upgrade leaves the rows
     /// unchanged. Still call [Self::save] to finish it. This can write a new
