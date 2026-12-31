@@ -12,6 +12,9 @@ check:
     cargo clippy --locked --features {{quote(features)}} --all-targets -- -D warnings
     {{ if os() == "windows" { "exit 0" } else { "just _check-lsond" } }}
     cargo clippy --locked --features {{quote(features)}} --all-targets --target wasm32-unknown-unknown -- -D warnings
+    # Locked builds accept a different package order. Let Cargo write its preferred order.
+    cargo tree --offline --depth 0 > /dev/null
+    git diff --exit-code -- Cargo.lock || { echo "Cargo.lock changed. Review and commit the diff before publishing." >&2; exit 1; }
 
 # Run native tests and the in-memory database tests in Node
 [group('project')]
