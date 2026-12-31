@@ -14,7 +14,7 @@ fn run(remote: &Remote) -> Result<(), Box<dyn std::error::Error>> {
         &temp.path().join("source"),
         schema.clone(),
         Options::plain(),
-        ObjectFormat::Sha1,
+        ObjectFormat::Sha256,
     )?;
     let note = serde_json::json!({"id":"example"});
     v.db().apply(
@@ -58,7 +58,7 @@ mod host;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
 fn example() {
-    let host = host::Host::new();
+    let host = host::Host::new("sha256");
     let remote = Remote::new(&host.url(), "fixture").unwrap();
     run(&remote).unwrap();
 }

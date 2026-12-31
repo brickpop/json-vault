@@ -32,7 +32,7 @@ Use [`desktop.rs`](https://github.com/brickpop/lson-db/blob/main/examples/deskto
 
 ## Back up to GitHub
 
-Use [`github_check.rs`](https://github.com/brickpop/lson-db/blob/main/examples/github_check.rs) to push a saved local vault and download an independent copy. It requires `LSONDB_GITHUB_URL` and `LSONDB_GITHUB_TOKEN`; the URL must name an **empty, private SHA-1 repository** dedicated to this check, and the token needs Contents read/write permission. Run `just github-check`, then remove the token from your environment. It leaves the synthetic commit on GitHub. Keep the token in the system keychain in an app. A push sends saved history, not unsaved memory edits. [Remote limits and failure rules](https://github.com/brickpop/lson-db/blob/main/reference.md#back-up-to-a-git-host) apply.
+Use [`github_check.rs`](https://github.com/brickpop/lson-db/blob/main/examples/github_check.rs) to push a saved local vault and download an independent copy. It requires `LSONDB_GITHUB_URL` and `LSONDB_GITHUB_TOKEN`; the URL must name an **empty, private SHA-256 repository** dedicated to this check, and the token needs Contents read/write permission. Run `just github-check`, then remove the token from your environment. It leaves the synthetic commit on GitHub. Keep the token in the system keychain in an app. A push sends saved history, not unsaved memory edits. [Remote limits and failure rules](https://github.com/brickpop/lson-db/blob/main/reference.md#back-up-to-a-git-host) apply.
 
 ## Sync two desktop devices
 

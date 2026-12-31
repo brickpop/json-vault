@@ -98,6 +98,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn example() {
-    let host = host::Host::new();
+    let host = host::Host::new("sha1");
     run(&host.url(), "fixture").unwrap();
 }

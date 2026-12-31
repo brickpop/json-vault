@@ -76,8 +76,8 @@ fn example() {
     let dir = tempfile::tempdir().unwrap();
     let old_path = dir.path().join("old");
     let fresh_path = dir.path().join("fresh");
-    let old_host = host::Host::new();
-    let new_host = host::Host::new();
+    let old_host = host::Host::new("sha1");
+    let new_host = host::Host::new("sha1");
     let old_remote = Remote::new(&old_host.url(), "fixture").unwrap();
     let new_remote = Remote::new(&new_host.url(), "fixture").unwrap();
     let old = Vault::create(

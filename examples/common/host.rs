@@ -32,7 +32,7 @@ pub struct Host {
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Host {
-    pub fn new() -> Self {
+    pub fn new(format: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         git(
             dir.path(),
@@ -41,7 +41,7 @@ impl Host {
                 "--bare",
                 "-b",
                 "main",
-                "--object-format=sha1",
+                &format!("--object-format={format}"),
                 "vault.git",
             ],
         );
