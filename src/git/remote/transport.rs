@@ -135,10 +135,9 @@ impl Client {
         {
             builder = builder.tcp_user_timeout(Duration::from_secs(60));
         }
-        #[cfg(test)]
-        let idle = Duration::from_millis(500);
-        #[cfg(not(test))]
         let idle = Duration::from_secs(30);
+        #[cfg(test)]
+        let idle = tests::READ_TIMEOUT.get().unwrap_or(idle);
         builder = if kind == Some(PostBodyDataKind::Unbounded) {
             builder.timeout(Duration::from_secs(3600))
         } else {

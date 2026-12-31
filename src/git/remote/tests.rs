@@ -129,8 +129,50 @@ thread_local! {
     pub(super) static WORKER:Cell<Option<std::sync::mpsc::Sender<()>>>=const{Cell::new(None)};
 }
 
+thread_local! {
+    pub(super) static READ_TIMEOUT: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+struct RestoreTimeout(Option<Duration>);
+impl Drop for RestoreTimeout {
+    fn drop(&mut self) {
+        READ_TIMEOUT.set(self.0);
+    }
+}
+
+fn short_timeout() -> RestoreTimeout {
+    RestoreTimeout(READ_TIMEOUT.replace(Some(Duration::from_millis(500))))
+}
+
 #[test]
 fn silent_download_times_out_but_slow_push_can_finish() {
+    let _timeout = short_timeout();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = Remote::new(
+        &format!("http://{}/v", listener.local_addr().unwrap()),
+        "test",
+    )
+    .unwrap();
+    let (silence, release) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        release.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let start = std::time::Instant::now();
+    assert!(matches!(remote.connect(Service::UploadPack), Err(Io(_))));
+    assert!(start.elapsed() < Duration::from_secs(4));
+    silence.send(()).unwrap();
+    server.join().unwrap();
+    push_with_delay(Duration::ZERO, Duration::from_millis(800));
+}
+
+#[test]
+fn push_waits_for_slow_advertisement() {
+    push_with_delay(Duration::from_secs(1), Duration::ZERO);
+}
+
+fn push_with_delay(advertisement: Duration, upload: Duration) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = init(tmp.path(), ObjectFormat::Sha1, 1024).unwrap();
     let head = publish(
@@ -145,15 +187,10 @@ fn silent_download_times_out_but_slow_push_can_finish() {
         "test",
     )
     .unwrap();
-    let (silence, release) = std::sync::mpsc::channel();
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         request(&mut socket);
-        release.recv_timeout(Duration::from_secs(5)).unwrap();
-        drop(socket);
-
-        let (mut socket, _) = listener.accept().unwrap();
-        request(&mut socket);
+        thread::sleep(advertisement);
         let ad = format!(
             "{:040} capabilities^{{}}\0report-status object-format=sha1\n",
             0
@@ -173,7 +210,7 @@ fn silent_download_times_out_but_slow_push_can_finish() {
                 break;
             }
         }
-        thread::sleep(Duration::from_millis(800));
+        thread::sleep(upload);
         loop {
             line.clear();
             lines.read_line(&mut line).unwrap();
@@ -185,16 +222,13 @@ fn silent_download_times_out_but_slow_push_can_finish() {
         }
         write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-receive-pack-result\r\n\r\n000eunpack ok\n0017ok refs/heads/main\n0000").unwrap();
     });
-    let start = std::time::Instant::now();
-    assert!(matches!(remote.connect(Service::UploadPack), Err(Io(_))));
-    assert!(start.elapsed() < Duration::from_secs(4));
-    silence.send(()).unwrap();
     remote.push(&repo, head, 1024).unwrap();
     server.join().unwrap();
 }
 
 #[test]
 fn download_timeout_resets_on_progress_and_stops_a_stalled_pack() {
+    let _timeout = short_timeout();
     let (tx, rx) = std::sync::mpsc::channel();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let remote = Remote::new(
