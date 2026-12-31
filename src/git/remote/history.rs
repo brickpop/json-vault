@@ -11,23 +11,30 @@ enum Item {
 }
 
 /// Walk commits and their two tree levels once. Keep only IDs until upload.
-#[derive(Default)]
-pub(super) struct History(HashMap<ObjectId, Item>);
-impl History {
+pub(super) struct History<'a> {
+    items: HashMap<ObjectId, Item>,
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+impl<'a> History<'a> {
     pub fn contains_commit(&self, id: ObjectId) -> bool {
-        self.0.get(&id) == Some(&Item::Commit)
+        self.items.get(&id) == Some(&Item::Commit)
     }
     pub fn walk(
         repo: &Repository,
         tip: ObjectId,
-        stop: Option<ObjectId>,
+        boundary: Option<ObjectId>,
         max: usize,
+        stop: &'a std::sync::atomic::AtomicBool,
     ) -> Result<Self> {
-        let mut history = Self::default();
+        let mut history = Self {
+            items: HashMap::new(),
+            stop,
+        };
         let mut current = Some(tip);
-        while current != stop {
+        while current != boundary {
+            check_stop(stop)?;
             let id = current.ok_or(Conflict)?;
-            if history.0.insert(id, Item::Commit).is_some() {
+            if history.items.insert(id, Item::Commit).is_some() {
                 return Err(Damaged);
             }
             let raw = read(repo, id, Kind::Commit, META)?;
@@ -39,9 +46,12 @@ impl History {
             history.tree(repo, commit.tree(), true, max)?;
         }
         // The peer already has everything referenced by the common tip.
-        if let Some(base) = stop {
+        if let Some(base) = boundary {
             let raw = read(repo, base, Kind::Commit, META)?;
-            let mut have = Self::default();
+            let mut have = Self {
+                items: HashMap::new(),
+                stop,
+            };
             have.tree(
                 repo,
                 CommitRef::from_bytes(&raw, base.kind())
@@ -50,13 +60,13 @@ impl History {
                 true,
                 max,
             )?;
-            history.0.retain(|id, _| !have.0.contains_key(id));
+            history.items.retain(|id, _| !have.items.contains_key(id));
         }
         Ok(history)
     }
     fn tree(&mut self, repo: &Repository, id: ObjectId, root: bool, max: usize) -> Result<()> {
         let role = if root { Item::Root } else { Item::Folder };
-        if let Some(kind) = self.0.insert(id, role) {
+        if let Some(kind) = self.items.insert(id, role) {
             return if kind == role { Ok(()) } else { Err(Damaged) };
         }
         let bytes = read(
@@ -70,12 +80,13 @@ impl History {
             return Err(Damaged);
         }
         for (name, &oid) in &entries {
+            check_stop(self.stop)?;
             if name.ends_with('/') {
                 if entries.contains_key(name.trim_end_matches('/')) {
                     return Err(Damaged);
                 }
                 self.tree(repo, oid, false, max)?;
-            } else if let Some(kind) = self.0.insert(oid, Item::Blob) {
+            } else if let Some(kind) = self.items.insert(oid, Item::Blob) {
                 if kind != Item::Blob {
                     return Err(Damaged);
                 }
@@ -92,8 +103,9 @@ impl History {
         Ok(())
     }
     pub fn write(&self, repo: &Repository, out: &mut dyn Write, max: usize) -> Result<()> {
-        let mut stream = pack::start(out, repo.object_hash(), self.0.len())?;
-        for (&id, &item) in &self.0 {
+        let mut stream = pack::start(out, repo.object_hash(), self.items.len())?;
+        for (&id, &item) in &self.items {
+            check_stop(self.stop)?;
             let (kind, header, limit) = match item {
                 Item::Blob => (Kind::Blob, Header::Blob, max),
                 Item::Root | Item::Folder => (Kind::Tree, Header::Tree, TREE),

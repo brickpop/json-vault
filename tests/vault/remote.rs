@@ -426,3 +426,75 @@ fn unreadable_advertised_tip_is_not_a_conflict() {
     assert_eq!(host.posts(), 1);
     assert_eq!(host.head(), base);
 }
+
+#[test]
+fn cancel_transfer() {
+    use std::{sync::mpsc, thread, time::Duration};
+    let host = Host::new("sha1");
+    let remote = host.remote();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("v");
+    let other = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("download");
+    let vault = Vault::create(&path, schema(), Options::plain(), ObjectFormat::Sha1).unwrap();
+    remote.cancel();
+    remote.cancel();
+    let stopped = VaultError::Io(ErrorKind::Interrupted);
+    assert_eq!(vault.push(&remote), Err(stopped));
+    assert_eq!(vault.fetch(&remote, &[]).err(), Some(stopped));
+    let download = |r: &Remote| Vault::download(r, &dest, schema(), Options::plain());
+    assert_eq!(download(&remote).err(), Some(stopped));
+    assert_eq!(host.requests(), 0);
+    let mut pending = None;
+    for action in ["push", "download", "fetch"] {
+        let before = tmp.path().read_dir().unwrap().count();
+        let remote = host.remote();
+        let (paused, release) = host.hold_reply();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let error = match action {
+                    "push" => vault.push(&remote).err(),
+                    "download" => download(&remote).err(),
+                    _ => vault.fetch(&remote, &[]).err(),
+                };
+                let _ = tx.send(error);
+            });
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            remote.cancel();
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            let _ = release.send(());
+            assert_eq!(result.unwrap(), Some(stopped));
+        });
+        assert!(!dest.exists());
+        assert_eq!(tmp.path().read_dir().unwrap().count(), before);
+        if action == "push" {
+            assert_eq!(host.head(), vault.head().to_string());
+            let retry = host.remote();
+            assert_eq!(vault.push(&retry), Ok(vault.head()));
+            retry.cancel();
+            let second = Vault::download(
+                &host.remote(),
+                &other.path().join("other"),
+                schema(),
+                Options::plain(),
+            )
+            .unwrap();
+            put(&second, "other");
+            pending = Some(second.save().unwrap());
+            second.push(&host.remote()).unwrap();
+            let incoming = vault.fetch(&host.remote(), &[]).unwrap().unwrap();
+            vault.merge(&incoming, vec![]).unwrap();
+            put(&second, "third");
+            second.save().unwrap();
+            second.push(&host.remote()).unwrap();
+            put(&vault, "edit");
+        }
+    }
+    assert_eq!(get(&vault), "edit");
+    vault.save().unwrap();
+    assert_eq!(
+        git(&path, &["rev-parse", "main^"]).as_slice(),
+        format!("{}\n", pending.unwrap()).as_bytes()
+    );
+}

@@ -23,10 +23,12 @@ fn offers(
     repo: &Repository,
     head: CommitId,
     stop: Option<ObjectId>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<Vec<ObjectId>>> {
     let mut have = Vec::new();
     let mut id = head.0;
     for distance in 0..=4096usize {
+        check_stop(cancel)?;
         if Some(id) == stop {
             return Ok(None);
         }
@@ -46,11 +48,18 @@ fn offers(
 
 // Both histories are linear. The first intersection is their newest common
 // commit. An object in the same repository need not be on either branch.
-fn meet(left: &Repository, a: CommitId, right: &Repository, b: CommitId) -> Result<CommitId> {
+fn meet(
+    left: &Repository,
+    a: CommitId,
+    right: &Repository,
+    b: CommitId,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<CommitId> {
     use std::collections::HashSet;
     let (mut a, mut b) = (Some(a.0), Some(b.0));
     let (mut local, mut remote) = (HashSet::new(), HashSet::new());
     while a.is_some() || b.is_some() {
+        check_stop(cancel)?;
         if let Some(id) = b {
             if Some(id) == a || local.contains(&id) {
                 return Ok(CommitId(id));
@@ -86,11 +95,17 @@ impl Remote {
         if pending == Some(CommitId(id)) {
             return Ok(None);
         }
-        let Some(have) = offers(local, head, pending.is_none().then_some(id))? else {
+        let Some(have) = offers(
+            local,
+            head,
+            pending.is_none().then_some(id),
+            &self.cancelled,
+        )?
+        else {
             return Ok(None);
         };
         let staging = staging::Stage::new(path)?;
-        let pack = receive_pack(connection, id, staging.path(), max, &have)?;
+        let pack = receive_pack(connection, id, staging.path(), max, &have, self)?;
         let objects = local.git_dir().join("objects");
         let bytes = objects.as_os_str().as_encoded_bytes();
         if bytes.contains(&b'\n') {
@@ -118,12 +133,13 @@ impl Fetched {
         local: &Repository,
         head: CommitId,
         pending: Option<&Self>,
+        remote: &Remote,
         max: usize,
     ) -> Result<Option<(CommitId, CommitId)>> {
-        let boundary = meet(local, head, repo, self.head)?;
+        let boundary = meet(local, head, repo, self.head, &remote.cancelled)?;
         let base = if let Some(previous) = pending {
             let prior = previous.repository(max)?;
-            let common = meet(&prior, previous.head, repo, self.head)?;
+            let common = meet(&prior, previous.head, repo, self.head, &remote.cancelled)?;
             if common == self.head {
                 return Ok(None);
             }
@@ -138,7 +154,7 @@ impl Fetched {
             boundary
         };
         // A previous merge can still be staged. Check all the way to disk.
-        history::History::walk(repo, self.head.0, Some(boundary.0), max)?;
+        history::History::walk(repo, self.head.0, Some(boundary.0), max, &remote.cancelled)?;
         Ok(Some((base, boundary)))
     }
 
@@ -188,7 +204,7 @@ impl Fetched {
         directory(&target)?;
         directory(&objects)?;
         let repo = options(max).open(local.git_dir()).map_err(io_error)?;
-        history::History::walk(&repo, self.head.0, Some(boundary.0), max)?;
+        history::History::walk(&repo, self.head.0, Some(boundary.0), max, &false.into())?;
         Ok(repo)
     }
 }
@@ -226,10 +242,12 @@ fn bounded_commit_reads() {
         let (repo, tip) = open(&path, 1 << 20).unwrap();
         let head = CommitId(parent(&repo, tip.0).unwrap().unwrap());
         READS.take();
-        let have = offers(&repo, head, Some(tip.0)).unwrap().unwrap();
+        let have = offers(&repo, head, Some(tip.0), &false.into())
+            .unwrap()
+            .unwrap();
         assert_eq!(READS.take().len(), (n - 1).min(4096));
         assert_eq!(have.len(), if n == 100 { 9 } else { 14 });
-        let shared = meet(&repo, head, &repo, tip).unwrap();
+        let shared = meet(&repo, head, &repo, tip, &false.into()).unwrap();
         assert_eq!(shared, head);
         assert!(READS.take().len() <= 2);
     }

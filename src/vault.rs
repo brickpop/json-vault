@@ -251,11 +251,11 @@ fn stage(parent: &Path) -> Result<tempfile::TempDir, VaultError> {
     Ok(tmp)
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn install(tmp: &Path, path: &Path) -> Result<(), VaultError> {
+fn prepare_install(tmp: &Path) -> Result<(), VaultError> {
     git::flush_tree(tmp)?;
     #[cfg(all(test, not(target_arch = "wasm32")))]
     faults::hit("rename")?;
-    git::install(tmp, path)
+    Ok(())
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Vault {
@@ -277,10 +277,12 @@ impl Vault {
     /// remote to a separate path and compare the two copies.
     #[cfg(feature = "remote")]
     pub fn push(&self, remote: &crate::Remote) -> Result<CommitId, VaultError> {
-        let head = self.head();
-        let (repo, _) = open_repo(&self.path)?;
-        remote.push(&repo, head, MAX_OBJECT)?;
-        Ok(head)
+        remote.transfer(|| {
+            let head = self.head();
+            let (repo, _) = open_repo(&self.path)?;
+            remote.push(&repo, head, MAX_OBJECT)?;
+            Ok(head)
+        })
     }
 
     /// Download the history of main to an unused path and verify the tip before installation.
@@ -298,15 +300,22 @@ impl Vault {
     ) -> Result<Self, VaultError> {
         let pass = password(options.access);
         options.limits.validate()?;
-        let path = destination(path)?;
-        git::staging::cleanup(&path);
-        if path.symlink_metadata().is_ok() {
-            return Err(Exists);
-        }
-        let tmp = git::staging::Stage::new(&path)?;
-        remote.download(tmp.path(), MAX_OBJECT)?;
-        let mut vault = Self::load(tmp.path().to_owned(), schema, options.limits, pass)?;
-        install(tmp.path(), &path)?;
+        let (tmp, path, mut vault) = remote.transfer(|| {
+            let path = destination(path)?;
+            git::staging::cleanup(&path);
+            if path.symlink_metadata().is_ok() {
+                return Err(Exists);
+            }
+            let tmp = git::staging::Stage::new(&path)?;
+            remote.download(tmp.path(), MAX_OBJECT)?;
+            remote.checkpoint()?;
+            let vault = Self::load(tmp.path().to_owned(), schema, options.limits, pass)?;
+            remote.checkpoint()?;
+            prepare_install(tmp.path())?;
+            remote.checkpoint()?;
+            Ok((tmp, path, vault))
+        })?;
+        git::install(tmp.path(), &path)?;
         git::directory(path.parent().ok_or(Exists)?)?;
         #[cfg(test)]
         faults::hit("installed")?;
@@ -338,7 +347,8 @@ impl Vault {
         let repo = git::init(tmp.path(), format, MAX_OBJECT)?;
         let head = git::publish(&repo, None, &files)?;
         drop(repo);
-        install(tmp.path(), &path)?;
+        prepare_install(tmp.path())?;
+        git::install(tmp.path(), &path)?;
         let _ = tmp.keep();
         git::directory(parent)?;
         Ok(Self {

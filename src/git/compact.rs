@@ -63,7 +63,7 @@ fn compact(path: &Path, budget: Budget) -> Result<()> {
     let stage = || {
         objects.write(&repo, File::create_new(&temp)?, budget.max)?;
         step("written")?;
-        let digest = pack::index(&temp, &marker, hash, budget.max)?;
+        let digest = pack::index(&temp, &marker, hash, budget.max, &false.into())?;
         step("indexed")?;
         inventory::verify(&marker, hash, digest, &objects.ids)?;
         root.protect()?;

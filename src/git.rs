@@ -34,6 +34,14 @@ type Result<T> = std::result::Result<T, VaultError>;
 mod wire;
 const LOCK: &str = "refs/heads/main.lock";
 const MAX_DEPTH: usize = 16;
+
+fn check_stop(stop: &std::sync::atomic::AtomicBool) -> Result<()> {
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(Io(io::ErrorKind::ConnectionAborted));
+    }
+    Ok(())
+}
+
 fn options(max: usize) -> gix::open::Options {
     gix::open::Options::isolated()
         .open_path_as_is(true)

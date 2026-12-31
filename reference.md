@@ -47,6 +47,10 @@ Plain vault content and access keys rely on TLS in transit; have your proxy offe
 
 ### Interrupted transfers
 
+On native platforms, share an `Arc<Remote>` with the worker and call `remote.cancel()` from another thread to stop all transfers using it. Use a fresh `Remote` for retries. Cancellation interrupts network waits. An active file operation, password check or verification of a large vault may need to finish. A completed transfer still succeeds.
+
+A cancelled call returns `VaultError::Io(ErrorKind::Interrupted)`. Fetch leaves local edits and any pending merge intact. Download discards its staging folder unless installation has already started, in which case installation runs to completion. The host may have accepted a push before cancellation. You can keep saving locally. Retry the push to send any newer saves. If the histories diverge, fetch and merge first.
+
 Keep the parent directory private. Download and fetch reserve sibling folders named `.vault-<SHA-256 of the destination name>-<random>` for temporary data. Before a download or during `Vault::compact`, the library tries to remove abandoned transfers for that exact name. It skips active transfers, including pending merges. Opening a vault does no cleanup. Compaction also removes interrupted fetch copies from the vault under its save lock.
 
 A leftover can remain if you rename the vault or never retry a download to the same name. Older temporary folders have no destination identifier. Only remove a folder manually if you know it is temporary and all apps using that parent directory are closed.

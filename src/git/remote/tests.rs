@@ -9,15 +9,18 @@ fn request(socket: &mut TcpStream) {
     socket
         .set_write_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let mut auth = false;
+    let mut auth = 0;
     for line in io::BufReader::new(socket).lines() {
         let line = line.unwrap();
         if line.is_empty() {
             break;
         }
-        auth |= line.starts_with("Authorization: Basic ");
+        if line.to_ascii_lowercase().starts_with("authorization:") {
+            assert!(line.starts_with("Authorization: Basic "));
+            auth += 1;
+        }
     }
-    assert!(auth);
+    assert_eq!(auth, 1);
 }
 
 #[test]
@@ -93,7 +96,7 @@ fn pack_limits() {
         let mut f = tempfile::tempfile().unwrap();
         f.write_all(bytes).unwrap();
         io::Seek::rewind(&mut f).unwrap();
-        pack::count(&mut io::BufReader::new(f), hash, 1024, left)
+        pack::count(&mut io::BufReader::new(f), hash, 1024, left, &false.into())
     };
     let header = |n| data::header::encode(data::Version::V2, n);
     assert_eq!(check(&header(2_000_001), 1024), Err(Limits));
@@ -120,7 +123,7 @@ fn pack_limits() {
     assert_eq!(check(&pack, 511), Err(Limits));
 }
 
-// A sender owned only by the actual gix worker disconnects when that thread exits.
+// A sender owned only by the HTTP worker disconnects when that thread exits.
 thread_local! {
     pub(super) static WATCH:Cell<Option<std::sync::mpsc::Sender<()>>>=const{Cell::new(None)};
     pub(super) static WORKER:Cell<Option<std::sync::mpsc::Sender<()>>>=const{Cell::new(None)};
@@ -193,7 +196,6 @@ fn silent_download_times_out_but_slow_push_can_finish() {
 #[test]
 fn download_timeout_resets_on_progress_and_stops_a_stalled_pack() {
     let (tx, rx) = std::sync::mpsc::channel();
-    WATCH.set(Some(tx));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let remote = Remote::new(
         &format!("http://{}/v", listener.local_addr().unwrap()),
@@ -221,6 +223,7 @@ fn download_timeout_resets_on_progress_and_stops_a_stalled_pack() {
     });
     let mut file = tempfile::tempfile().unwrap();
     let mut conn = remote.connect(Service::UploadPack).unwrap();
+    WATCH.set(Some(tx));
     let start = std::time::Instant::now();
     assert!(matches!(
         conn.receive(conn.head.unwrap(), &mut file, &[]),
@@ -261,7 +264,7 @@ fn unrelated_fetch_skips_derivation() {
     assert_eq!(DERIVATIONS.get(), 1);
     let (repo, _) = open(&dir.path().join("foreign"), 1 << 20).unwrap();
     let mut bytes = Vec::new();
-    history::History::walk(&repo, head.0, None, 1 << 20)
+    history::History::walk(&repo, head.0, None, 1 << 20, &false.into())
         .unwrap()
         .write(&repo, &mut bytes, 1 << 20)
         .unwrap();
@@ -287,4 +290,154 @@ fn unrelated_fetch_skips_derivation() {
     assert!(matches!(local.fetch(&remote, &["foreign"]), Err(Unrelated)));
     assert_eq!(DERIVATIONS.get(), 0);
     server.join().unwrap();
+}
+
+// Hold the peer after the first HTTP chunk. An incomplete pack must never
+// turn into a complete request, even when the sender disappears without cancel.
+#[test]
+fn abandoned_upload() {
+    use http::{Http, PostBodyDataKind};
+    use std::{io::Read, sync::mpsc};
+    for cancel in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v", listener.local_addr().unwrap());
+        let remote = Remote::new(&url, "test").unwrap();
+        let (ready, paused) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        thread::scope(|scope| {
+            let client = &remote;
+            scope.spawn(move || {
+                let mut http = transport::Client::new(client, Arc::default()).unwrap();
+                let mut reply = http
+                    .post(
+                        &url,
+                        &url,
+                        ["Content-Type: application/x-git-receive-pack-request"],
+                        PostBodyDataKind::Unbounded,
+                    )
+                    .unwrap();
+                reply.post_body.write_all(b"PACK").unwrap();
+                hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                reply.post_body.flush().unwrap();
+                reply.post_body.write_all(b"more").unwrap();
+                if cancel {
+                    let bytes = [42; 65536];
+                    for i in 0..1024 {
+                        if i == 1 {
+                            ready.send(()).unwrap();
+                        }
+                        if reply.post_body.write_all(&bytes).is_err() {
+                            break;
+                        }
+                        assert!(i < 1023, "peer should stall the upload");
+                    }
+                }
+                drop(reply.post_body);
+                assert!(reply.headers.fill_buf().is_err());
+                drop(http);
+                done.send(()).unwrap();
+            });
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = io::BufReader::new(socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "4");
+            let mut part = [0; 6];
+            reader.read_exact(&mut part).unwrap();
+            assert_eq!(&part, b"PACK\r\n");
+            release.send(()).unwrap();
+            if cancel {
+                paused.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(
+                    result.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                remote.cancel();
+            }
+            result.recv_timeout(Duration::from_secs(2)).unwrap();
+            let mut tail = Vec::new();
+            if let Err(e) = reader.read_to_end(&mut tail) {
+                assert!(matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ));
+            }
+            assert!(!tail.ends_with(b"\r\n0\r\n\r\n") && tail != b"0\r\n\r\n");
+        });
+    }
+}
+
+#[test]
+fn refused_during_pack_write() {
+    use crate::{DbSchema, Edit, Model, Options, Type, Vault};
+    let temp = tempfile::tempdir().unwrap();
+    let schema = DbSchema::new(1)
+        .add_model(
+            Model::closed("items")
+                .primary_key("id", Type::Text)
+                .required("v", Type::Text),
+        )
+        .build()
+        .unwrap();
+    let vault = Vault::create(
+        &temp.path().join("v"),
+        schema,
+        Options::plain(),
+        ObjectFormat::Sha1,
+    )
+    .unwrap();
+    // Incompressible rows exceed the queue and the socket buffers.
+    use base64::Engine;
+    let mut block = [0; 8192];
+    let edits = (0..640)
+        .map(|i| {
+            getrandom::fill(&mut block).unwrap();
+            let data = base64::engine::general_purpose::STANDARD.encode(block);
+            Edit::put("items", serde_json::json!({"id":i.to_string(), "v":data}))
+        })
+        .collect();
+    vault
+        .db()
+        .apply(vault.db().view().revision(), edits)
+        .unwrap();
+    vault.save().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote = Remote::new(
+        &format!("http://{}/v", listener.local_addr().unwrap()),
+        "test",
+    )
+    .unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        let ad = format!(
+            "{:040} capabilities^{{}}\0report-status object-format=sha1\n",
+            0
+        );
+        write!(socket,"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-git-receive-pack-advertisement\r\n\r\n001f# service=git-receive-pack\n0000{:04x}{ad}0000",ad.len()+4).unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().unwrap();
+        request(&mut socket);
+        socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+    });
+    let result = vault.push(&remote);
+    done.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(result, Err(Denied));
 }

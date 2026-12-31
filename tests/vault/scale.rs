@@ -38,10 +38,7 @@ fn id(i: usize) -> String {
 }
 
 fn rows() -> Vec<Edit> {
-    let date = |day| {
-        (chrono::NaiveDate::from_ymd_opt(2015, 1, 1).unwrap() + chrono::Days::new(day as u64))
-            .to_string()
-    };
+    let date = |day| (jiff::civil::date(2015, 1, 1) + jiff::ToSpan::days(day as i64)).to_string();
     let mut edits = Vec::with_capacity(100_000);
     for i in 0..100 {
         edits.push(Edit::put(

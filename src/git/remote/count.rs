@@ -1,6 +1,7 @@
 //! Limit what Git can read before it parses a list of refs or a report.
+use super::transport::Client;
 use super::*;
-use http::{GetResponse, Http, PostBodyDataKind, PostResponse, reqwest::Remote as Client};
+use http::{GetResponse, Http, PostBodyDataKind, PostResponse};
 use std::io::{BufRead, Read};
 
 const REPLY: u64 = wire::REPLY as u64;
@@ -8,11 +9,14 @@ const DOWNLOAD: u64 = 4 << 30;
 #[derive(Clone, Default)]
 pub(super) struct Budget {
     used: Rc<Cell<u64>>,
-    failure: Rc<Cell<Option<VaultError>>>,
+    pub(super) failure: Arc<OnceLock<VaultError>>,
 }
 impl Budget {
     pub fn error(&self) -> VaultError {
-        self.failure.get().unwrap_or(Io(io::ErrorKind::Other))
+        self.failure
+            .get()
+            .copied()
+            .unwrap_or(Io(io::ErrorKind::Other))
     }
     fn limit<R>(&self, inner: R, pack: bool) -> Reader<R> {
         Reader {
@@ -30,24 +34,13 @@ pub(super) struct Reader<R> {
 }
 impl<R: BufRead> BufRead for Reader<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        let buf = self.inner.fill_buf().inspect_err(|e| {
-            // gix reports 401 directly and retains the reqwest cause for other statuses.
-            if e.kind() == io::ErrorKind::PermissionDenied
-                || e.get_ref()
-                    .and_then(|e| e.downcast_ref::<gix::Error>())
-                    .and_then(|e| e.downcast_any_ref::<reqwest::Error>())
-                    .and_then(|e| e.status())
-                    .is_some_and(|s| matches!(s.as_u16(), 403 | 404))
-            {
-                self.budget.failure.set(Some(Denied));
-            }
-        })?;
+        let buf = self.inner.fill_buf()?;
         let n = self
             .remaining
             .min(DOWNLOAD - self.budget.used.get())
             .min(buf.len() as u64) as usize;
         if n == 0 && !buf.is_empty() {
-            self.budget.failure.set(Some(Limits));
+            let _ = self.budget.failure.set(Limits);
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         Ok(&buf[..n])

@@ -56,7 +56,7 @@ fn limits_before_decode() {
             Hash::Sha1,
             OBJECT as u64,
             left,
-            |_| {},
+            |_| Ok(()),
         )
     };
     assert_eq!(scan(total), Ok(()));

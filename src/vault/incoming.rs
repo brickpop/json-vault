@@ -73,6 +73,14 @@ impl Vault {
         remote: &Remote,
         passwords: &[&str],
     ) -> Result<Option<Incoming>, VaultError> {
+        remote.transfer(|| self.fetch_inner(remote, passwords))
+    }
+
+    fn fetch_inner(
+        &self,
+        remote: &crate::Remote,
+        passwords: &[&str],
+    ) -> Result<Option<Incoming>, VaultError> {
         let (local, _) = open_repo(&self.path)?;
         let Some(pack) = remote.fetch(
             &local,
@@ -88,6 +96,7 @@ impl Vault {
         };
         let repo = pack.repository(MAX_OBJECT)?;
         loop {
+            remote.checkpoint()?;
             let (head, prior, keys) = {
                 let saved = self.session.saved.read().unwrap();
                 (saved.head, saved.pending.clone(), saved.keys.clone())
@@ -101,6 +110,7 @@ impl Vault {
                 &local,
                 head,
                 prior.as_ref().map(|p| &p.source.pack),
+                remote,
                 MAX_OBJECT,
             )?
             else {
@@ -109,14 +119,18 @@ impl Vault {
                 }
                 continue;
             };
+            remote.checkpoint()?;
             let verified = self.session.verify(
                 &repo,
                 base,
                 pack.head,
                 prior.as_deref(),
                 keys.as_ref(),
-                passwords,
+                passwords
+                    .iter()
+                    .map(|&password| remote.checkpoint().map(|_| password)),
             )?;
+            remote.checkpoint()?;
             let live = {
                 let saved = self.session.saved.read().unwrap();
                 if !current(&saved) {
@@ -190,14 +204,14 @@ pub(super) struct Verified {
 }
 
 impl Session {
-    pub(super) fn verify(
+    pub(super) fn verify<'a>(
         &self,
         repo: &git::Repository,
         base: CommitId,
         head: CommitId,
         prior: Option<&Pending>,
         keys: Option<&Arc<Keys>>,
-        passwords: &[&str],
+        passwords: impl Iterator<Item = Result<&'a str, VaultError>> + Clone,
     ) -> Result<Verified, VaultError> {
         let limits = self.db.view().0.limits;
         let read = |id| {

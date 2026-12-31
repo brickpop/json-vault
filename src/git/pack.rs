@@ -71,9 +71,10 @@ pub(super) fn count(
     hash: hash::Kind,
     max: u64,
     left: u64,
+    stop: &AtomicBool,
 ) -> Result<()> {
     let len = file.get_ref().metadata()?.len();
-    scan(file, len, hash, max, left, |_| {})
+    scan(file, len, hash, max, left, |_| check_stop(stop))
 }
 
 pub(super) fn scan(
@@ -82,7 +83,7 @@ pub(super) fn scan(
     hash: hash::Kind,
     max: u64,
     mut left: u64,
-    mut visit: impl FnMut(u64),
+    mut visit: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
     let mut header = [0; data::header::SIZE];
     file.read_exact(&mut header)?;
@@ -94,7 +95,7 @@ pub(super) fn scan(
     let mut buf = [0; 16384];
     let mut offset = data::header::SIZE as u64;
     for _ in 0..n {
-        visit(offset);
+        visit(offset)?;
         let entry = data::Entry::from_read(file, offset, hash.len_in_bytes())?;
         let length = entry.decompressed_size;
         if length > max {
@@ -133,9 +134,15 @@ pub(super) fn scan(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn index(path: &Path, idx: &Path, hash: hash::Kind, max: usize) -> Result<ObjectId> {
+pub(super) fn index(
+    path: &Path,
+    idx: &Path,
+    hash: hash::Kind,
+    max: usize,
+    stop: &AtomicBool,
+) -> Result<ObjectId> {
     let mut source = BufReader::new(File::open(path)?);
-    count(&mut source, hash, max as u64, UNPACKED)?;
+    count(&mut source, hash, max as u64, UNPACKED, stop)?;
     source.rewind()?;
     let mut entries = input::BytesToEntriesIter::new_from_header(
         source,
@@ -163,7 +170,7 @@ pub(super) fn index(path: &Path, idx: &Path, hash: hash::Kind, max: usize) -> Re
         Some(1),
         &mut gix::progress::Discard,
         &mut output,
-        &AtomicBool::new(false),
+        stop,
         hash,
         Some(max),
         version,

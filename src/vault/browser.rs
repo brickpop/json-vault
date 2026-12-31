@@ -344,7 +344,7 @@ impl RemoteVault {
             head,
             prior.as_deref(),
             keys.as_ref(),
-            passwords,
+            passwords.iter().copied().map(Ok),
         );
         // A newer envelope may require another password. Its history
         // still identifies the submitted commit. Damage proves nothing.

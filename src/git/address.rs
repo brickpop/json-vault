@@ -7,6 +7,10 @@ use url::Url;
 use zeroize::Zeroizing;
 /// A Git HTTPS repository and its HTTP Basic credentials. Never stored in the vault.
 pub struct Remote {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) cancelled: std::sync::atomic::AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) wake: tokio::sync::watch::Sender<bool>,
     pub(super) url: Url,
     pub(super) authorization: Zeroizing<String>,
 }
@@ -57,7 +61,14 @@ impl Remote {
             Zeroizing::new(String::with_capacity(6 + credentials.len().div_ceil(3) * 4));
         authorization.push_str("Basic ");
         STANDARD.encode_string(credentials.as_bytes(), &mut authorization);
-        Ok(Self { url, authorization })
+        Ok(Self {
+            url,
+            authorization,
+            #[cfg(not(target_arch = "wasm32"))]
+            cancelled: false.into(),
+            #[cfg(not(target_arch = "wasm32"))]
+            wake: tokio::sync::watch::Sender::new(false),
+        })
     }
 }
 

@@ -211,11 +211,11 @@ impl Layout {
     }
 
     #[cfg(feature = "remote")]
-    pub fn fetched(
+    pub fn fetched<'a>(
         tip: (&[u8], Option<&str>),
         base: (&[u8], Option<&str>),
         held: &[&Keys],
-        passwords: &[&str],
+        passwords: impl Iterator<Item = Result<&'a str>> + Clone,
     ) -> Result<(Self, Self)> {
         let header = |raw: &[u8]| {
             let m = Self::manifest(raw)?;
@@ -243,7 +243,8 @@ impl Layout {
                     {
                         return Ok(k.key.clone());
                     }
-                    for password in passwords {
+                    for password in passwords.clone() {
+                        let password = password?;
                         if credential(password).is_err() {
                             continue;
                         }

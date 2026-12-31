@@ -14,6 +14,7 @@ use std::{
 #[derive(Default)]
 struct State {
     lost: AtomicBool,
+    hold: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     truncated: AtomicBool,
     refusal: AtomicBool,
     race: AtomicBool,
@@ -105,6 +106,12 @@ impl Host {
     }
     pub fn truncate_reply(&self) {
         self.state.truncated.store(true, SeqCst)
+    }
+    pub fn hold_reply(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (ready, paused) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *self.state.hold.lock().unwrap() = Some((ready, wait));
+        (paused, release)
     }
     pub fn lose_reply(&self) {
         self.state.lost.store(true, SeqCst)
@@ -276,6 +283,13 @@ fn serve(mut stream: TcpStream, root: &Path, state: &State) {
     }
     if method == "POST" && state.race.swap(false, SeqCst) {
         return refuse(stream);
+    }
+    if method == "POST"
+        && let Some((ready, wait)) = state.hold.lock().unwrap().take()
+    {
+        let _ = ready.send(());
+        let _ = wait.recv_timeout(Duration::from_secs(10));
+        return;
     }
     if method == "POST" && state.lost.swap(false, SeqCst) {
         return;

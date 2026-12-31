@@ -4,7 +4,7 @@ use super::*;
 use gix::protocol::transport::{
     Protocol, Service,
     client::{
-        MessageKind, TransportWithoutIO, WriteMode,
+        MessageKind, WriteMode,
         blocking_io::{Transport, http},
     },
 };
@@ -13,12 +13,13 @@ use std::{
     cell::Cell,
     io::{BufRead, Write},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::Duration,
 };
 
 mod count;
 mod fetch;
+mod transport;
 pub(crate) use fetch::Fetched;
 mod history;
 use count::{Budget, Counted};
@@ -27,70 +28,42 @@ use count::{Budget, Counted};
 mod address;
 pub use address::Remote;
 impl Remote {
+    /// Stop all desktop transfers using this remote, including future calls.
+    /// Share it with the worker via an Arc. Use a fresh remote for retries.
+    /// Cancellation returns Io(Interrupted) unless the operation completes.
+    /// A push may have landed even if its acknowledgement was lost.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.wake.send_replace(true);
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<()> {
+        check_stop(&self.cancelled)
+    }
+
+    pub(crate) fn transfer<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.checkpoint().and_then(|_| run()).map_err(|error| {
+            if self.cancelled.load(Ordering::Acquire) {
+                Io(io::ErrorKind::Interrupted)
+            } else {
+                error
+            }
+        })
+    }
+
     fn connect(&self, service: Service) -> Result<Connection> {
+        self.checkpoint()?;
         let url =
             gix::url::parse(self.url.as_str()).map_err(|_| Io(io::ErrorKind::InvalidInput))?;
         let download = service == Service::UploadPack;
         let budget = Budget::default();
+        let client = transport::Client::new(self, budget.failure.clone())?;
         let http = Counted {
-            client: Default::default(),
+            client,
             budget: budget.clone(),
             download,
         };
         let mut wire = http::Transport::new_http(http, url, Protocol::V1, false);
-        let https = self.url.scheme() == "https";
-        let origin = self.url.origin();
-        let loopback = matches!(self.url.host_str(), Some("127.0.0.1" | "[::1]"));
-        let mut auth = HeaderValue::from_bytes(self.authorization.as_bytes())
-            .map_err(|_| Io(io::ErrorKind::InvalidInput))?;
-        auth.set_sensitive(true);
-        #[cfg(test)]
-        let mut watch = tests::WATCH.take();
-        let backend = http::reqwest::Options {
-            configure_client: Some(Box::new(move |builder| {
-                #[cfg(test)]
-                if let Some(tx) = watch.take() {
-                    tx.send(()).unwrap();
-                    tests::WORKER.set(Some(tx));
-                }
-                #[cfg(test)]
-                let idle = Duration::from_millis(500);
-                #[cfg(not(test))]
-                let idle = Duration::from_secs(30);
-                let builder = if loopback {
-                    builder.no_proxy()
-                } else {
-                    builder
-                };
-                let builder = builder
-                    .https_only(https)
-                    .connect_timeout(Duration::from_secs(30))
-                    // Blocking reqwest applies this per read. A request override would cap the whole download.
-                    .timeout(idle)
-                    .tcp_keepalive(Duration::from_secs(30));
-                #[cfg(target_os = "linux")]
-                let builder = builder.tcp_user_timeout(Duration::from_secs(60));
-                Ok(builder)
-            })),
-            configure_request: Some(Box::new(move |request| {
-                if request.url().origin() != origin {
-                    return Err(gix::Error::from_error(io::Error::from(
-                        io::ErrorKind::InvalidInput,
-                    )));
-                }
-                if !download && request.method() == reqwest::Method::POST {
-                    *request.timeout_mut() = Some(Duration::from_secs(3600));
-                }
-                request.headers_mut().insert(AUTHORIZATION, auth.clone());
-                Ok(())
-            })),
-        };
-        wire.configure(&http::Options {
-            follow_redirects: http::options::FollowRedirects::None,
-            backend: Some(Arc::new(Mutex::new(backend))),
-            ..Default::default()
-        })
-        .map_err(|_| budget.error())?;
         let hello = gix::protocol::handshake(
             &mut wire,
             service,
@@ -152,9 +125,12 @@ impl Remote {
         {
             return Err(Conflict);
         }
-        let history = history::History::walk(repo, head.0, connection.head, max)?;
+        let history = history::History::walk(repo, head.0, connection.head, max, &self.cancelled)?;
         let old = connection.head;
-        if connection.send(repo, head.0, &history, max)? {
+        let sent = connection
+            .send(repo, head.0, &history, max)
+            .map_err(|error| connection.budget.failure.get().copied().unwrap_or(error))?;
+        if sent {
             return Ok(());
         }
         // An ng report can mean either a race or a host policy. Never parse host prose.
@@ -171,9 +147,9 @@ impl Remote {
     pub(crate) fn download(&self, path: &Path, max: usize) -> Result<()> {
         let connection = self.connect(Service::UploadPack)?;
         let id = connection.head.ok_or(NotFound)?;
-        receive_pack(connection, id, path, max, &[])?;
+        receive_pack(connection, id, path, max, &[], self)?;
         let repo = options(max).open(path).map_err(io_error)?;
-        history::History::walk(&repo, id, None, max)?;
+        history::History::walk(&repo, id, None, max, &self.cancelled)?;
         repo.reference(MAIN, id, PreviousValue::MustNotExist, "Download")
             .map_err(io_error)?;
         Ok(())
@@ -186,6 +162,7 @@ fn receive_pack(
     path: &Path,
     max: usize,
     have: &[ObjectId],
+    remote: &Remote,
 ) -> Result<std::path::PathBuf> {
     let format = match id.kind() {
         gix::hash::Kind::Sha1 => ObjectFormat::Sha1,
@@ -201,7 +178,7 @@ fn receive_pack(
     drop(connection);
     drop(file);
     let idx = incoming.with_extension("idx");
-    let digest = pack::index(&incoming, &idx, id.kind(), max)?;
+    let digest = pack::index(&incoming, &idx, id.kind(), max, &remote.cancelled)?;
     let pack = incoming.with_file_name(format!("pack-{digest}"));
     fs::rename(&incoming, pack.with_extension("pack"))?;
     fs::rename(idx, pack.with_extension("idx"))?;
@@ -226,6 +203,7 @@ impl Connection {
         req.write_message(MessageKind::Flush)?;
         let (mut output, mut reply) = req.into_parts();
         history.write(repo, &mut output, max)?;
+        output.flush()?;
         drop(output);
         let mut unpack = String::new();
         let mut status = String::new();

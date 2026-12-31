@@ -916,3 +916,41 @@ fn interrupted_transfers() {
         }
     }
 }
+
+#[cfg(feature = "remote")]
+#[test]
+fn cancel_at_install() {
+    use std::time::Instant;
+    let host = server::Host::new("sha256");
+    let scratch = tempfile::tempdir().unwrap();
+    let source = create(&scratch.path().join("source"));
+    source.push(&host.remote()).unwrap();
+    for point in ["receive", "verify", "rename", "installed"] {
+        let path = scratch.path().join(point);
+        let remote = Arc::new(host.remote());
+        let cancel = remote.clone();
+        at(point, move || {
+            cancel.cancel();
+            Ok(())
+        });
+        let start = Instant::now();
+        let result = Vault::download(&remote, &path, schema(), Options::plain());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(HOOK.take().is_none());
+        if point == "installed" {
+            assert_eq!(result.unwrap().head(), source.head());
+            assert_eq!(open(&path).head(), source.head());
+        } else {
+            assert_eq!(result.err(), Some(Io(io::ErrorKind::Interrupted)));
+            assert!(!path.exists());
+        }
+        assert!(
+            scratch
+                .path()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with(".vault-"))
+        );
+    }
+}

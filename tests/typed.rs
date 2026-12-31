@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use lsondb::{Database, DbSchema, Edit, Error, Model, Type};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use std::str::FromStr;
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Invoice {
     id: String,
-    issued: NaiveDate,
+    issued: Date,
     #[serde(with = "rust_decimal::serde::str")]
     amount: Decimal,
     paid: bool,
@@ -30,7 +30,7 @@ fn schema() -> DbSchema {
 fn invoice(id: &str, amount: &str) -> Invoice {
     Invoice {
         id: id.into(),
-        issued: NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(),
+        issued: Date::new(2024, 2, 29).unwrap(),
         amount: Decimal::from_str(amount).unwrap(),
         paid: false,
     }

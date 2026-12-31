@@ -71,7 +71,10 @@ impl Repository {
             hash,
             OBJECT as u64,
             UNPACKED,
-            |offset| entries.push(offset),
+            |offset| {
+                entries.push(offset);
+                Ok(())
+            },
         )?;
         let pack = data::File::from_data(bytes, "memory.pack".into(), hash)
             .map_err(|_| Damaged)?
