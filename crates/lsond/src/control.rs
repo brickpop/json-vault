@@ -404,6 +404,9 @@ fn confirm(vault: &Vault) -> Result<()> {
 /// Create a named vault using the sha1 or sha256 Git object format.
 pub fn add_vault(state: &Path, name: &str, format: &str, git: &Path) -> Result<()> {
     valid_name(name)?;
+    if name == "control" {
+        return Err("vault name `control` is reserved".into());
+    }
     let state = self::state(state)?;
     if !matches!(format, "sha256" | "sha1") {
         return Err("invalid object format".into());

@@ -72,6 +72,14 @@ with tempfile.TemporaryDirectory(prefix="lsond-http-") as temporary:
     sync_env = {**ENV, "TOKIO_WORKER_THREADS": "invalid"}
     run(BINARY, "list", state, env=sync_env)
     repos = state / "repos"
+    control_ref = state / "control.git/refs/heads/main"
+    before = control_ref.read_bytes()
+    for format in ("sha256", "sha1"):
+        refused = run(BINARY, "add-vault", state, "control", format, GIT, ok=False)
+        assert refused.returncode and "reserved" in refused.stderr
+        assert not (repos / "control.git").exists()
+        assert control_ref.read_bytes() == before
+
     def bare(name):
         path = repos / (name + ".git")
         run(GIT, "init", "--bare", "--template=", "--initial-branch=main", "--object-format=sha1", path)
